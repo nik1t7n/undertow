@@ -1,11 +1,8 @@
-q4mob engine copied from /Users/nik1t7n/Projects/qwen4-ios-probe @ 37180c4 as the Stage 0 measuring instrument.
-That repo belongs to the iPhone session and is never modified from here.
+Started as a copy of the q4mob engine from /Users/nik1t7n/Projects/qwen4-ios-probe @ 37180c4 (that repo belongs to
+the iPhone session and is never modified from here). This directory is now spillway's engine.
 
-Changes in this copy (all in q4mob_engine.mm, all Stage 0 instrumentation):
-1. SPILLWAY_TRACE=path: writes every routing decision (layer, top-8 ids, weights) from resolve_expert_slots_tn.
-2. SPILLWAY_REPLAY=trace.bin: overrides the router top-8 in the T=1 path with recorded real routing,
-   so timing, LFU behaviour and NVMe traffic follow real text on any machine, whatever the weight values.
-   SPILLWAY_PREF_PREC=p emulates the L->L+1 prefetch predictor at precision p using the next recorded layer.
-3. experts.bin is marked F_GLOBAL_NOCACHE before the MTLIO handle opens (SPILLWAY_PAGECACHE=1 disables):
-   on macOS MTLIO reads otherwise fill the unified buffer cache (+2.1 GiB per 60 GB read measured on M5),
-   with the flag the cache stays at 0 and throughput is unchanged.
+Stage 0 instrumentation: SPILLWAY_TRACE (write routing), SPILLWAY_REPLAY + SPILLWAY_PREF_PREC (replay recorded
+routing, emulate prefetch precision), F_GLOBAL_NOCACHE on experts.bin (SPILLWAY_PAGECACHE=1 disables).
+Stage 1: cache policy from pool size (SPILLWAY_CACHE_POLICY), prefetch admitted into the cache, memory governor
+(memory_governor.h, SPILLWAY_RAM_GOVERNOR=1) with an mmap-backed pool, GPU busy / routing / sync timing.
+Rationale for each: docs/decisions.md.

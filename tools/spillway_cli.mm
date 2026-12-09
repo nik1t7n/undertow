@@ -1,0 +1,133 @@
+// spillway CLI (Stage 1): greedy generation on a q4mob bundle with full telemetry.
+// usage: spillway_cli BUNDLE [--metal PATH] [--prompt-file F | --ids a,b,c] [--max-new N] [--cache SLOTS]
+//                     [--mtp] [--max-drafts D] [--prefetch K] [--json OUT]
+// Prints generated ids (for exact parity checks across machines and cache settings) and one RESULT line.
+#import <Foundation/Foundation.h>
+#include "q4mob_engine.h"
+#include "q4mob_tokenizer.h"
+#include <cstdio>
+#include <cstring>
+#include <fstream>
+#include <mach/mach.h>
+#include <sstream>
+#include <string>
+#include <sys/sysctl.h>
+#include <vector>
+
+static double swap_used_mib() {
+    xsw_usage u{}; size_t sz = sizeof(u);
+    sysctlbyname("vm.swapusage", &u, &sz, nullptr, 0);
+    return u.xsu_used / 1048576.0;
+}
+static uint64_t swapouts() {
+    vm_statistics64_data_t s{}; mach_msg_type_number_t c = HOST_VM_INFO64_COUNT;
+    host_statistics64(mach_host_self(), HOST_VM_INFO64, (host_info64_t)&s, &c);
+    return s.swapouts;
+}
+static const char* thermal() {
+    switch ([NSProcessInfo processInfo].thermalState) {
+        case NSProcessInfoThermalStateNominal: return "nominal";
+        case NSProcessInfoThermalStateFair: return "fair";
+        case NSProcessInfoThermalStateSerious: return "serious";
+        default: return "critical";
+    }
+}
+
+int main(int argc, char** argv) {
+    @autoreleasepool {
+        if (argc < 2) { fprintf(stderr, "usage: spillway_cli BUNDLE [options]\n"); return 2; }
+        std::string bundle = argv[1], metal = "engine/q4mob_kernels.metal", prompt_file, ids_arg, json_out;
+        int max_new = 128, cache = 1024, max_drafts = 3, prefk = 9;
+        bool mtp = false;
+        for (int i = 2; i < argc; ++i) {
+            std::string a = argv[i];
+            auto next = [&]() { return i + 1 < argc ? std::string(argv[++i]) : std::string(); };
+            if (a == "--metal") metal = next();
+            else if (a == "--prompt-file") prompt_file = next();
+            else if (a == "--ids") ids_arg = next();
+            else if (a == "--max-new") max_new = atoi(next().c_str());
+            else if (a == "--cache") cache = atoi(next().c_str());
+            else if (a == "--mtp") mtp = true;
+            else if (a == "--max-drafts") max_drafts = atoi(next().c_str());
+            else if (a == "--prefetch") prefk = atoi(next().c_str());
+            else if (a == "--json") json_out = next();
+        }
+        std::string err;
+        q4mob::Tokenizer tok;
+        if (!tok.load(bundle + "/tiktoken.model", err)) { fprintf(stderr, "tokenizer: %s\n", err.c_str()); return 1; }
+        std::vector<int32_t> prompt;
+        if (!ids_arg.empty()) {
+            const char* p = ids_arg.c_str();
+            while (*p) { char* e; long v = strtol(p, &e, 10); if (e == p) break; prompt.push_back(int32_t(v)); p = (*e == ',') ? e + 1 : e; }
+        } else {
+            std::ifstream f(prompt_file); std::stringstream ss; ss << f.rdbuf();
+            prompt = tok.encode_chat_user(ss.str());
+        }
+        double sw0 = swap_used_mib(); uint64_t so0 = swapouts();
+        q4mob::Engine eng;
+        double tl = CFAbsoluteTimeGetCurrent();
+        if (!eng.load(bundle, metal, int(prompt.size()) + max_new + 16, err, cache, mtp)) { fprintf(stderr, "load: %s\n", err.c_str()); return 1; }
+        eng.set_prefetch_k(prefk);
+        printf("loaded %.2fs prompt=%zu cache=%d (active %d) mtp=%d prefK=%d fp=%.3f GiB\n", CFAbsoluteTimeGetCurrent() - tl,
+               prompt.size(), cache, eng.cache_active_slots(), mtp, prefk, eng.footprint_gib());
+        fflush(stdout);
+
+        std::vector<int32_t> gen;
+        q4mob::StepTiming pt, dt;
+        int steps = 0, drafted = 0, accepted = 0;
+        double t0 = CFAbsoluteTimeGetCurrent(), t_prefill = 0, t_decode = 0;
+        auto is_eos = [&](int32_t t) { return t == 248046 || t == eng.eos_token_id(); };
+        if (mtp) {
+            int32_t drafts[3] = {-1, -1, -1};
+            int nd = 0;
+            int32_t cur = eng.prefill_and_draft_n(prompt, drafts, nd, max_drafts, &pt);
+            t_prefill = CFAbsoluteTimeGetCurrent() - t0;
+            gen.push_back(cur);
+            double td0 = CFAbsoluteTimeGetCurrent();
+            while ((int)gen.size() < max_new && !is_eos(cur)) {
+                int32_t out[4] = {-1, -1, -1, -1}, nxt[3] = {-1, -1, -1};
+                int nnd = 0, acc = 0;
+                drafted += nd;
+                int emitted = eng.step_mtp_n(cur, drafts, nd, out, nxt, nnd, acc, max_drafts, &dt);
+                steps++; accepted += acc;
+                bool stop = false;
+                for (int k = 0; k < emitted && (int)gen.size() < max_new; ++k) {
+                    gen.push_back(out[k]); cur = out[k];
+                    if (is_eos(cur)) { stop = true; break; }
+                }
+                if (stop) break;
+                for (int k = 0; k < 3; ++k) drafts[k] = nxt[k];
+                nd = nnd;
+            }
+            t_decode = CFAbsoluteTimeGetCurrent() - td0;
+        } else {
+            int32_t nxt = -1;
+            for (size_t i = 0; i < prompt.size(); ++i) nxt = eng.step(prompt[i], i + 1 == prompt.size(), nullptr, &pt);
+            t_prefill = CFAbsoluteTimeGetCurrent() - t0;
+            gen.push_back(nxt);
+            double td0 = CFAbsoluteTimeGetCurrent();
+            while ((int)gen.size() < max_new && !is_eos(nxt)) {
+                nxt = eng.step(nxt, true, nullptr, &dt);
+                gen.push_back(nxt);
+                steps++;
+            }
+            t_decode = CFAbsoluteTimeGetCurrent() - td0;
+        }
+        int dec_n = int(gen.size()) - 1;
+        double per = dec_n > 0 ? 1.0 / dec_n : 0;
+        printf("GEN_IDS:");
+        for (int32_t g : gen) printf(" %d", g);
+        printf("\nTEXT: %s\n", tok.decode(gen).c_str());
+        printf("RESULT prefill=%.2f tok/s decode=%.2f tok/s steps=%d tok/step=%.2f draft_acc=%.1f%% io=%.1f gpu=%.1f busy=%.1f "
+               "mtp=%.1f ms/tok hit=%.1f%% pref=%.1f%% fp=%.3f GiB slots=%d shrinks=%d grows=%d swap_delta=%.0f MiB "
+               "swapouts=%llu thermal=%s\n",
+               prompt.size() / std::max(1e-9, t_prefill), dec_n / std::max(1e-9, t_decode), steps,
+               steps ? double(dec_n) / steps : 0.0, drafted ? 100.0 * accepted / drafted : 0.0,
+               dt.expert_io_ms * per, dt.gpu_ms * per, dt.gpu_busy_ms * per, dt.mtp_ms * per,
+               dt.cache_total ? 100.0 * dt.cache_hits / dt.cache_total : 0.0,
+               dt.prefetch_issued ? 100.0 * dt.prefetch_hits / dt.prefetch_issued : 0.0,
+               eng.footprint_gib(), eng.cache_active_slots(), eng.governor_shrinks(), eng.governor_grows(),
+               swap_used_mib() - sw0, (unsigned long long)(swapouts() - so0), thermal());
+        return 0;
+    }
+}

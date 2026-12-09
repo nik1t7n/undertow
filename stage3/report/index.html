@@ -1,0 +1,131 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Undertow Stage 3</title>
+<meta name="claude:search" content="Отчёт четвёртого этапа движка 35B с SSD на ноутбуке: глубина упреждения и длина проверки MTP подбираются на ходу по замеру скорости. Карточки вердиктов, блок предупреждений, график скорости от размера кэша и компактные таблицы. Похоже на инженерный отчёт о бенчмарке.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Hanken+Grotesk:wght@400;500;700&display=swap" rel="stylesheet">
+<style>
+/* VOICE: инженерный отчёт, спокойный, цифры вперёд
+   IDEA: лист испытаний на стенде: вердикт, приборы, протокол
+   PICTURE: полосы скорости по режимам памяти, с MTP и без
+   COLOUR and TYPE: белый, чёрный, бетонный серый, жёлтый только на главной цифре; Hanken Grotesk
+   LAYOUT: вердикт и цифра в первом экране, ниже предупреждения, таблицы, где лежит */
+:root{color-scheme:light dark;--bg:light-dark(#ffffff,#161615);--ink:light-dark(#141414,#ecebe7);--mute:light-dark(#62615c,#a3a19a);--line:light-dark(#d8d8d4,#34332f);--plane:light-dark(#efefeb,#20201e);--acc:#ffe600;--accink:#141414;--ok:light-dark(#0b6b2f,#5fd38a);--okbg:light-dark(#e6f4ea,#13281b);--warn:light-dark(#8a4b00,#f3b562);--warnbg:light-dark(#fff3dc,#2a2010);--you:light-dark(#2c3f9e,#9fb0ff);--youbg:light-dark(#e9ecfb,#191d33)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.55 "Hanken Grotesk",system-ui,sans-serif;overflow-x:clip}
+.band{padding:clamp(28px,4vw,56px) max(5vw,16px);max-width:1240px;margin:0 auto}
+h1{font-size:clamp(30px,4.4vw,46px);line-height:1.05;font-weight:700;margin:0 0 12px;text-wrap:balance}
+h2{font-size:22px;font-weight:700;margin:0 0 16px}
+.hero{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.2fr);gap:clamp(20px,4vw,56px);align-items:end}
+.big{font-size:clamp(64px,10vw,120px);font-weight:700;line-height:.9;letter-spacing:-.02em}
+.big span{background:var(--acc);color:var(--accink);padding:0 .08em}
+.unit{font-size:20px;color:var(--mute);margin-top:10px}
+.bars{display:grid;gap:10px}
+.row{display:grid;grid-template-columns:7.5em minmax(0,1fr) 3.2em;gap:10px;align-items:center;font-size:15px}
+.track{height:26px;background:var(--plane);position:relative}
+.fill{height:100%;background:var(--ink)}
+.row.cap .fill{background:transparent;border:2px dashed var(--mute)}
+.row b{text-align:right;font-variant-numeric:tabular-nums}
+.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(250px,1fr));gap:14px}
+.card{padding:18px 18px 16px;border-radius:12px}
+.card h3{margin:6px 0 6px;font-size:18px;line-height:1.25}
+.card p{margin:0;font-size:15px}
+.tag{font-size:13px;font-weight:700}
+.ok{background:var(--okbg)}.ok .tag{color:var(--ok)}
+.sw{background:var(--warnbg)}.sw .tag{color:var(--warn)}
+.you{background:var(--youbg)}.you .tag{color:var(--you)}
+.alert{border:2px solid var(--warn);background:var(--warnbg);border-radius:12px;padding:18px 20px}
+.alert ul{margin:0;padding-left:20px}.alert li{margin:6px 0}
+.tables{display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:28px}
+table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums;font-size:15px}
+th{font-weight:500;color:var(--mute);text-align:right;padding:6px 8px;border-bottom:1px solid var(--line)}
+td{text-align:right;padding:7px 8px;border-bottom:1px solid var(--line);white-space:nowrap}
+th:first-child,td:first-child{text-align:left}
+tr.hi td{font-weight:700}
+.next p{max-width:70ch;margin:0 0 10px}
+details{border-top:1px solid var(--line);padding-top:14px;font-size:14px;color:var(--mute)}
+summary{cursor:pointer;color:var(--ink);font-weight:500;min-height:44px;display:flex;align-items:center}
+details code{font-size:13px}
+@media(max-width:760px){.hero{grid-template-columns:1fr}}
+@media(max-width:600px){table{font-size:13px}.row{grid-template-columns:6em minmax(0,1fr) 2.8em;font-size:13px}}
+</style>
+</head>
+<body>
+<section class="band hero">
+  <div>
+    <h1>Движок сам подбирает упреждение и MTP по живой скорости</h1>
+    <div class="big"><span>+11%</span></div>
+    <div class="unit">к старой настройке на русском чате с MTP, без констант под машину</div>
+  </div>
+  <div class="bars" id="bars"></div>
+</section>
+
+<section class="band">
+  <h2>Вердикт</h2>
+  <div class="cards">
+    <div class="card ok"><div class="tag">Сделано</div><h3>Настройщик на ходу</h3><p>Попеременно пробует соседнее значение блоком из 8 шагов и переходит, только если выигрыш больше двух стандартных ошибок. Крутит глубину упреждения и число черновиков MTP.</p></div>
+    <div class="card ok"><div class="tag">Подтверждено</div><h3>Неон прав про MTP</h3><p>Старые 3 черновика были худшими везде. Один или два черновика дают +14-22%: меньше экспертов на шаг и работает упреждение.</p></div>
+    <div class="card ok"><div class="tag">Уже было</div><h3>Лишний MoE в голове MTP</h3><p>Голова уже считает MoE и LM-голову только для последнего токена и пропускает их на предзаливке. Менять не пришлось.</p></div>
+    <div class="card sw"><div class="tag">Сюрприз</div><h3>Модели стоимости проиграли</h3><p>Две формулы глубины упреждения из замеров окна GPU, диска и точности недооценили глубокое упреждение: −2…−8% к K=9. SSD простаивает, пока GPU считает.</p></div>
+    <div class="card sw"><div class="tag">Честно</div><h3>До ручной настройки 1-4%</h3><p>Подобранная вручную для этого ноута настройка чуть быстрее, но это константа под одну машину. Остаток уходит на разведку на коротких текстах.</p></div>
+    <div class="card you"><div class="tag">Твоё решение</div><h3>Stage 4: бюджет памяти</h3><p>Правило роста по Неону: +128 слотов после спокойных секунд, ориентир на давление и свой footprint.</p></div>
+  </div>
+</section>
+
+<section class="band">
+  <div class="alert">
+    <h2>Что важно знать</h2>
+    <ul>
+      <li>Машина шумит на ±10% от прогона к прогону: интерфейс Claude держит 1.8 GB и треть ядра. Все сравнения шли попеременно, цифры это медианы.</li>
+      <li>С MTP английский чат расходится со Studio на 98-м токене. Это та же почти-ничья: при другом числе черновиков проверка идёт другими пачками. Без MTP совпадение полное.</li>
+      <li>Ручные значения остались флагами: фиксированная глубина упреждения и фиксированное число черновиков.</li>
+    </ul>
+  </div>
+</section>
+
+<section class="band tables">
+  <div>
+    <h2>MTP, 1024 слота, 384 токена, tok/s</h2>
+    <table class="stack"><thead><tr><th>Чат</th><th>Старая</th><th>Ручная</th><th>Авто</th></tr></thead>
+    <tbody id="t1"></tbody></table>
+  </div>
+  <div>
+    <h2>Число черновиков, 128 токенов</h2>
+    <table class="stack"><thead><tr><th>Чат</th><th>1</th><th>2</th><th>3</th></tr></thead>
+    <tbody id="t2"></tbody></table>
+  </div>
+  <div>
+    <h2>Как настраивал</h2>
+    <table class="stack"><thead><tr><th>Вариант</th><th>Против ручной</th></tr></thead>
+    <tbody id="t3"></tbody></table>
+  </div>
+</section>
+
+<section class="band next">
+  <h2>Дальше</h2>
+  <p>Stage 4 это бюджет памяти. Сейчас губернатор под давлением сжимает кэш до 128 слотов и больше не растёт, из-за этого скорость на 35% ниже, чем на фиксированных 1024. По совету Неона правило станет асимметричным. Рост +128 слотов только после нескольких спокойных секунд, при нулевом давлении и без новых свопов. Ориентир сам footprint и давление, а не чужой своп.</p>
+  <p>На потом: ядра qmv и MoE на 16- и 8-байтные чтения (у Неона это дало +8-10% полосы на M5) и голова MTP в общем конвейере.</p>
+</section>
+
+<section class="band">
+  <details><summary>Где лежит</summary>
+    <p>Коммит b53e6bb в <code>nik1t7n/undertow</code>. Настройщик <code>engine/online_tuner.h</code>, подключение в <code>engine/q4mob_engine.mm</code> (cur_prefk, ensure_knobs, step_mtp_n). Флаги CLI <code>--prefetch K</code> и <code>--max-drafts D</code> фиксируют значения, по умолчанию авто. Все варианты и замеры: <code>docs/decisions.md</code>, D8.</p>
+  </details>
+</section>
+<script>new MutationObserver(()=>{for(const c of document.querySelectorAll('.stack td:not([data-l])')){let i=0,p=c;while(p=p.previousElementSibling)i+=p.colSpan;c.dataset.l=c.closest('table').rows[0].cells[i]?.textContent||''}}).observe(document,{childList:true,subtree:true})</script>
+<script>
+{
+const bars=[["Старая",13.8],["Авто",15.3],["Ручная",15.8]];
+document.getElementById('bars').innerHTML=bars.map(([l,v])=>`<div class="row"><span>${l}</span><div class="track"><div class="fill" style="width:${v/17*100}%"></div></div><b>${v}</b></div>`).join('');
+const fill=(id,rows,hi)=>{document.getElementById(id).innerHTML=rows.map((r,i)=>`<tr${hi===i?' class="hi"':''}>${r.map(c=>`<td>${c}</td>`).join('')}</tr>`).join('')};
+fill('t1',[["Код","14.3","14.8-15.2","14.7"],["Русский","13.8","15.8-15.9","15.3"],["Английский","12.8","13.6-14.1","13.9"]]);
+fill('t2',[["Код","15.7","15.5","13.7"],["Русский","16.7","15.8","14.6"],["Английский","14.0","15.4","12.6"]]);
+fill('t3',[["Окно GPU × скорость диска","до −8%"],["Точность × задержка промаха","−2…−7%"],["Настройщик, проба каждый блок","до −6%"],["С паузами после неудач","до −8%"],["С проверкой значимости","−1…−4%"]],4);
+}
+</script>
+</body>
+</html>

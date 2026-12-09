@@ -1,0 +1,673 @@
+#import <Foundation/Foundation.h>
+#import <Metal/Metal.h>
+#import <mach/mach.h>
+
+#include "q4mob_engine.h"
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstring>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <unordered_map>
+
+namespace q4mob {
+
+namespace {
+
+constexpr int kLayers = 40;
+constexpr int kMtpLayerSlot = 40;
+constexpr int kTotalLayerSlots = 41;
+constexpr int kHidden = 2048;
+constexpr int kHC = 4;
+constexpr int kHCWidth = kHC * kHidden; // 8192
+constexpr int kLowrank = 256;
+constexpr int kExperts = 256;
+constexpr int kTopK = 8;
+constexpr int kMoeInter = 512;
+constexpr int kSharedInter = 512;
+constexpr int kGdnC = 8192;
+constexpr int kGdnV = 4096;
+constexpr int kGdnHV = 32;
+constexpr int kAttnQHeads = 16;
+constexpr int kAttnKVHeads = 2;
+constexpr int kAttnHeadDim = 256;
+constexpr int kVocab = 248320;
+constexpr float kEps = 1e-6f;
+
+constexpr int kMaxT = 4;
+
+struct QMVParams {
+    uint32_t out_dim;
+    uint32_t in_dim;
+    uint32_t group_size;
+    uint32_t bits;
+    uint32_t batch_t;
+};
+
+struct MoeExpertParams {
+    uint32_t slots[8];
+    float weights[8];
+    uint32_t expert_stride;
+    uint32_t gw_off, gs_off, gb_off;
+    uint32_t uw_off, us_off, ub_off;
+    uint32_t dw_off, ds_off, db_off;
+};
+
+struct MoeExpertParamsTN {
+    uint32_t T;
+    uint32_t num_unique;
+    uint32_t uniq_slots[32];
+    uint32_t uniq_tok_mask[32];
+    float uniq_tok_w[128];
+    uint32_t expert_stride;
+    uint32_t gw_off, gs_off, gb_off;
+    uint32_t uw_off, us_off, ub_off;
+    uint32_t dw_off, ds_off, db_off;
+};
+
+struct NormParams {
+    uint32_t num_groups;
+    uint32_t group_size;
+    float eps;
+    uint32_t one_plus;
+    uint32_t w_groups;
+};
+
+struct AttnPrepParams {
+    uint32_t pos;
+    uint32_t max_seq;
+    float eps;
+};
+
+struct TensorLoc {
+    uint64_t offset = 0;
+    uint64_t nbytes = 0;
+    uint32_t bits = 0;
+    uint32_t group_size = 0;
+    std::vector<int> shape;
+};
+
+struct QProj {
+    TensorLoc w, s, b;
+    uint32_t out_dim = 0;
+    uint32_t in_dim = 0;
+    uint32_t bits = 0;
+    uint32_t group_size = 0;
+};
+
+struct HcWeights {
+    TensorLoc norm;
+    QProj down, up, inject;
+    bool has_inject = false;
+};
+
+struct GdnWeights {
+    QProj qkv, z, b, a, out;
+    TensorLoc conv_w, A_log, dt_bias, norm_w;
+};
+
+struct AttnWeights {
+    QProj q, k, v, o;
+    TensorLoc q_norm, k_norm;
+};
+
+struct MoeWeights {
+    TensorLoc gate_bf16;
+    QProj shared_gate, shared_up, shared_down, shared_expert_gate;
+};
+
+struct PleWeights {
+    QProj key_proj, value_proj;
+    TensorLoc norm_key, norm_query, norm_conv, conv_w;
+    float weight_scale = 1.0f;
+    int64_t multipliers[3] = {0, 0, 0};
+    int64_t head_sizes[16] = {};
+    int64_t head_offsets[16] = {};
+};
+
+struct LayerWeights {
+    bool is_linear = true;
+    bool has_ple = false;
+    HcWeights attn_hc, mlp_hc;
+    GdnWeights gdn;
+    AttnWeights attn;
+    MoeWeights moe;
+};
+
+struct MtpWeights {
+    bool enabled = false;
+    TensorLoc pre_fc_norm_embedding;
+    TensorLoc pre_fc_norm_hidden;
+    QProj fc_embedding;
+    QProj fc_hidden;
+    LayerWeights layer;
+    HcWeights final_mixer;
+};
+
+struct ExpertField {
+    uint64_t offset = 0;
+    uint64_t nbytes = 0;
+};
+
+inline float bf16_to_f32_host(uint16_t bits) {
+    uint32_t u = uint32_t(bits) << 16;
+    float f;
+    std::memcpy(&f, &u, sizeof(f));
+    return f;
+}
+
+inline double now_ms() {
+    return CFAbsoluteTimeGetCurrent() * 1000.0;
+}
+
+bool pread_all(int fd, void* dst, size_t n, off_t off) {
+    uint8_t* p = static_cast<uint8_t*>(dst);
+    size_t got = 0;
+    while (got < n) {
+        ssize_t r = pread(fd, p + got, n - got, off + got);
+        if (r <= 0) return false;
+        got += size_t(r);
+    }
+    return true;
+}
+
+void router_top8(const float* rlog, int out_idx[kTopK], float out_w[kTopK]) {
+    float rmax = rlog[0];
+    for (int e = 1; e < kExperts; ++e) rmax = std::max(rmax, rlog[e]);
+    float probs[kExperts];
+    float psum = 0.0f;
+    for (int e = 0; e < kExperts; ++e) {
+        probs[e] = std::exp(rlog[e] - rmax);
+        psum += probs[e];
+    }
+    int idx[kExperts];
+    for (int e = 0; e < kExperts; ++e) {
+        probs[e] /= psum;
+        idx[e] = e;
+    }
+    std::partial_sort(idx, idx + kTopK, idx + kExperts,
+                      [&](int a, int b) { return probs[a] > probs[b]; });
+    float tw_sum = 0.0f;
+    for (int k = 0; k < kTopK; ++k) {
+        out_idx[k] = idx[k];
+        out_w[k] = probs[idx[k]];
+        tw_sum += out_w[k];
+    }
+    for (int k = 0; k < kTopK; ++k) out_w[k] /= tw_sum;
+}
+
+void router_top_k_union(const float* rlog, int T, int K, float min_prob, int* out_idx, int& out_n) {
+    float best_p[kExperts];
+    for (int e = 0; e < kExperts; ++e) best_p[e] = 0.0f;
+    for (int b = 0; b < T; ++b) {
+        const float* rl = rlog + b * kExperts;
+        float rmax = rl[0];
+        for (int e = 1; e < kExperts; ++e) rmax = std::max(rmax, rl[e]);
+        float probs[kExperts];
+        float psum = 0.0f;
+        for (int e = 0; e < kExperts; ++e) {
+            probs[e] = std::exp(rl[e] - rmax);
+            psum += probs[e];
+        }
+        float inv = 1.0f / std::max(psum, 1e-12f);
+        for (int e = 0; e < kExperts; ++e) {
+            best_p[e] = std::max(best_p[e], probs[e] * inv);
+        }
+    }
+    int idx[kExperts];
+    for (int e = 0; e < kExperts; ++e) idx[e] = e;
+    int k_clamped = std::max(0, std::min(K, kExperts));
+    std::partial_sort(idx, idx + k_clamped, idx + kExperts,
+                      [&](int a, int b) { return best_p[a] > best_p[b]; });
+    int n = 0;
+    for (int i = 0; i < k_clamped; ++i) {
+        if (min_prob > 0.0f && best_p[idx[i]] < min_prob) break;
+        out_idx[n++] = idx[i];
+    }
+    out_n = n;
+}
+
+int32_t argmax_logits(const float* lg, std::vector<std::pair<int32_t, float>>* top5 = nullptr) {
+    if (!top5) {
+        int32_t best = 0;
+        float bv = lg[0];
+        for (int32_t i = 1; i < kVocab; ++i) {
+            if (lg[i] > bv) { bv = lg[i]; best = i; }
+        }
+        return best;
+    }
+    std::vector<std::pair<float, int32_t>> top;
+    top.reserve(6);
+    for (int32_t i = 0; i < kVocab; ++i) {
+        float v = lg[i];
+        if (top.size() < 5 || v > top.back().first) {
+            top.push_back({v, i});
+            std::sort(top.begin(), top.end(), [](auto& a, auto& b) { return a.first > b.first; });
+            if (top.size() > 5) top.pop_back();
+        }
+    }
+    top5->clear();
+    for (auto& kv : top) top5->push_back({kv.second, kv.first});
+    return top[0].second;
+}
+
+}  // namespace
+
+struct Engine::Impl {
+    id<MTLDevice> device = nil;
+    id<MTLCommandQueue> queue = nil;
+    id<MTLIOCommandQueue> io_queue = nil;
+    id<MTLIOFileHandle> experts_handle = nil;
+    id<MTLSharedEvent> io_event = nil;
+    uint64_t io_event_val = 0;
+    id<MTLSharedEvent> pref_event = nil;
+    uint64_t pref_event_val = 0;
+    int prefetch_mode = 0; // 0=chained waitForEvent (measured fastest: 29.09 tok/s on Studio!)
+    float prefetch_tau = 0.0f;
+
+    // Pipelines (T=1 & Stage 4C Speed-of-Light 16B/8B Coalesced T=2/T<=4)
+    id<MTLComputePipelineState> p_qmv_q8 = nil;
+    id<MTLComputePipelineState> p_qmv_q4 = nil;
+    id<MTLComputePipelineState> p_qmv_q6 = nil;
+    id<MTLComputePipelineState> p_mv_bf16 = nil;
+    id<MTLComputePipelineState> p_qmv_q8_t2_fast = nil;
+    id<MTLComputePipelineState> p_qmv_q6_t2_fast = nil;
+    id<MTLComputePipelineState> p_qmv_q8_tn = nil;
+    id<MTLComputePipelineState> p_qmv_q6_tn = nil;
+    id<MTLComputePipelineState> p_mv_bf16_tn = nil;
+    id<MTLComputePipelineState> p_moe_gu = nil;
+    id<MTLComputePipelineState> p_moe_down = nil;
+    id<MTLComputePipelineState> p_moe_gu_t2_fast = nil;
+    id<MTLComputePipelineState> p_moe_down_t2_fast = nil;
+    id<MTLComputePipelineState> p_moe_gu_tn = nil;
+    id<MTLComputePipelineState> p_moe_down_tn = nil;
+    id<MTLComputePipelineState> p_rms_grouped = nil;
+    id<MTLComputePipelineState> p_silu_scale = nil;
+    id<MTLComputePipelineState> p_hc_mix = nil;
+    id<MTLComputePipelineState> p_hc_write = nil;
+    id<MTLComputePipelineState> p_mtp_fuse = nil;
+    id<MTLComputePipelineState> p_ple_gate = nil;
+    id<MTLComputePipelineState> p_ple_conv = nil;
+    id<MTLComputePipelineState> p_ple_conv_tn = nil;
+    id<MTLComputePipelineState> p_ple_conv_replay = nil;
+    id<MTLComputePipelineState> p_gdn_conv = nil;
+    id<MTLComputePipelineState> p_gdn_conv_tn = nil;
+    id<MTLComputePipelineState> p_gdn_conv_replay = nil;
+    id<MTLComputePipelineState> p_gdn_step = nil;
+    id<MTLComputePipelineState> p_gdn_step_tn = nil;
+    id<MTLComputePipelineState> p_gdn_step_replay = nil;
+    id<MTLComputePipelineState> p_gdn_norm = nil;
+    id<MTLComputePipelineState> p_attn_q = nil;
+    id<MTLComputePipelineState> p_attn_kv = nil;
+    id<MTLComputePipelineState> p_attn_sdpa = nil;
+    id<MTLComputePipelineState> p_swiglu = nil;
+    id<MTLComputePipelineState> p_argmax_conf = nil;
+
+    // Resident buffer
+    id<MTLBuffer> resident_buf = nil;
+    uint64_t resident_bytes = 0;
+
+    // Streaming files (F_NOCACHE)
+    int embed_fd = -1;
+    int ple_fd = -1;
+    uint64_t embed_row_bytes = 0, embed_w_bytes = 0, embed_s_bytes = 0, embed_num_rows = 1;
+    uint64_t ple_row_bytes = 0, ple_w_bytes = 0, ple_s_bytes = 0, ple_num_rows = 1;
+    uint64_t expert_bytes = 0, experts_total_slots = 1;
+    int expert_num = kExperts;
+    ExpertField ef[9];
+
+    // Scan-Resistant Frequency-Admitted Zero-Copy Expert Cache
+    // Slots [0 .. cache_slots-1]: persistent hot cache
+    // Slots [cache_slots .. cache_slots+31]: 32 transient staging slots (double-buffered 2x16 for L->L+1 prefetch!)
+    int cache_slots = 0;
+    int prefetch_k = 9; // 0 = OFF, 6..9 = top-K cross-layer speculative prefetch L->L+1 (K=9 optimal!)
+    static constexpr int kStagingSlots = 32;
+    id<MTLBuffer> b_exp_pool = nil;
+    std::vector<int32_t> slot_key;
+    std::array<int16_t, kTotalLayerSlots * kExperts> key_to_slot;
+    std::array<uint16_t, kTotalLayerSlots * kExperts> key_freq;
+    std::array<uint32_t, kTotalLayerSlots * kExperts> key_last_tok;
+    uint32_t total_steps_seen = 0;
+
+    // Model weights directory
+    std::unordered_map<std::string, TensorLoc> locs;
+    LayerWeights layers[kLayers];
+    PleWeights ple;
+    HcWeights final_mixer;
+    QProj lm_head;
+    MtpWeights mtp;
+    int32_t eos_id = 248044;
+
+    // Persistent inference state (Ping-Pong [2] banks + 2.9 MiB FP16 replay trace for ZERO-EXTRA-RAM T<=4 rollback!)
+    int max_seq = 1024;
+    int pos = 0;
+    int mtp_pos = 0;
+    int cur_bank = 0;
+    std::vector<int64_t> ple_hist;
+    std::vector<int32_t> tok_history; // for 0.001 ms Suffix / N-gram speculative lookup
+    id<MTLBuffer> ple_conv_state[2] = {nil, nil};
+    std::vector<id<MTLBuffer>> gdn_conv_states[2]; // 30 x [3, 8192] FP32
+    std::vector<id<MTLBuffer>> gdn_states[2];      // 30 x [32, 128, 128] FP16 (30 MiB per bank = 60 MiB total!)
+    id<MTLBuffer> b_ple_trace = nil;               // [3, 8192] FP32 (96 KiB)
+    id<MTLBuffer> b_gdn_qkv_trace = nil;           // [30, 3, 8192] FP16 (1.44 MiB)
+    id<MTLBuffer> b_gdn_conv_trace = nil;          // [30, 3, 8192] FP16 (1.44 MiB)
+    id<MTLBuffer> b_gdn_ab_trace = nil;            // [30, 3, 64] FP32 (23 KiB)
+    std::vector<id<MTLBuffer>> k_caches;           // 10 x [2, max_seq, 256] BF16
+    std::vector<id<MTLBuffer>> v_caches;
+    id<MTLBuffer> mtp_k_cache = nil;               // 1 x [2, max_seq, 256] BF16
+    id<MTLBuffer> mtp_v_cache = nil;
+    int gdn_idx[kLayers];
+    int attn_idx[kLayers];
+
+    // Fixed scratch buffers (sized for kMaxT=4!)
+    id<MTLBuffer> b_hyper = nil;      // [4, 8192]
+    id<MTLBuffer> b_normed = nil;     // [4, 8192]
+    id<MTLBuffer> b_mix_low = nil;    // [4, 256]
+    id<MTLBuffer> b_mix_up = nil;     // [4, 8192]
+    id<MTLBuffer> b_inj = nil;        // [4, 4]
+    id<MTLBuffer> b_mixed = nil;      // [4, 2048]
+    id<MTLBuffer> b_branch = nil;     // [4, 2048]
+    id<MTLBuffer> b_ple_emb = nil;    // [4, 2048]
+    id<MTLBuffer> b_ple_k = nil;      // [4, 8192]
+    id<MTLBuffer> b_ple_q = nil;      // [4, 8192]
+    id<MTLBuffer> b_ple_v = nil;      // [4, 2048]
+    id<MTLBuffer> b_ple_gv = nil;     // [4, 8192]
+    id<MTLBuffer> b_ple_gn = nil;     // [4, 8192]
+    id<MTLBuffer> b_qkv = nil;        // [4, 8192]
+    id<MTLBuffer> b_conv_out = nil;   // [4, 8192]
+    id<MTLBuffer> b_z = nil;          // [4, 4096]
+    id<MTLBuffer> b_a = nil;          // [4, 32]
+    id<MTLBuffer> b_b = nil;          // [4, 32]
+    id<MTLBuffer> b_gdn_y = nil;      // [4, 4096]
+    id<MTLBuffer> b_q_proj = nil;     // [4, 8192]
+    id<MTLBuffer> b_q = nil;          // [4, 4096]
+    id<MTLBuffer> b_gate = nil;       // [4, 4096]
+    id<MTLBuffer> b_k = nil;          // [4, 512]
+    id<MTLBuffer> b_v = nil;          // [4, 512]
+    id<MTLBuffer> b_attn_out = nil;   // [4, 4096]
+    id<MTLBuffer> b_router = nil;     // [4, 256]
+    id<MTLBuffer> b_pred_mixed = nil; // [4, 2048] cross-layer speculative prefetch hc mixed
+    id<MTLBuffer> b_pred_router = nil;// [4, 256] cross-layer speculative prefetch router logits
+    id<MTLBuffer> b_sh_g = nil;       // [4, 512]
+    id<MTLBuffer> b_sh_u = nil;       // [4, 512]
+    id<MTLBuffer> b_sh_h = nil;       // [4, 512]
+    id<MTLBuffer> b_sh_y = nil;       // [4, 2048]
+    id<MTLBuffer> b_sh_gate = nil;    // [4, 1]
+    id<MTLBuffer> b_ex_h_all = nil;   // [32 * 4, 512] (256 KiB)
+    id<MTLBuffer> b_logits = nil;     // [4, 248320]
+    id<MTLBuffer> b_argmax_ids = nil; // [4] int32
+    id<MTLBuffer> b_argmax_probs = nil;// [4] float
+    // MTP fusion scratch
+    id<MTLBuffer> b_mtp_emb = nil;    // [4, 2048]
+    id<MTLBuffer> b_mtp_enorm = nil;  // [4, 2048]
+    id<MTLBuffer> b_mtp_eproj = nil;  // [4, 2048]
+    id<MTLBuffer> b_mtp_hnorm = nil;  // [4, 8192]
+    id<MTLBuffer> b_mtp_hproj = nil;  // [4, 8192]
+    id<MTLBuffer> b_mtp_hyper = nil;  // [4, 8192]
+    id<MTLBuffer> b_mtp_chain_h = nil;// [1, 8192] saved last MTP output hidden for chaining
+    // Saved copy of main model's b_hyper (needed to feed MTP after main pass)
+    id<MTLBuffer> b_saved_hyper = nil;// [4, 8192]
+
+    ~Impl() {
+        if (embed_fd >= 0) close(embed_fd);
+        if (ple_fd >= 0) close(ple_fd);
+    }
+
+    TensorLoc must_loc(const std::string& name) {
+        auto it = locs.find(name);
+        if (it == locs.end()) throw std::runtime_error("Missing tensor in manifest: " + name);
+        return it->second;
+    }
+
+    QProj load_qproj(const std::string& prefix, uint32_t out_dim, uint32_t in_dim) {
+        QProj p;
+        p.w = must_loc(prefix + ".weight");
+        p.s = must_loc(prefix + ".scales");
+        p.b = must_loc(prefix + ".biases");
+        p.out_dim = out_dim;
+        p.in_dim = in_dim;
+        p.bits = p.w.bits;
+        p.group_size = p.w.group_size;
+        return p;
+    }
+
+    HcWeights load_hc(const std::string& prefix, bool has_inject) {
+        HcWeights h;
+        h.norm = must_loc(prefix + ".hc_norm.weight");
+        h.down = load_qproj(prefix + ".input_mix_weight_down", kLowrank, kHCWidth);
+        h.up = load_qproj(prefix + ".input_mix_weight_up", kHCWidth, kLowrank);
+        h.has_inject = has_inject;
+        if (has_inject) h.inject = load_qproj(prefix + ".block_inject_weight", kHC, kHCWidth);
+        return h;
+    }
+
+    id<MTLBuffer> make_shared(size_t bytes) {
+        return [device newBufferWithLength:std::max<size_t>(bytes, 16) options:MTLResourceStorageModeShared];
+    }
+
+    void encode_qmv_off(id<MTLComputeCommandEncoder> enc, const QProj& p,
+                        id<MTLBuffer> x, uint64_t x_off, id<MTLBuffer> y, uint64_t y_off, int T) {
+        id<MTLComputePipelineState> pipe = nil;
+        uint32_t rows_per_tg = 4u;
+        if (T == 2) {
+            pipe = (p.bits == 6) ? p_qmv_q6_t2_fast : p_qmv_q8_t2_fast;
+            rows_per_tg = 8u;
+        } else if (T >= 3) {
+            pipe = (p.bits == 6) ? p_qmv_q6_tn : p_qmv_q8_tn;
+            rows_per_tg = 8u;
+        } else {
+            pipe = (p.bits == 8) ? p_qmv_q8 : (p.bits == 6 ? p_qmv_q6 : p_qmv_q4);
+            rows_per_tg = (p.bits == 8 || p.bits == 6) ? 8u : 4u;
+        }
+        QMVParams qp{p.out_dim, p.in_dim, p.group_size, p.bits, uint32_t(T)};
+        [enc setComputePipelineState:pipe];
+        [enc setBuffer:x offset:x_off atIndex:0];
+        [enc setBuffer:resident_buf offset:p.w.offset atIndex:1];
+        [enc setBuffer:resident_buf offset:p.s.offset atIndex:2];
+        [enc setBuffer:resident_buf offset:p.b.offset atIndex:3];
+        [enc setBuffer:y offset:y_off atIndex:4];
+        [enc setBytes:&qp length:sizeof(qp) atIndex:5];
+        uint32_t tgs = (p.out_dim + rows_per_tg - 1) / rows_per_tg;
+        [enc dispatchThreadgroups:MTLSizeMake(tgs, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    }
+
+    void encode_qmv(id<MTLComputeCommandEncoder> enc, const QProj& p, id<MTLBuffer> x, id<MTLBuffer> y, int T = 1) {
+        encode_qmv_off(enc, p, x, 0, y, 0, T);
+    }
+
+    void encode_norm_grouped_off(id<MTLComputeCommandEncoder> enc, id<MTLBuffer> x, uint64_t x_off, const TensorLoc& w,
+                                 id<MTLBuffer> y, uint64_t y_off, uint32_t total_groups, uint32_t gs, uint32_t one_plus, uint32_t w_groups) {
+        NormParams np{total_groups, gs, kEps, one_plus, w_groups};
+        [enc setComputePipelineState:p_rms_grouped];
+        [enc setBuffer:x offset:x_off atIndex:0];
+        [enc setBuffer:resident_buf offset:w.offset atIndex:1];
+        [enc setBuffer:y offset:y_off atIndex:2];
+        [enc setBytes:&np length:sizeof(np) atIndex:3];
+        [enc dispatchThreadgroups:MTLSizeMake(total_groups, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    }
+
+    void encode_norm_grouped(id<MTLComputeCommandEncoder> enc, id<MTLBuffer> x, const TensorLoc& w,
+                             id<MTLBuffer> y, uint32_t total_groups, uint32_t gs, uint32_t one_plus, uint32_t w_groups) {
+        encode_norm_grouped_off(enc, x, 0, w, y, 0, total_groups, gs, one_plus, w_groups);
+    }
+
+    void encode_hc_off(id<MTLComputeCommandEncoder> enc, const HcWeights& hc,
+                       id<MTLBuffer> hyper, uint64_t hyper_off, id<MTLBuffer> mixed_out, uint64_t mixed_off,
+                       id<MTLBuffer> inj_out, int T = 1) {
+        encode_norm_grouped_off(enc, hyper, hyper_off, hc.norm, b_normed, 0, uint32_t(T * kHC), kHidden, 1, kHC);
+        encode_qmv(enc, hc.down, b_normed, b_mix_low, T);
+
+        uint32_t n = uint32_t(T * kLowrank);
+        float scale = 1.0f / 4.0f;
+        [enc setComputePipelineState:p_silu_scale];
+        [enc setBuffer:b_mix_low offset:0 atIndex:0];
+        [enc setBytes:&n length:4 atIndex:1];
+        [enc setBytes:&scale length:4 atIndex:2];
+        [enc dispatchThreads:MTLSizeMake(n, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+        encode_qmv(enc, hc.up, b_mix_low, b_mix_up, T);
+
+        uint32_t hid = kHidden;
+        [enc setComputePipelineState:p_hc_mix];
+        [enc setBuffer:b_normed offset:0 atIndex:0];
+        [enc setBuffer:b_mix_up offset:0 atIndex:1];
+        [enc setBuffer:mixed_out offset:mixed_off atIndex:2];
+        [enc setBytes:&hid length:4 atIndex:3];
+        [enc dispatchThreads:MTLSizeMake(hid, uint32_t(T), 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+        if (hc.has_inject && inj_out != nil) {
+            encode_qmv(enc, hc.inject, b_normed, inj_out, T);
+        }
+    }
+
+    void encode_hc(id<MTLComputeCommandEncoder> enc, const HcWeights& hc,
+                   id<MTLBuffer> hyper, id<MTLBuffer> mixed_out, id<MTLBuffer> inj_out, int T = 1) {
+        encode_hc_off(enc, hc, hyper, 0, mixed_out, 0, inj_out, T);
+    }
+
+    void encode_hc_write_off(id<MTLComputeCommandEncoder> enc, id<MTLBuffer> hyper, uint64_t hyper_off,
+                             id<MTLBuffer> branch, uint64_t branch_off, id<MTLBuffer> inj, uint64_t inj_off, int T = 1) {
+        uint32_t hid = kHidden;
+        [enc setComputePipelineState:p_hc_write];
+        [enc setBuffer:hyper offset:hyper_off atIndex:0];
+        [enc setBuffer:branch offset:branch_off atIndex:1];
+        [enc setBuffer:inj offset:inj_off atIndex:2];
+        [enc setBytes:&hid length:4 atIndex:3];
+        [enc dispatchThreads:MTLSizeMake(hid, uint32_t(T), 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    }
+
+    void encode_hc_write(id<MTLComputeCommandEncoder> enc, id<MTLBuffer> hyper,
+                         id<MTLBuffer> branch, id<MTLBuffer> inj, int T = 1) {
+        encode_hc_write_off(enc, hyper, 0, branch, 0, inj, 0, T);
+    }
+
+    // Works for both main layers (0..39) and MTP layer (pass custom hyper/kcache/vcache/cur_pos)
+    // Optional pred_next_lw computes cross-layer speculative router logits for layer L+1 into b_pred_router!
+    void encode_layer_partA(id<MTLComputeCommandEncoder> enc, const LayerWeights& lw,
+                            int gdn_i, id<MTLBuffer> kc, id<MTLBuffer> vc,
+                            id<MTLBuffer> hyper_buf, int cur_pos, int T,
+                            const LayerWeights* pred_next_lw = nullptr) {
+        int alt_bank = 1 - cur_bank;
+        if (lw.has_ple) {
+            encode_qmv(enc, ple.key_proj, b_ple_emb, b_ple_k, T);
+            encode_qmv(enc, ple.value_proj, b_ple_emb, b_ple_v, T);
+            encode_norm_grouped(enc, b_ple_k, ple.norm_key, b_ple_k, uint32_t(T * kHC), kHidden, 1, kHC);
+            encode_norm_grouped(enc, hyper_buf, ple.norm_query, b_ple_q, uint32_t(T * kHC), kHidden, 1, kHC);
+            uint32_t hid = kHidden;
+            [enc setComputePipelineState:p_ple_gate];
+            [enc setBuffer:b_ple_k offset:0 atIndex:0];
+            [enc setBuffer:b_ple_q offset:0 atIndex:1];
+            [enc setBuffer:b_ple_v offset:0 atIndex:2];
+            [enc setBuffer:b_ple_gv offset:0 atIndex:3];
+            [enc setBytes:&hid length:4 atIndex:4];
+            [enc dispatchThreadgroups:MTLSizeMake(kHC, uint32_t(T), 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+            encode_norm_grouped(enc, b_ple_gv, ple.norm_conv, b_ple_gn, uint32_t(T * kHC), kHidden, 1, kHC);
+            uint32_t wid = kHCWidth;
+            uint32_t bt = uint32_t(T);
+            if (T == 1) {
+                [enc setComputePipelineState:p_ple_conv];
+                [enc setBuffer:hyper_buf offset:0 atIndex:0];
+                [enc setBuffer:b_ple_gv offset:0 atIndex:1];
+                [enc setBuffer:b_ple_gn offset:0 atIndex:2];
+                [enc setBuffer:ple_conv_state[cur_bank] offset:0 atIndex:3];
+                [enc setBuffer:resident_buf offset:ple.conv_w.offset atIndex:4];
+                [enc setBytes:&wid length:4 atIndex:5];
+                [enc dispatchThreads:MTLSizeMake(wid, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            } else {
+                [enc setComputePipelineState:p_ple_conv_tn];
+                [enc setBuffer:hyper_buf offset:0 atIndex:0];
+                [enc setBuffer:b_ple_gv offset:0 atIndex:1];
+                [enc setBuffer:b_ple_gn offset:0 atIndex:2];
+                [enc setBuffer:ple_conv_state[cur_bank] offset:0 atIndex:3];
+                [enc setBuffer:ple_conv_state[alt_bank] offset:0 atIndex:4];
+                [enc setBuffer:resident_buf offset:ple.conv_w.offset atIndex:5];
+                [enc setBuffer:b_ple_trace offset:0 atIndex:6];
+                [enc setBytes:&wid length:4 atIndex:7];
+                [enc setBytes:&bt length:4 atIndex:8];
+                [enc dispatchThreads:MTLSizeMake(wid, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            }
+        }
+
+        encode_hc(enc, lw.attn_hc, hyper_buf, b_mixed, b_inj, T);
+
+        if (lw.is_linear) {
+            encode_qmv(enc, lw.gdn.qkv, b_mixed, b_qkv, T);
+            encode_qmv(enc, lw.gdn.z,   b_mixed, b_z, T);
+            encode_qmv(enc, lw.gdn.b,   b_mixed, b_b, T);
+            encode_qmv(enc, lw.gdn.a,   b_mixed, b_a, T);
+
+            uint32_t C = kGdnC;
+            uint32_t bt = uint32_t(T);
+            if (T == 1) {
+                [enc setComputePipelineState:p_gdn_conv];
+                [enc setBuffer:b_qkv offset:0 atIndex:0];
+                [enc setBuffer:gdn_conv_states[cur_bank][gdn_i] offset:0 atIndex:1];
+                [enc setBuffer:resident_buf offset:lw.gdn.conv_w.offset atIndex:2];
+                [enc setBuffer:b_conv_out offset:0 atIndex:3];
+                [enc setBytes:&C length:4 atIndex:4];
+                [enc dispatchThreads:MTLSizeMake(C, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+                [enc setComputePipelineState:p_gdn_step];
+                [enc setBuffer:b_conv_out offset:0 atIndex:0];
+                [enc setBuffer:b_a offset:0 atIndex:1];
+                [enc setBuffer:b_b offset:0 atIndex:2];
+                [enc setBuffer:resident_buf offset:lw.gdn.A_log.offset atIndex:3];
+                [enc setBuffer:resident_buf offset:lw.gdn.dt_bias.offset atIndex:4];
+                [enc setBuffer:gdn_states[cur_bank][gdn_i] offset:0 atIndex:5];
+                [enc setBuffer:b_gdn_y offset:0 atIndex:6];
+                [enc dispatchThreadgroups:MTLSizeMake(1, 128, kGdnHV) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+            } else {
+                size_t qkv_off = size_t(gdn_i) * 3u * kGdnC * sizeof(uint16_t);
+                size_t ab_off  = size_t(gdn_i) * 3u * 64u * sizeof(float);
+
+                [enc setComputePipelineState:p_gdn_conv_tn];
+                [enc setBuffer:b_qkv offset:0 atIndex:0];
+                [enc setBuffer:gdn_conv_states[cur_bank][gdn_i] offset:0 atIndex:1];
+                [enc setBuffer:gdn_conv_states[alt_bank][gdn_i] offset:0 atIndex:2];
+                [enc setBuffer:resident_buf offset:lw.gdn.conv_w.offset atIndex:3];
+                [enc setBuffer:b_conv_out offset:0 atIndex:4];
+                [enc setBuffer:b_gdn_qkv_trace offset:qkv_off atIndex:5];
+                [enc setBuffer:b_gdn_conv_trace offset:qkv_off atIndex:6];
+                [enc setBytes:&C length:4 atIndex:7];
+                [enc setBytes:&bt length:4 atIndex:8];
+                [enc dispatchThreads:MTLSizeMake(C, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+                [enc setComputePipelineState:p_gdn_step_tn];
+                [enc setBuffer:b_conv_out offset:0 atIndex:0];
+                [enc setBuffer:b_a offset:0 atIndex:1];
+                [enc setBuffer:b_b offset:0 atIndex:2];
+                [enc setBuffer:resident_buf offset:lw.gdn.A_log.offset atIndex:3];
+                [enc setBuffer:resident_buf offset:lw.gdn.dt_bias.offset atIndex:4];
+                [enc setBuffer:gdn_states[cur_bank][gdn_i] offset:0 atIndex:5];
+                [enc setBuffer:gdn_states[alt_bank][gdn_i] offset:0 atIndex:6];
+                [enc setBuffer:b_gdn_y offset:0 atIndex:7];
+                [enc setBuffer:b_gdn_ab_trace offset:ab_off atIndex:8];
+                [enc setBytes:&bt length:4 atIndex:9];
+                [enc dispatchThreadgroups:MTLSizeMake(1, 32, kGdnHV) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            }
+
+            float eps = kEps;
+            [enc setComputePipelineState:p_gdn_norm];
+            [enc setBuffer:b_gdn_y offset:0 atIndex:0];
+            [enc setBuffer:b_z offset:0 atIndex:1];
+            [enc setBuffer:resident_buf offset:lw.gdn.norm_w.offset atIndex:2];
+            [enc setBytes:&eps length:4 atIndex:3];
+            [enc dispatchThreadgroups:MTLSizeMake(kGdnHV, uint32_t(T), 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+
+            encode_qmv(enc, lw.gdn.out, b_gdn_y, b_branch, T);
+        } else {
+            encode_qmv(enc, lw.attn.q, b_mixed, b_q_proj, T);
+            encode_qmv(enc, lw.attn.k, b_mixed, b_k, T);
+            encode_qmv(enc, lw.attn.v, b_mixed, b_v, T);
+
+            AttnPrepParams ap{uint32_t(cur_pos), uint32_t(max_seq), kEps};
+            [enc setComputePipelineState:p_attn_q];
+            [enc setBuffer:b_q_proj offset:0 atIndex:0];
+            [enc setBuffer:resident_buf offset:lw.attn.q_norm.offset atIndex:1];
+            [enc setBuffer:b_q offset:0 atIndex:2];
+            [enc setBuffer:b_gate offset:0 atIndex:3];
+            [enc setBytes

@@ -1,0 +1,108 @@
+#pragma once
+
+#include <cstdint>
+#include <functional>
+#include <string>
+#include <vector>
+
+namespace q4mob {
+
+struct StepCheckpoints {
+    std::vector<float> embed;
+    std::vector<float> layer0;
+    std::vector<float> layer1;
+    std::vector<float> layer2;
+    std::vector<float> layer3;
+    std::vector<float> layer39;
+    std::vector<float> mixed;
+    std::vector<std::pair<int32_t, float>> top5;
+};
+
+struct StepTiming {
+    double total_ms = 0;
+    double embed_ms = 0;
+    double ple_ms = 0;
+    double expert_io_ms = 0;
+    double gpu_ms = 0;
+    double lm_head_ms = 0;
+    double mtp_ms = 0;
+    int cache_hits = 0;
+    int cache_total = 0;
+    int unique_experts = 0; // for T=2..4 telemetry
+    int prefetch_hits = 0;
+    int prefetch_issued = 0;
+};
+
+class Engine {
+public:
+    Engine();
+    ~Engine();
+
+    bool load(const std::string& bundle_dir,
+              const std::string& metal_source_path,
+              int max_seq_len,
+              std::string& error_out,
+              int expert_cache_slots = 96,
+              bool enable_mtp = true);
+
+    void reset_state();
+
+    // Standard T=1 single-token forward pass.
+    int32_t step(int32_t token_id,
+                 bool compute_logits = true,
+                 StepCheckpoints* ckpts = nullptr,
+                 StepTiming* timing = nullptr);
+
+    // Stage 3B: Batched T=2 prompt prefill + MTP cache priming + first draft token.
+    // Returns first generated token (out_first_tok) and sets out_draft (-1 if MTP disabled).
+    int32_t prefill_and_draft(const std::vector<int32_t>& prompt_ids,
+                              int32_t& out_draft,
+                              StepTiming* timing = nullptr);
+
+    // Stage 4A: Batched T=4 prompt prefill + MTP priming + up to 3 adaptive drafts (T<=4).
+    int32_t prefill_and_draft_n(const std::vector<int32_t>& prompt_ids,
+                                int32_t out_drafts[3],
+                                int& out_num_drafts,
+                                int max_drafts = 3,
+                                StepTiming* timing = nullptr);
+
+    // Stage 3B: Batched T=2 speculative verification of (cur_tok, draft_tok) + next MTP draft.
+    // Returns number of exact greedy tokens emitted: 2 if draft_tok accepted (out_tok0=draft_tok, out_tok1=bonus),
+    // or 1 if rejected (out_tok0=corrected). Zero-copy rollback on rejection!
+    int step_mtp(int32_t cur_tok,
+                 int32_t draft_tok,
+                 int32_t& out_tok0,
+                 int32_t& out_tok1,
+                 int32_t& out_next_draft,
+                 bool& out_accepted,
+                 StepTiming* timing = nullptr);
+
+    // Stage 4A: Adaptive T<=4 speculative verification (1..3 drafts) + zero-RAM GDN replay rollback
+    // + Suffix/N-gram lookup + confidence-gated MTP chaining!
+    // Returns exact number of greedy tokens emitted (1..4) into out_toks[0..emitted-1].
+    int step_mtp_n(int32_t cur_tok,
+                   const int32_t* drafts,
+                   int num_drafts,
+                   int32_t out_toks[4],
+                   int32_t out_next_drafts[3],
+                   int& out_next_num_drafts,
+                   int& out_accepted_drafts,
+                   int max_drafts = 3,
+                   StepTiming* timing = nullptr);
+
+    void set_prefetch_k(int k);
+    int prefetch_k() const;
+
+    bool has_mtp() const;
+    int pos() const;
+    int max_seq() const;
+    double resident_gib() const;
+    double footprint_gib() const;
+    int32_t eos_token_id() const;
+
+private:
+    struct Impl;
+    Impl* impl_;
+};
+
+}  // namespace q4mob

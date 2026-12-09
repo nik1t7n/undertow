@@ -1,0 +1,1 @@
+Explain in detail how TCP congestion control works: slow start, congestion avoidance, fast retransmit, fast recovery, and how CUBIC and BBR differ. Use concrete numbers and a worked example.

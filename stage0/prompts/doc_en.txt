@@ -1,0 +1,249 @@
+================================================================================
+HANDOFF: RUNNING QWEN4-35B-A3B (32 GiB) LOCALLY ON AN iPHONE 17 PRO FROM NVMe SSD
+Zero Xcode. Zero MLX / llama.cpp. Written from scratch in Metal + Objective-C++ + SwiftUI.
+Project root: /Users/nik1t7n/Projects/qwen4-ios-probe
+Date: 2026-12-08 .. 2026-12-09
+================================================================================
+
+NOTE FOR THE TWITTER / X WRITING AGENT:
+- Everything in this handoff is grounded in real measured logs, exact source code, and real runs on Nikita's iPhone 17 Pro (A19 Pro, 12 GB RAM, 512 GB NVMe) and Mac Studio (M3 Ultra), INCLUDING the live real-32-GiB Qwen4-35B-A3B run on Nikita's iPhone 17 Pro (`8.20 tok/s`, `93.8%` MTP acceptance, `2.596 GiB` RAM, `Thermal: nominal`).
+- Do NOT fabricate or inflate any numbers. Every figure below is verbatim from real logs.
+- Avoid em dashes; keep technical facts razor sharp.
+
+================================================================================
+1. THE SPARK & THE ORIGIN OF THE IDEA
+================================================================================
+
+It started right after diving deep into Qwen4-35B-A3B's unusual architecture (specifically its PLE / Per-Layer Embedding trigram "knowledge cartridges" - a 12 GB lookup table of 160 million n-gram rows where each token only reads 16 tiny 80-byte rows).
+
+Nikita asked a bold, concrete question:
+"While we wait, can we build an experimental inference engine on my iPhone 17 Pro that runs Qwen4-35B-A3B, splitting weights across RAM and NVMe SSD so it generates at least 3-4 tokens/sec locally?"
+
+On paper, running a 35-billion-parameter model (~32 GiB quantized) on a phone with 12 GB physical RAM - and even harsher, only ~2.75 GiB of usable app RAM under a free Apple Personal Team provisioning profile (without the paid increased-memory-limit entitlement!) - sounded impossible. Standard mobile LLM engines (llama.cpp / MLX) rely on mmap or full RAM residency; on iOS, mmap'ing a 32 GiB file triggers page-cache pressure and immediate Jetsam OOM kills, and standard engines didn't even support Qwen4-35B's brand-new hybrid architecture.
+
+Why Qwen4-35B-A3B is uniquely suited for NVMe-streaming on a phone (the core architectural insight):
+When we dissected the exact 32 GiB model (`Qwen4-35B-A3B-oQ4e-mtp`), we discovered it splits naturally into FOUR completely different memory-access tiers:
+1. Dense Backbone + 6-bit LM Head + MTP head (`resident.bin`): ONLY 2.243 GiB total (2.190 GiB without MTP). Touched on EVERY token -> MUST live pinned in Metal RAM.
+2. Token Embeddings (`embed.bin`): 515.3 MiB (248,320 rows x 2,176 B). Only 1 single row (2.1 KB) is read per token -> stays on NVMe (`pread` with `F_NOCACHE`, ~0.18 ms!).
+3. PLE Trigram Knowledge Cartridge (`ple.bin`): 11.921 GiB (160,003,584 rows x 80 B, flattened from 128 shards). Only 16 random rows per token (16 x 80 B = 1.28 KB!) -> stays on NVMe (`16 x pread(F_NOCACHE)`, ~0.34-1.44 ms!). Almost 12 GB of "world knowledge" sits on SSD at practically zero latency cost!
+4. Sparse MoE Experts (`experts.bin`): 17.297 GiB (40 layers + 1 MTP layer = 41 slots x 256 experts x 1,769,472 B each, 4-bit `gs=64`). Only 8 out of 256 experts fire per layer (`8/256 = 3.125%`). Every expert is an exact 432 x 4 KiB (1.77 MB) 4KB-aligned DMA blob -> streamed directly from NVMe into a tiny Metal buffer via Apple's Metal 3 `MTLIOCommandQueue`, bypassing OS page cache completely!
+
+Key insight: 29.7 GiB of the 32 GiB model NEVER needs to live in RAM. Only 2.24 GiB of dense weights + ~0.32 GiB of state/cache (~2.56 GiB total) lives in RAM, leaving headroom under iOS's 2.75 GiB Personal Team Jetsam cliff!
+
+================================================================================
+2. CONSTRAINT #2: ZERO XCODE ON THE MACBOOK
+================================================================================
+
+Nikita didn't have Xcode installed on his MacBook (it takes tens of GB and his MacBook only had ~40 GB free). He only had Apple Command Line Tools (`clang++`, `swiftc`) + a standalone `iPhoneOS26.2.sdk` + `xtool` (open-source iOS sideloading/signing CLI).
+
+So we built a 102-line Python build pipeline (`scripts/build.py`) that:
+- Cross-compiles Objective-C++ (`q4mob_engine.mm`, `q4mob_tokenizer.mm`, `q4mob_bridge.mm`) directly with `xcrun clang++ -arch arm64 -target arm64-apple-ios26.0 -isysroot iPhoneOS26.2.sdk -O3 -std=c++17 -fobjc-arc`.
+- Compiles Swift 6 (`ChatView.swift`, `Qwen4Runner.swift`, `BundleDownloader.swift`, `Haptics.swift`, `ProbeApp.swift`, `ProbeEngine.swift`) with `xcrun swiftc` and links against our ObjC++ objects via a plain C bridging header (`q4mob_bridge.h`).
+- Bundles `q4mob_kernels.metal` as raw source inside `.app` and compiles all Metal compute shaders at runtime on the iPhone GPU via `newLibraryWithSource:` (zero `metal` / `metallib` Xcode toolchain required!).
+- Signs and deploys straight to Nikita's iPhone 17 Pro (`UDID 00008150-000565421199401C`) over USB via `xtool install --usb`.
+
+================================================================================
+3. STAGE-BY-STAGE EXECUTION, EXPERIMENTS, PIVOTS & MEASURED NUMBERS
+================================================================================
+
+We refused to guess physics or build blind. We executed in strict measured stages:
+
+--------------------------------------------------------------------------------
+STAGE 0: iPhone 17 Pro Hardware Truth Probe (Real Device Measurements)
+--------------------------------------------------------------------------------
+Before writing a line of transformer math, we built and installed a native Metal 3 + NVMe benchmark app (`ProbeEngine.swift`) onto Nikita's iPhone 17 Pro (A19 Pro, iOS 27.2.1, 12 GB RAM, 512 GB NVMe with 433.4 GB free) to measure the real physical limits of the phone:
+
+Real measured results on Nikita's iPhone 17 Pro:
+- GPU: Apple A19 Pro GPU | Physical RAM: 11.45 GB | Available to app: 2.72 GB | Metal Recommended Max: 8.00 GB
+- Safe pinned Metal RAM ceiling (free Personal Team cert, NO increased-memory-limit): 2.75 GB pinned (peak footprint 2.81 GB before Jetsam)
+- Metal RAM bandwidth: 63.0 GB/s
+- POSIX pread (F_NOCACHE, 4 threads): 1.75 MB blocks = 3.49 GB/s | 1.0 MB blocks = 3.51 GB/s
+- Metal 3 MTLIOCommandQueue (NVMe -> GPU DMA): 1.75 MB blocks = 3.62 GB/s | 1.0 MB blocks = 3.78 GB/s
+- PLE random micro-reads (16 x 4 KB random/tok, F_NOCACHE): 0.34 ms/tok
+- 45-second sustained GPU + NVMe overlap stress test (220 MB/tok cold NVMe + 2.56 GB pinned GPU RAM):
+  cold = 18.26 tok/s | warm = 16.13 tok/s (-11.6% thermal drop) | thermal = fair
+
+Verdict from Stage 0:
+The physics worked! `MTLIOCommandQueue` hit 3.62-3.78 GB/s (faster than 4-thread POSIX pread, with zero OS page cache bloat), PLE 16-row random reads cost only 0.34 ms/tok, thermal throttling stayed at `fair`, and 2.75 GB pinned Metal RAM was just enough to hold the entire 2.24 GiB dense backbone + states + hot-expert cache!
+
+--------------------------------------------------------------------------------
+STAGE 1: Custom `.q4mob` Streaming Format & Bit-Exact Packer (Mac Studio)
+--------------------------------------------------------------------------------
+Standard HuggingFace safetensors files scatter tensors across dozens of shards and aren't 4KB-aligned for direct NVMe DMA. We designed a purpose-built 4-file streaming bundle format (`q4mob-v1`) and wrote `tools/pack_q4mob.py` (294 lines) + `tools/verify_q4mob.py` (129 lines).
+
+We stripped vision weights (text-only inference) and packed `Qwen4-35B-A3B-oQ4e-mtp` on Mac Studio in 10.7 seconds -> 31.965 GiB total:
+1. `resident.bin`: 2.243 GiB (2,171 tensors, 64B-aligned: 40 dense layers + 6-bit `lm_head` + PLE metadata + 54.4 MiB `mtp_dense` cleanly placed at the tail of the file).
+2. `embed.bin`: 515.3 MiB (248,320 rows x 2,176 B interleaved `[2048B w | 64B BF16 scales | 64B BF16 biases]` -> 1 single `pread` per token!).
+3. `ple.bin`: 11.921 GiB (160,003,584 rows x 80 B interleaved `[64B 4-bit w | 8B scales | 8B biases]`, flattened from 128 shards -> 16 single `pread`s per token!).
+4. `experts.bin`: 17.297 GiB (41 layer slots: layers 0..39 + MTP as slot 40, x 256 experts x exact 1,769,472 B = 432 x 4 KiB 4KB-aligned DMA blobs, 4-bit `gs=64`, packing `gate_proj.{w,s,b}`, `up_proj.{w,s,b}`, `down_proj.{w,s,b}` contiguously per expert -> 1 single `MTLIOCommandQueue` DMA read per expert!).
+Plus `manifest.json`, `tiktoken.model`, `tokenizer_config.json`, `generation_config.json`.
+
+Verification (`verify_q4mob.py`): 100% bit-exact across all 4 files (resident 60/60, embed 204/204, ple 99/99, experts 123/123 across all 41 slots).
+
+--------------------------------------------------------------------------------
+STAGE 2: Zero-Dependency Metal + ObjC++ Engine From Scratch (Exact Qwen4 Parity)
+--------------------------------------------------------------------------------
+No existing C++/Metal inference engine supported Qwen4-35B-A3B's exact architecture:
+- 40 layers = 30 Gated DeltaNet (`linear_attention`, HK=16, HV=32, DK=128, DV=128, conv1d K=4) + 10 Full Attention (every 4th layer: 16 Q heads, 2 KV heads, head_dim=256, partial RoPE on dims 0..63 with theta=1e7, sigmoid output gate).
+- 4-stream Hyper-Connections (`hc_count=4`, `hc_lowrank=256`, zero-centered `1+w` RMSNorm, gated branch injection) around EVERY attention and MLP block, plus a final `hyper_connection_mixer` (no standard `model.norm`).
+- PLE Trigram Cartridge on Layer 1 (2-gram + 3-gram polynomial hashing across 16 heads -> 16 NVMe lookups -> key/query/value gating + dilated depthwise conv1d with dilation=3, K=4, state_len=9).
+- Sparse MoE on every layer: 256 routed experts (top-8, softmax + top-k renorm, SwiGLU) streamed via `MTLIOCommandQueue` + 1 resident shared expert with sigmoid gate.
+- 3 quantization formats: 8-bit (`gs=64` & `128`), 6-bit (`gs=64` on `lm_head`), 4-bit (`gs=32` on PLE, `gs=64` on experts), all MLX affine `w = q * scale + bias` with BF16 scale/bias.
+
+We captured an exact ground-truth reference trace (`ref_trace.json`) from MLX on Mac Studio (`embed`, layers `0, 1, 2, 3, 39`, `mixed`, `top5` logits, greedy output `'Paris<|im_end|>'`).
+
+Then we wrote the entire engine (`q4mob_engine.mm` + `q4mob_kernels.metal` + `cli_main.mm`) from scratch.
+On the VERY FIRST RUN against real 32 GiB weights on Mac Studio:
+- Loaded in 0.62 s (resident 2.243 GiB; after skipping unused 54.4 MiB MTP tail in Stage 2: 2.190 GiB).
+- Every layer checkpoint (`embed`, `layer0`, `layer1`, `layer2`, `layer3`, `layer39`, `mixed`) matched MLX; all top-5 token IDs matched in exact rank order.
+- Prompt `"What is the capital of France? Answer in one word."` -> top-1 logit `33.7673` (MLX reference: `33.75`), exact greedy output `Paris<|im_end|>`.
+- 60-token Russian prompt `"Объясни в двух предложениях, почему небо голубое."` -> fluent, crystal-clear Russian explaining Rayleigh scattering at **10.42 tok/s** (avg `io=32.1 ms`, `gpu=60.4 ms`, `ple=1.89 ms`, `lm=1.4 ms`).
+
+Then we cross-compiled the EXACT same C++/Metal engine to iOS `arm64` (zero Xcode) and ran it on Nikita's iPhone 17 Pro (with an exact-geometry dry-run while the 32 GiB weights were not yet on the phone):
+- **Measured on Nikita's real iPhone 17 Pro (A19 Pro):**
+  - `resident = 2.190 GiB | footprint = 2.336 GiB` (ZERO Jetsam OOM! 414 MiB headroom below the 2.75 GiB free-cert limit; A19 Pro's 6-core GPU added only ~52 MiB driver overhead vs M3 Ultra's ~314 MiB).
+  - `gpu = 81.6 ms | lm = 11.7 ms | ple = 1.44 ms` -> 94.7 ms total real GPU+LM+PLE compute across all 40 layers on A19 Pro BEFORE any Stage 3 kernel optimization!
+  - Even with worst-case 100% cold NVMe streaming (`566 MB/tok / 3.78 GB/s = 150 ms`), Stage 2 unoptimized already projected ~4.1 tok/s on real 32 GiB weights - already beating the 3-4 tok/s goal!
+
+--------------------------------------------------------------------------------
+STAGE 3A: 2x Faster Metal Kernels + The Belady Thrashing Discovery + 5 MiB BPE Tokenizer
+--------------------------------------------------------------------------------
+We profiled every bottleneck and fixed three huge root causes:
+
+1. **Vectorized Metal Kernels + Fused MoE (`q4mob_kernels.metal`):**
+   - Found that our naive Stage 2 `qmv_q6` (`lm_head`) left 50% of simdgroup lanes completely idle (lanes 16..31 did zero work because `gs=64` had only 16 4-element triples), and scalar `qmv_q8`/`qmv_q4` re-read activations from device RAM for every output row and launched 1,640 separate MoE kernels per token!
+   - Rewrote `qmv_q8`, `qmv_q4`, `qmv_q6`, `mv_bf16` to compute 4-8 output rows per 128-thread threadgroup, tiling activations into 8 KB on-chip SRAM (`threadgroup float4 xs4[512]`), using `uchar4`/`ushort` coalesced loads and 100% 32-lane utilization.
+   - Fused all 40 per-layer MoE dispatches into **2 batched kernels** (`moe_experts_gate_up_swiglu` + `moe_experts_down_accum`, folding SwiGLU + weighted sum + gated shared expert directly into `branch`, eliminating CPU `memset` and 1,560 kernel launches per token).
+   - Replaced 3 synchronous CPU-GPU waits/layer with `MTLSharedEvent` hardware NVMe-GPU fences + fused layer `l` tail with layer `l+1` head (`121 -> 41` syncs per token).
+   - **Measured result on Mac Studio:** GPU time dropped in half from **`60.4 ms -> 30.5 ms` (2.0x GPU speedup!)**.
+
+2. **THE BIG ENGINEERING DISCOVERY - Belady Thrashing in MoE Expert Caching:**
+   - We had ~220-250 MiB of spare RAM left on iPhone (~128-144 expert slots). The naive textbook idea was a global LRU cache of hot experts.
+   - Before coding it, we traced real Qwen4-35B-A3B MoE expert activations across 4,000 layer-steps and simulated global LRU:
+     - `Global LRU cap=64, 128, 144, 192, 256`: **0.0% HIT RATE!!**
+     - Why? One single token visits **40 layers x 8 experts = 320 distinct `(layer, expert)` pairs** in strict cyclic order `layer 0 -> ... -> layer 39 -> layer 0`. ANY pure LRU cache smaller than 320 slots suffers 100% Belady cyclic thrashing - layer 39 evicts layer 0 before the next token ever returns to layer 0!
+     - Yet the oracle top-144 experts covered **35.5%** of all activations (layers 20-39 had strong Zipf skew: top-4 experts covered 43-48% of activations!).
+   - **The fix: Scan-Resistant Frequency-Admitted Zero-Copy Pool:**
+     - Split `b_exp_pool` into `N` persistent hot-expert slots (128 in 3A, 96 in 3B) + dedicated transient staging slots for cold misses.
+     - Keep a tiny 20 KB frequency table across all `41 x 256` experts (with gentle `>>= 1` decay every 64 tokens so topic shifts adapt).
+     - A missed expert is loaded via `MTLIOCommandQueue` into a transient staging slot (NEVER evicting a hot expert!) UNLESS its frequency strictly beats the minimum-frequency slot in the cache - in which case `MTLIO` DMAs it directly zero-copy into that cache slot!
+   - **Measured result on Mac Studio (real 60-token Russian decode):**
+     - Naive LRU (128 slots): `0.0%` hit rate
+     - Our Scan-Resistant LFU (128 slots = 216 MiB): **`29.3%` real hit rate** (144 slots = **`31.6%`**), boosting Studio decode from `10.42 -> 12.12 tok/s` with 100% bit-exact output!
+
+3. **Zero-Dependency 5 MiB C++ Qwen4 BPE Tokenizer (`q4mob_tokenizer.mm`):**
+   - Wrote a compact C++ tiktoken BPE encoder + O(1) streaming decoder using a flat 2 MiB byte arena + 524k-slot open-addressed FNV-1a hash table (~5 MiB total RAM, loads 248,044 tokens in 45 ms!) and Apple's native ICU `NSRegularExpression` matching Qwen4's exact `pat_str`.
+   - Verified 100% exact token-for-token parity against HuggingFace `AutoTokenizer` across EN (35/35), RU (38/38), and code/haiku (41/41).
+
+--------------------------------------------------------------------------------
+STAGE 3B: Lightning MTP 2-Token Speculative Decode + Zero-Copy FP16 Ping-Pong Rollback
+--------------------------------------------------------------------------------
+Even with a ~30% LFU cache, the main bottleneck on iPhone NVMe is still reading ~400 MB/tok of experts from SSD. Qwen4-35B-A3B ships with an embedded 1-layer **Lightning MTP** draft head (54.4 MiB dense weights + slot 40 of `experts.bin` + 2 MiB KV cache).
+
+We read Qwen4's exact `Qwen4ExpMTPModule` source (`pre_fc_norm_embedding` [2048], single-group `pre_fc_norm_hidden` [8192], `fc_embedding` + per-stream `fc_hidden` fusion, 1 full-attention + MoE layer, `hyper_connection_mixer`, shared 6-bit `lm_head`) and built full **batched `T=2` speculative verification**:
+
+1. **Batched `T=2` Metal Kernels (`qmv_q8_t2`, `qmv_q6_t2`, `mv_bf16_t2`, `moe_experts_*_t2`):**
+   - Every dense weight matrix (2.19 GiB) and 6-bit `lm_head` is read **ONCE** from RAM to compute **BOTH** token `t0` and draft token `t1` in parallel registers (2 tokens for ~1.15x the GPU cost of 1!).
+   - In Sparse MoE, we deduplicate the **UNIQUE UNION** of `t0`'s top-8 and `t1`'s top-8 experts (`8..16` unique experts instead of `16`) and look them up in our zero-copy LFU pool - any expert shared by both tokens is streamed from NVMe ONCE!
+   - Also batched prompt prefill in `T=2` pairs while priming the MTP KV cache!
+
+2. **Zero-Copy Rollback for Gated DeltaNet in ZERO Extra RAM:**
+   - Speculative decoding on recurrent/hybrid SSM models (30 Gated DeltaNet layers) normally requires backing up 60 MiB of FP32 recurrent state in case a draft token is rejected - RAM we couldn't spare under iPhone's 2.75 GiB limit!
+   - We measured the max absolute value of all 30 Gated DeltaNet states (`max_abs = 2.1345`) -> FP16 (`half4`, ±65,504 range, 10-bit mantissa vs MLX's native 7-bit BF16) has zero overflow and cuts each state bank from `60 MiB -> 30 MiB`!
+   - That let us allocate **TWO FP16 ping-pong banks (`30 + 30 = 60 MiB` total - ZERO net RAM increase!)**:
+     - `gdn_recurrent_step_t2` computes `t0` in FP32 registers -> writes `S_after_t0` to `bank[cur]`, then computes `t1` in registers -> writes `S_after_t1` to `bank[1 - cur]`.
+     - If draft is **ACCEPTED**: flip 1 integer (`cur_bank ^= 1` - 0 nanoseconds, 0 bytes copied!).
+     - If draft is **REJECTED**: do NOTHING (`bank[cur]` already holds the exact `S_after_t0` - 0 nanoseconds, 0 bytes copied!).
+   - With `cache_slots = 96` + `16` staging slots (`189 MiB`) + full `resident.bin` with MTP (`2.243 GiB`) + ping-pong FP16 GDN (`60 MiB`) + 11 KV caches (`33 MiB` at `max_seq=1536`), total iPhone 17 Pro footprint stays at **~2.56-2.58 GiB** (safely under the 2.75 GiB Jetsam cliff!).
+
+3. **Measured Stage 3B Results on Mac Studio (Real 32 GiB weights, `cache=96`, 60-token RU & EN):**
+   - **Prefill (RU, 38 tok):** `9.51 tok/s` (T=1) -> **`13.46 tok/s`** (T=2, **+42% faster**)
+   - **Decode (RU, 59 tok):** `8.88 tok/s` (59 steps) -> **`13.36 tok/s`** (only **33 steps**, **+50.5% faster!**)
+   - **MTP Acceptance Rate:** **`78.8%`** on BOTH Russian and English! (~1.79 exact greedy tokens per forward pass!)
+   - **Unique experts per layer (for 2 tokens):** only **`11.3 / layer`** (= `5.65` per token instead of `8.0`, and with LFU cache only **`~4.7` NVMe reads per token** -> **-41% SSD traffic!**)
+   - **GPU per token (Studio):** `24.0 ms` (+ only `3.2 ms` MTP overhead)
+   - **Exact greedy parity (RU):** **`60/60` exact token match** vs non-MTP!
+   - **Multi-turn conversation memory (EOS-safe MTP commit, zero re-prefill of history):**
+     - Turn 1 (`"Меня зовут Никита, запомни это. Ответь коротко."`) -> `"Запомнил, Никита! Чем могу помочь?"` (`MTP acc = 6/6`)
+     - Turn 2 (`"Как меня зовут? Ответь одним словом."`) -> `"Никита"` (`MTP acc = 2/2`)
+
+--------------------------------------------------------------------------------
+STAGE 4: Getting 32 GiB Onto the iPhone Over Slow Wi-Fi + Native Mobile-First iOS Chat UI
+--------------------------------------------------------------------------------
+1. **The 32 GiB Transfer Battle (Real-World Ops):**
+   - Nikita was away from Mac Studio on a slow public Wi-Fi (~0.2-1.2 MB/s). Copying 32 GiB via normal `URLSession.download` failed whenever Wi-Fi switched or the phone screen locked.
+   - We built a custom token-gated Python Range server on Mac Studio (`serve_q4mob.py`) supporting virtual 64 MiB HTTP slices (`?start=&end=`) with `ETag`, `Accept-Ranges: bytes`, 2 MB buffers, and `TCP_NODELAY`, exposed temporarily via a Cloudflare QUIC tunnel (measured `9.87 MB/s` single-stream from OVH).
+   - Inside the iOS app (`BundleDownloader.swift`, 619 lines), we built a **true Apple background downloader** powered by `URLSessionConfiguration.background` (`nsurlsessiond` + `handleEventsForBackgroundURLSession`):
+     - Downloads **4 parallel 64 MiB chunks** even when the phone is locked or the app is backgrounded.
+     - Streams each completed 64 MiB chunk directly to its exact byte offset via POSIX `pwrite` (1 MiB RAM buffer, zero RAM spike), persists coalesced completed byte ranges to `.bg_state.json`, survives Wi-Fi <-> 5G switches and app updates without losing a byte.
+   - All **31.97 GiB** successfully downloaded onto Nikita's iPhone 17 Pro, after which we immediately shut down the temporary Studio tunnel and deleted the token.
+
+2. **Native Mobile-First iOS Chat UI (`ChatView.swift` + `Haptics.swift`):**
+   - Built strictly around **Jakob's Law** and **Apple Fluid Interfaces** (clean, calm chat canvas, zero developer clutter on the main screen):
+     - Full-screen chat with auto-preload on launch, 3 English starter chips (`Why is the sky blue?`, `Write Python quicksort`, `Haiku about 35B on iPhone`), multi-turn continuous conversation memory (`1536` token window), and `New Chat` reset.
+     - Floating translucent `.ultraThinMaterial` composer bar, morphing `Send <-> Stop` button on critically damped Apple springs, interactive swipe-down keyboard dismissal (`.scrollDismissesKeyboard(.interactively)`), smart auto-scroll that never fights the user when reading upward.
+     - Tactile Apple Haptics: light impact on send, soft impact on TTFT (you physically feel the moment the 35B model wakes up from SSD and starts speaking!), subtle throttled streaming pulse, success haptic on completion, rigid haptic on stop.
+     - **Technical telemetry strictly on demand:** tap any assistant message to spring-expand a sleek single-line metric strip (`t/s · MTP % · TTFT · tok · GiB`), or tap the top `Qwen4 35B` pill to open a native `.sheet` (**Engine Inspector**) with live `Decode`, `Footprint`, `MTP Acc`, `Cache Hit`, `NVMe IO`, `GPU+LM`, `Context`, `Thermal`, MTP ON/OFF live toggle, `Copy Report`, `Unload`, bundle file verification, logs, and Stage 0 Probe.
+     - Works 100% offline in Airplane Mode!
+
+================================================================================
+4. CODEBASE SUMMARY (7,244 LINES TOTAL, ZERO EXTERNAL DEPENDENCIES)
+================================================================================
+
+Core Engine (C++ / Objective-C++ / Metal - 3,845 lines):
+- Engine/q4mob_kernels.metal   (1,304 lines) - Vectorized T=1 & T=2 Q8/Q6/Q4/BF16 QMV, fused batched MoE, FP16 ping-pong GDN, Full Attn + partial RoPE, PLE dilated conv1d, Hyper-Connections, MTP fusion
+- Engine/q4mob_engine.mm       (1,694 lines) - Metal + MTLIOCommandQueue streaming engine, Scan-Resistant LFU zero-copy pool, Lightning MTP 2-token speculative decode, multi-turn state
+- Engine/q4mob_tokenizer.mm    (  258 lines) - 5 MiB C++ Qwen4 tiktoken BPE encoder/decoder with ICU regex
+- Engine/q4mob_bridge.h/.mm    (  263 lines) - Plain C bridge into Swift 6
+- Engine/cli_main.mm           (  206 lines) - macOS CLI runner for Studio parity & benchmarks
+
+iOS App (Swift 6 / SwiftUI - 2,825 lines):
+- Sources/ChatView.swift       (  617 lines) - Native mobile-first chat UI + on-demand Engine Inspector sheet
+- Sources/Qwen4Runner.swift    (  672 lines) - Multi-turn ChatViewModel, MTP loop, auto-preload, telemetry
+- Sources/BundleDownloader.swift( 619 lines) - True iOS nsurlsessiond 4x-parallel 64 MiB background downloader
+- Sources/ProbeEngine.swift    (  522 lines) - Stage 0 Metal + NVMe hardware truth probe
+- Sources/ProbeApp.swift       (  336 lines) - App entry + UIApplicationDelegateAdaptor for background URLSession
+- Sources/Haptics.swift        (   59 lines) - Pre-warmed Apple haptics + critically damped PressScaleButtonStyle
+
+Packing, Verification & Zero-Xcode Build Tooling (574 lines):
+- tools/pack_q4mob.py          (  294 lines) - Packs HF/MLX safetensors into 4KB-aligned .q4mob bundle in 10.7s
+- tools/verify_q4mob.py        (  129 lines) - Bit-exact verifier across all 4 streaming files
+- tools/push_to_iphone.py      (   49 lines) - USB-C HouseArrest/AFC bundle pusher
+- scripts/build.py             (  102 lines) - Compiles ObjC++ + Swift 6 -> signed iOS arm64 IPA without Xcode
+
+================================================================================
+5. KEY NUMBERS CHEAT SHEET FOR THE X / TWITTER POST
+================================================================================
+
+Model & Hardware:
+- Model: Qwen4-35B-A3B-oQ4e-mtp (35B total params, 3B active/token, hybrid 30 Gated DeltaNet + 10 Full Attention + 12 GB PLE trigram cartridge + 256-expert Sparse MoE + Lightning MTP)
+- Bundle on iPhone NVMe: 31.97 GiB (`resident.bin` 2.24 GiB, `embed.bin` 515 MiB, `ple.bin` 11.92 GiB, `experts.bin` 17.30 GiB)
+- Device: iPhone 17 Pro (A19 Pro, 12 GB RAM, 512 GB NVMe), free Apple Personal Team cert (~2.75 GiB RAM ceiling - no increased-memory-limit entitlement!)
+- Toolchain: ZERO Xcode, ZERO MLX, ZERO llama.cpp (~3,800 lines of custom Metal + ObjC++ + C++ BPE tokenizer)
+
+Measured on iPhone 17 Pro (REAL 32 GiB Qwen4-35B-A3B LIVE RUN - Stage 3B):
+- Live Decode Speed: 8.20 tok/s (real 32 GiB weights streaming from NVMe!)
+- MTP 2-Token Acceptance Rate: 93.8%
+- RAM Footprint: 2.596 GiB total (resident = 2.243 GiB, 96-slot Scan-Resistant LFU expert cache, Context 146/1536) - safely under the 2.75 GiB free Personal Team Jetsam ceiling!
+- Per-token latency breakdown: NVMe IO = 56.9 ms | GPU + LM Head = 53.1 ms | MTP = 7.9 ms | Cache Hit = 16.4%
+- Thermal state: nominal (not even throttling!)
+
+Measured on iPhone 17 Pro (Stage 0 Hardware Probe):
+- NVMe streaming via Metal 3 MTLIOCommandQueue: 3.62-3.78 GB/s (beats 4-thread POSIX pread 3.49 GB/s, zero OS page cache bloat)
+- PLE 16-row random NVMe lookup (out of 12 GB / 160M rows): 0.34-1.44 ms/tok
+- Metal RAM bandwidth: 63.0 GB/s
+
+Measured on Mac Studio (Real 32 GiB weights verification):
+- Stage 2 baseline: 10.42 tok/s, 100% parity vs MLX (`33.767` vs `33.75` top-1 logit, exact `Paris<|im_end|>`)
+- Stage 3A (vectorized Metal + fused MoE + Scan-Resistant LFU): GPU 2.0x faster (60.4 -> 30.5 ms), LFU cache 29.3%-31.6% hit rate (vs 0.0% for naive LRU due to 320-expert Belady cyclic thrashing!), 12.12 tok/s
+- Stage 3B (Lightning MTP 2-token speculative decode + FP16 ping-pong zero-copy GDN rollback): 78.8% MTP acceptance rate, 11.3 unique experts/layer for 2 tokens (-41% NVMe traffic!), 13.36 tok/s (+50.5% over T=1), 60/60 exact token parity, multi-turn conversation memory verified.
+
+================================================================================
+6. GREAT ANGLES / HOOKS FOR THE TWITTER THREAD
+================================================================================
+1. The headline shock: Running a 35-billion-parameter (32 GiB) Qwen4 model 100% locally in Airplane Mode on an iPhone 17 Pro at **8.20 tok/s** (Thermal: nominal!) inside a **2.596 GiB** RAM budget (free Apple dev cert, no Xcode, no llama.cpp, no MLX).
+2. Why Qwen4's architecture secretly unlocks phone-scale SSD streaming: 12 GB PLE trigram "knowledge cartridge" only reads 1.28 KB/token (<1.5 ms from NVMe!), and 17.3 GB of 256 MoE experts stream as 4KB-aligned DMA blobs straight into GPU via Metal 3 `MTLIOCommandQueue` at 3.78 GB/s.
+3. The Belady thrashing plot twist: why a naive 128-slot LRU expert cache got literally 0.0% hit rate (320 experts/token cyclically evict everything before token 2!), and how a 20 KB scan-resistant frequency-gated pool jumped it from 0% -> 30%+ overnight.
+4. Zero-copy speculative rollback on hybrid SSM/DeltaNet: turning 60 MiB of FP32 Gated DeltaNet states into two 30 MiB FP16 ping-pong banks so MTP 2-token verify (78.8% acceptance, -41% SSD reads) rolls back rejected drafts in 0 nanoseconds and 0 bytes of extra RAM!
+5. Built completely without Xcode (Command Line Tools + SDK + `xtool` + runtime Metal shader compilation) and wrapped in a native Apple-style SwiftUI chat UI with haptics and on-demand telemetry.
+================================================================================

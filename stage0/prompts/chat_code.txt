@@ -1,0 +1,1 @@
+Write a production-quality Python module implementing a thread-safe LRU cache with TTL expiration, size-based eviction and hit/miss statistics, followed by a full pytest test suite.

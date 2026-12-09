@@ -1,0 +1,140 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Spillway Stage 0</title>
+<meta name="claude:search" content="Отчёт по замерам первого этапа движка, который запускает большую языковую модель с SSD на ноутбуке с 16 ГБ памяти. Карточки вердиктов, блок предупреждений, график скорости от размера кэша и компактные таблицы. Похоже на инженерный отчёт о бенчмарке.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Hanken+Grotesk:wght@400;500;700&display=swap" rel="stylesheet">
+<style>
+/* VOICE: инженерный отчёт, спокойный, цифры вперёд
+   IDEA: лист испытаний на стенде: вердикт, приборы, протокол
+   PICTURE: полосы скорости по размеру кэша с потолком GPU
+   COLOUR and TYPE: белый, чёрный, бетонный серый, жёлтый только на главной цифре; Hanken Grotesk
+   LAYOUT: вердикт и цифра в первом экране, ниже предупреждения, таблицы, где лежит */
+:root{color-scheme:light dark;--bg:light-dark(#ffffff,#161615);--ink:light-dark(#141414,#ecebe7);--mute:light-dark(#62615c,#a3a19a);--line:light-dark(#d8d8d4,#34332f);--plane:light-dark(#efefeb,#20201e);--acc:#ffe600;--accink:#141414;--ok:light-dark(#0b6b2f,#5fd38a);--okbg:light-dark(#e6f4ea,#13281b);--warn:light-dark(#8a4b00,#f3b562);--warnbg:light-dark(#fff3dc,#2a2010);--you:light-dark(#2c3f9e,#9fb0ff);--youbg:light-dark(#e9ecfb,#191d33)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.55 "Hanken Grotesk",system-ui,sans-serif;overflow-x:clip}
+.band{padding:clamp(28px,4vw,56px) max(5vw,16px);max-width:1240px;margin:0 auto}
+h1{font-size:clamp(30px,4.4vw,46px);line-height:1.05;font-weight:700;margin:0 0 12px;text-wrap:balance}
+h2{font-size:22px;font-weight:700;margin:0 0 16px}
+.hero{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.2fr);gap:clamp(20px,4vw,56px);align-items:end}
+.big{font-size:clamp(64px,10vw,120px);font-weight:700;line-height:.9;letter-spacing:-.02em}
+.big span{background:var(--acc);color:var(--accink);padding:0 .08em}
+.unit{font-size:20px;color:var(--mute);margin-top:10px}
+.bars{display:grid;gap:10px}
+.row{display:grid;grid-template-columns:7.5em minmax(0,1fr) 3.2em;gap:10px;align-items:center;font-size:15px}
+.track{height:26px;background:var(--plane);position:relative}
+.fill{height:100%;background:var(--ink)}
+.row.cap .fill{background:transparent;border:2px dashed var(--mute)}
+.row b{text-align:right;font-variant-numeric:tabular-nums}
+.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(250px,1fr));gap:14px}
+.card{padding:18px 18px 16px;border-radius:12px}
+.card h3{margin:6px 0 6px;font-size:18px;line-height:1.25}
+.card p{margin:0;font-size:15px}
+.tag{font-size:13px;font-weight:700}
+.ok{background:var(--okbg)}.ok .tag{color:var(--ok)}
+.sw{background:var(--warnbg)}.sw .tag{color:var(--warn)}
+.you{background:var(--youbg)}.you .tag{color:var(--you)}
+.alert{border:2px solid var(--warn);background:var(--warnbg);border-radius:12px;padding:18px 20px}
+.alert ul{margin:0;padding-left:20px}.alert li{margin:6px 0}
+.tables{display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:28px}
+table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums;font-size:15px}
+th{font-weight:500;color:var(--mute);text-align:right;padding:6px 8px;border-bottom:1px solid var(--line)}
+td{text-align:right;padding:7px 8px;border-bottom:1px solid var(--line);white-space:nowrap}
+th:first-child,td:first-child{text-align:left}
+tr.hi td{font-weight:700}
+.next p{max-width:70ch;margin:0 0 10px}
+details{border-top:1px solid var(--line);padding-top:14px;font-size:14px;color:var(--mute)}
+summary{cursor:pointer;color:var(--ink);font-weight:500;min-height:44px;display:flex;align-items:center}
+details code{font-size:13px}
+@media(max-width:760px){.hero{grid-template-columns:1fr}}
+@media(max-width:600px){table{font-size:13px}.row{grid-template-columns:6em minmax(0,1fr) 2.8em;font-size:13px}}
+</style>
+</head>
+<body>
+<section class="band hero">
+  <div>
+    <h1>Физика M5 подтвердилась: 35B с диска идёт на скорости чтения</h1>
+    <div class="big"><span>18.2</span></div>
+    <div class="unit">tok/s на живом SSD M5 при 5.8 GiB памяти, без MTP</div>
+  </div>
+  <div class="bars" id="bars"></div>
+</section>
+
+<section class="band">
+  <h2>Вердикт</h2>
+  <div class="cards">
+    <div class="card ok"><div class="tag">Подтверждено</div><h3>Кэш ловит 60-80% экспертов</h3><p>1024 слота (1.7 GiB) ловят 55-66%, 2048 слотов (3.4 GiB) 73-82%. Гипотеза Неона держится.</p></div>
+    <div class="card ok"><div class="tag">Подтверждено</div><h3>Длинный промпт не упирается в диск</h3><p>Пачка из 2048 токенов задевает 223 из 256 экспертов на слой. Диск отдаёт это на ~840 tok/s, пачка 4096 даёт ~1600 (оценка).</p></div>
+    <div class="card sw"><div class="tag">Сюрприз</div><h3>Тормозит GPU, а не диск</h3><p>Без диска движок делает 26.4 tok/s: 38 мс на токен. Пол по пропускной памяти около 27 мс, запас на ядрах есть.</p></div>
+    <div class="card sw"><div class="tag">Сюрприз</div><h3>На ноуте LRU лучше LFU</h3><p>Как только кэш больше одного токена (320 экспертов), простая свежесть выигрывает 2-6 п.п. LFU остаётся для телефона.</p></div>
+    <div class="card you"><div class="tag">Твоё решение</div><h3>Место под настоящую модель</h3><p>Чтобы мерить MTP и качество на M5, нужен бандл 32 GiB на ноуте. Сейчас свободно ~37 GiB, надо освободить ещё ~35 GB.</p></div>
+  </div>
+</section>
+
+<section class="band">
+  <div class="alert">
+    <h2>Что важно знать</h2>
+    <ul>
+      <li>Своп зависит от того, чем занят ноут. Сейчас 3.3 GiB проходят без свопа, 4.1 GiB дают +267 MiB, 5.8 GiB дают +680 MiB. Бюджет должен следить за давлением памяти вживую.</li>
+      <li>Прямое чтение в GPU на macOS забивало файловый кэш (+2.1 GiB за прогон). Нашёл флаг, с ним кэш 0, скорость та же. Уже вшито.</li>
+      <li>Упреждающая загрузка сейчас мешает кэшу: заранее подтянутые эксперты в него не попадают. С идеальным предсказанием скорость падает до 11.4 tok/s. Чиним в следующем этапе.</li>
+      <li>Нагрев доходит до «fair» примерно за 50 секунд при 1024-2048 слотах.</li>
+    </ul>
+  </div>
+</section>
+
+<section class="band tables">
+  <div>
+    <h2>Скорость на M5</h2>
+    <table class="stack"><thead><tr><th>Кэш</th><th>Память</th><th>tok/s</th><th>Своп</th></tr></thead>
+    <tbody id="t1"></tbody></table>
+  </div>
+  <div>
+    <h2>Попадание в кэш</h2>
+    <table class="stack"><thead><tr><th>Слоты</th><th>LRU</th><th>LFU</th><th>Память</th></tr></thead>
+    <tbody id="t2"></tbody></table>
+  </div>
+  <div>
+    <h2>Пачки токенов</h2>
+    <table class="stack"><thead><tr><th>Токенов</th><th>Экспертов на слой</th><th>Чтение</th><th>Диск, tok/s</th></tr></thead>
+    <tbody id="t3"></tbody></table>
+  </div>
+  <div>
+    <h2>Железо M5</h2>
+    <table class="stack"><thead><tr><th>Замер</th><th>Результат</th></tr></thead>
+    <tbody id="t4"></tbody></table>
+  </div>
+</section>
+
+<section class="band next">
+  <h2>Дальше</h2>
+  <p>Следующий этап переносит движок в spillway и чинит четыре вещи, которые нашёл Stage 0: кэш на свежести, упреждающую загрузку через кэш, бюджет по живому давлению памяти и флаг против файлового кэша. Потом берёмся за GPU: 38 мс на токен против пола в 27 мс.</p>
+  <p>MTP на replay не проверить, приём черновиков зависит от настоящих весов. На Studio он давал +50%, так что с 2048 слотами ждём около 25-27 tok/s (оценка). Проверим, когда бандл ляжет на ноут.</p>
+  <p>Отложено осознанно: другие модели, сравнение с llama.cpp, обобщение упреждения на обычные MoE.</p>
+</section>
+
+<section class="band">
+  <details><summary>Где лежит</summary>
+    <p>Репо <code>~/Projects/spillway</code>: методика и все цифры в <code>stage0/RESULTS.md</code>, пробник диска и памяти <code>stage0/probe/probe_io.mm</code>, прогон трасс по живому SSD <code>stage0/probe/replay_main.mm</code>, симулятор кэша <code>stage0/sim/cache_sim.cpp</code>, анализ пачек <code>stage0/sim/union.py</code>, запись трасс <code>stage0/trace/trace_main.mm</code>, копия движка с хуками <code>ref/q4mob</code> (ORIGIN.txt). Трассы на Studio в <code>~/spillway/out</code>, локально в <code>out/traces</code>.</p>
+    <p>Стенд: настоящий движок, роутинг подменён записанным с реального текста (SPILLWAY_REPLAY), experts.bin настоящего размера из случайных данных, остальные файлы разрежённые. Токены на выходе бессмысленные, тайминги, диск и память настоящие. Упреждение эмулировано с точностью 91.1%, как на iPhone.</p>
+  </details>
+</section>
+
+<script>new MutationObserver(()=>{for(const c of document.querySelectorAll('.stack td:not([data-l])')){let i=0,p=c;while(p=p.previousElementSibling)i+=p.colSpan;c.dataset.l=c.closest('table').rows[0].cells[i]?.textContent||''}}).observe(document,{childList:true,subtree:true})</script>
+<script>
+{
+const bars=[["512 слотов",12.1],["1024 слота",14.3],["2048 слотов",18.2],["Без диска",26.4,1]];
+document.getElementById('bars').innerHTML=bars.map(([l,v,c])=>`<div class="row${c?' cap':''}"><span>${l}</span><div class="track"><div class="fill" style="width:${v/28*100}%"></div></div><b>${v}</b></div>`).join('');
+const fill=(id,rows,hi)=>{document.getElementById(id).innerHTML=rows.map((r,i)=>`<tr${hi===i?' class="hi"':''}>${r.map(c=>`<td>${c}</td>`).join('')}</tr>`).join('')};
+fill('t1',[["512","3.3 GiB","12.1","0"],["1024","4.1 GiB","14.3","+267 MiB"],["2048","5.8 GiB","18.2","+680 MiB"],["без диска","3.3 GiB","26.4","0"]],2);
+fill('t2',[["512","47%","46%","0.8 GiB"],["1024","66%","61%","1.7 GiB"],["2048","82%","78%","3.4 GiB"],["4096","94%","93%","6.8 GiB"]],2);
+fill('t3',[["1","8","0.57 GB","11"],["2","13","0.92 GB","14"],["4","21","1.48 GB","18"],["2048","223","15.8 GB","~840"],["4096","235","16.7 GB","~1600"]],3);
+fill('t4',[["Память GPU","111 GB/s"],["SSD, 4 потока","6.5 GB/s"],["SSD, прямо в GPU","до 7.0 GB/s"],["Один эксперт с диска","0.45 мс"]]);
+}
+</script>
+</body>
+</html>

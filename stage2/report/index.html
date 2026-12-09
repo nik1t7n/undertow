@@ -1,0 +1,123 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Undertow Stage 2</title>
+<meta name="claude:search" content="Отчёт третьего этапа движка 35B с SSD на ноутбуке: конвейер команд GPU без ожиданий процессора, замеры до и после. Карточки вердиктов, блок предупреждений, график скорости от размера кэша и компактные таблицы. Похоже на инженерный отчёт о бенчмарке.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Hanken+Grotesk:wght@400;500;700&display=swap" rel="stylesheet">
+<style>
+/* VOICE: инженерный отчёт, спокойный, цифры вперёд
+   IDEA: лист испытаний на стенде: вердикт, приборы, протокол
+   PICTURE: полосы скорости по режимам памяти, с MTP и без
+   COLOUR and TYPE: белый, чёрный, бетонный серый, жёлтый только на главной цифре; Hanken Grotesk
+   LAYOUT: вердикт и цифра в первом экране, ниже предупреждения, таблицы, где лежит */
+:root{color-scheme:light dark;--bg:light-dark(#ffffff,#161615);--ink:light-dark(#141414,#ecebe7);--mute:light-dark(#62615c,#a3a19a);--line:light-dark(#d8d8d4,#34332f);--plane:light-dark(#efefeb,#20201e);--acc:#ffe600;--accink:#141414;--ok:light-dark(#0b6b2f,#5fd38a);--okbg:light-dark(#e6f4ea,#13281b);--warn:light-dark(#8a4b00,#f3b562);--warnbg:light-dark(#fff3dc,#2a2010);--you:light-dark(#2c3f9e,#9fb0ff);--youbg:light-dark(#e9ecfb,#191d33)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.55 "Hanken Grotesk",system-ui,sans-serif;overflow-x:clip}
+.band{padding:clamp(28px,4vw,56px) max(5vw,16px);max-width:1240px;margin:0 auto}
+h1{font-size:clamp(30px,4.4vw,46px);line-height:1.05;font-weight:700;margin:0 0 12px;text-wrap:balance}
+h2{font-size:22px;font-weight:700;margin:0 0 16px}
+.hero{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.2fr);gap:clamp(20px,4vw,56px);align-items:end}
+.big{font-size:clamp(64px,10vw,120px);font-weight:700;line-height:.9;letter-spacing:-.02em}
+.big span{background:var(--acc);color:var(--accink);padding:0 .08em}
+.unit{font-size:20px;color:var(--mute);margin-top:10px}
+.bars{display:grid;gap:10px}
+.row{display:grid;grid-template-columns:7.5em minmax(0,1fr) 3.2em;gap:10px;align-items:center;font-size:15px}
+.track{height:26px;background:var(--plane);position:relative}
+.fill{height:100%;background:var(--ink)}
+.row.cap .fill{background:transparent;border:2px dashed var(--mute)}
+.row b{text-align:right;font-variant-numeric:tabular-nums}
+.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(250px,1fr));gap:14px}
+.card{padding:18px 18px 16px;border-radius:12px}
+.card h3{margin:6px 0 6px;font-size:18px;line-height:1.25}
+.card p{margin:0;font-size:15px}
+.tag{font-size:13px;font-weight:700}
+.ok{background:var(--okbg)}.ok .tag{color:var(--ok)}
+.sw{background:var(--warnbg)}.sw .tag{color:var(--warn)}
+.you{background:var(--youbg)}.you .tag{color:var(--you)}
+.alert{border:2px solid var(--warn);background:var(--warnbg);border-radius:12px;padding:18px 20px}
+.alert ul{margin:0;padding-left:20px}.alert li{margin:6px 0}
+.tables{display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:28px}
+table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums;font-size:15px}
+th{font-weight:500;color:var(--mute);text-align:right;padding:6px 8px;border-bottom:1px solid var(--line)}
+td{text-align:right;padding:7px 8px;border-bottom:1px solid var(--line);white-space:nowrap}
+th:first-child,td:first-child{text-align:left}
+tr.hi td{font-weight:700}
+.next p{max-width:70ch;margin:0 0 10px}
+details{border-top:1px solid var(--line);padding-top:14px;font-size:14px;color:var(--mute)}
+summary{cursor:pointer;color:var(--ink);font-weight:500;min-height:44px;display:flex;align-items:center}
+details code{font-size:13px}
+@media(max-width:760px){.hero{grid-template-columns:1fr}}
+@media(max-width:600px){table{font-size:13px}.row{grid-template-columns:6em minmax(0,1fr) 2.8em;font-size:13px}}
+</style>
+</head>
+<body>
+<section class="band hero">
+  <div>
+    <h1>GPU больше не ждёт процессор между слоями</h1>
+    <div class="big"><span>+17%</span></div>
+    <div class="unit">без диска: 37.5 → 32 мс на токен, токены те же</div>
+  </div>
+  <div class="bars" id="bars"></div>
+</section>
+
+<section class="band">
+  <h2>Вердикт</h2>
+  <div class="cards">
+    <div class="card ok"><div class="tag">Сделано</div><h3>Конвейер на слой вперёд</h3><p>Команды следующего слоя уже лежат в очереди. GPU сам ждёт сигнала «слоты выбраны», а пока ждёт, считает общий эксперт.</p></div>
+    <div class="card ok"><div class="tag">Подтверждено</div><h3>Паритет 8 из 8</h3><p>Обычный режим, MTP, 512 слотов и бюджет по памяти: те же токены, что у Studio. Эталонный вопрос даёт «Paris».</p></div>
+    <div class="card sw"><div class="tag">Сюрприз</div><h3>Как ждать, решает питание</h3><p>Процессор, крутящийся в ожидании, отнимает у GPU и SSD общий бюджет ноутбука: с диском это −3-7%. Когда впереди диск, процессор теперь спит короткими паузами.</p></div>
+    <div class="card sw"><div class="tag">Сюрприз</div><h3>С диском выигрыш скромный</h3><p>+3-9%. Когда в слое промах, GPU ждёт уже диск, ~0.5 мс на слой. Конвейер это не прячет.</p></div>
+    <div class="card you"><div class="tag">Твоё решение</div><h3>Stage 3: спрятать задержку диска</h3><p>Грузить экспертов раньше, на два слоя вперёд и по черновикам MTP. Это главный резерв там, где кэша не хватает.</p></div>
+  </div>
+</section>
+
+<section class="band">
+  <div class="alert">
+    <h2>Что важно знать</h2>
+    <ul>
+      <li>Старый синхронный путь пока оставлен за переключателем для сравнения. Уберу, когда конвейер отработает на длинных текстах.</li>
+      <li>Голова MTP всё ещё работает синхронно, 3-7 мс на шаг. Это следующий кусок для конвейера.</li>
+      <li>До пола по пропускной памяти (~27 мс) осталось 4-6 мс: это пробуждение процессора 40 раз за токен.</li>
+    </ul>
+  </div>
+</section>
+
+<section class="band tables">
+  <div>
+    <h2>До и после, M5</h2>
+    <table class="stack"><thead><tr><th>Замер</th><th>Было</th><th>Стало</th></tr></thead>
+    <tbody id="t1"></tbody></table>
+  </div>
+  <div>
+    <h2>Как ждать: без диска и с диском</h2>
+    <table class="stack"><thead><tr><th>Ожидание</th><th>Без диска, мс</th><th>С диском, tok/s</th></tr></thead>
+    <tbody id="t2"></tbody></table>
+  </div>
+</section>
+
+<section class="band next">
+  <h2>Дальше</h2>
+  <p>На ноуте с 16 ГБ кэш ловит 60-75% экспертов, и в большинстве слоёв есть хотя бы один промах. Тогда GPU ждёт диск: роутер решает, загрузка стартует, и только через ~0.5 мс считаются эксперты. Stage 3 начинает загрузку раньше: предсказание на два слоя вперёд, упреждение по черновикам MTP и перевод головы MTP на тот же конвейер.</p>
+</section>
+
+<section class="band">
+  <details><summary>Где лежит</summary>
+    <p>Коммит a7f947d в <code>nik1t7n/undertow</code>. Конвейер: <code>forward_40_pipe</code> в <code>engine/q4mob_engine.mm</code>, старый путь <code>UNDERTOW_SYNC=1</code>. Обоснование и все замеры: <code>docs/decisions.md</code>, D7.</p>
+  </details>
+</section>
+<script>new MutationObserver(()=>{for(const c of document.querySelectorAll('.stack td:not([data-l])')){let i=0,p=c;while(p=p.previousElementSibling)i+=p.colSpan;c.dataset.l=c.closest('table').rows[0].cells[i]?.textContent||''}}).observe(document,{childList:true,subtree:true})</script>
+<script>
+{
+const bars=[["Синхронно",26.9],["Конвейер",31.3]];
+document.getElementById('bars').innerHTML=bars.map(([l,v])=>`<div class="row"><span>${l}</span><div class="track"><div class="fill" style="width:${v/34*100}%"></div></div><b>${v}</b></div>`).join('');
+const fill=(id,rows,hi)=>{document.getElementById(id).innerHTML=rows.map((r,i)=>`<tr${hi===i?' class="hi"':''}>${r.map(c=>`<td>${c}</td>`).join('')}</tr>`).join('')};
+fill('t1',[["Без диска, tok/s","26.9","30.3-31.3"],["2048 слотов, tok/s","19.3-19.9","20.4-20.9"],["Код, 1024, tok/s","14.4-14.5","14.6"],["Русский + MTP, 1024","15.2-16.8","17.1"],["Ожиданий на токен","42","0"]],0);
+fill('t2',[["Синхронно","37.5","14.5"],["Кручение","30.2","13.6-14.1"],["Паузы 10 мкс","34.2","14.5-14.6"],["По ситуации","31.3-33.2","14.6"]],3);
+}
+</script>
+</body>
+</html>

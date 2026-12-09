@@ -37,7 +37,7 @@ int main(int argc, char** argv) {
     @autoreleasepool {
         if (argc < 2) { fprintf(stderr, "usage: undertow_cli BUNDLE [options]\n"); return 2; }
         std::string bundle = argv[1], metal = "engine/q4mob_kernels.metal", prompt_file, ids_arg, json_out;
-        int max_new = 128, cache = 1024, max_drafts = 3, prefk = 9;
+        int max_new = 128, cache = 1024, max_drafts = 0, prefk = -1;  // 0 / -1 = online-tuned
         bool mtp = false;
         for (int i = 2; i < argc; ++i) {
             std::string a = argv[i];
@@ -145,14 +145,14 @@ int main(int argc, char** argv) {
         printf("\nTEXT: %s\n", tok.decode(gen).c_str());
         printf("RESULT prefill=%.2f tok/s decode=%.2f tok/s steps=%d tok/step=%.2f draft_acc=%.1f%% io=%.1f gpu=%.1f busy=%.1f "
                "mtp=%.1f ms/tok hit=%.1f%% pref=%.1f%% fp=%.3f GiB slots=%d shrinks=%d grows=%d swap_delta=%.0f MiB "
-               "swapouts=%llu thermal=%s policy=%s ws=%.0f\n",
+               "swapouts=%llu thermal=%s policy=%s ws=%.0f prefK=%d drafts=%d tuner_moves=%d\n",
                prompt.size() / std::max(1e-9, t_prefill), dec_n / std::max(1e-9, t_decode), steps,
                steps ? double(dec_n) / steps : 0.0, drafted ? 100.0 * accepted / drafted : 0.0,
                dt.expert_io_ms * per, dt.gpu_ms * per, dt.gpu_busy_ms * per, dt.mtp_ms * per,
                dt.cache_total ? 100.0 * dt.cache_hits / dt.cache_total : 0.0,
                dt.prefetch_issued ? 100.0 * dt.prefetch_hits / dt.prefetch_issued : 0.0,
                eng.footprint_gib(), eng.cache_active_slots(), eng.governor_shrinks(), eng.governor_grows(),
-               swap_used_mib() - sw0, (unsigned long long)(swapouts() - so0), thermal(), eng.cache_lru() ? "lru" : "lfu", eng.cache_working_set());
+               swap_used_mib() - sw0, (unsigned long long)(swapouts() - so0), thermal(), eng.cache_lru() ? "lru" : "lfu", eng.cache_working_set(), eng.prefetch_k_now(), eng.mtp_drafts_now(), eng.tuner_moves());
         return 0;
     }
 }

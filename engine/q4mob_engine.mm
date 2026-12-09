@@ -4,6 +4,7 @@
 #import <mach/mach.h>
 
 #include "q4mob_engine.h"
+#include "online_tuner.h"
 
 #include <algorithm>
 #include <array>
@@ -317,6 +318,7 @@ int32_t argmax_logits(const float* lg, std::vector<std::pair<int32_t, float>>* t
 }  // namespace
 
 struct Engine::Impl {
+    static constexpr int kStagingSlots = 32;  // two staging banks of 16 for L/L+1 prefetches
     id<MTLDevice> device = nil;
     id<MTLCommandQueue> queue = nil;
     id<MTLIOCommandQueue> io_queue = nil;
@@ -394,8 +396,18 @@ struct Engine::Impl {
     // Slots [0 .. cache_slots-1]: persistent hot cache
     // Slots [cache_slots .. cache_slots+31]: 32 transient staging slots (double-buffered 2x16 for L->L+1 prefetch!)
     int cache_slots = 0;
-    int prefetch_k = 9; // 0 = OFF, 6..9 = top-K cross-layer speculative prefetch L->L+1 (K=9 optimal!)
-    static constexpr int kStagingSlots = 32;
+    // L->L+1 prefetch depth K (candidates from the predicted router; up to K uncached ones are loaded).
+    // prefetch_k < 0 (default): K is a knob of the online tuner (online_tuner.h), measured by ms per token;
+    // 0 = off; > 0 = fixed K. MTP draft depth is the tuner's other knob when the caller asks for auto (<= 0).
+    int prefetch_k = -1;
+    static constexpr int kPrefMax = kStagingSlots / 2;  // a staging bank
+    undertow::OnlineTuner tuner;
+    int knob_prefk = -1, knob_drafts = -1;
+    int cur_prefk() const { return prefetch_k >= 0 ? std::min(prefetch_k, int(kPrefMax)) : tuner.value(knob_prefk); }
+    void ensure_knobs(bool auto_drafts) {
+        if (prefetch_k < 0 && knob_prefk < 0) knob_prefk = tuner.add(1, kPrefMax, kTopK);
+        if (auto_drafts && mtp.enabled && knob_drafts < 0) knob_drafts = tuner.add(1, 3, 1);
+    }
     id<MTLBuffer> b_exp_pool = nil;
     std::vector<int32_t> slot_key;
     std::array<int16_t, kTotalLayerSlots * kExperts> key_to_slot;
@@ -1495,11 +1507,12 @@ struct Engine::Impl {
             double t_start = now_ms();
             double t_embed = 0, t_ple = 0, sw_route = 0;
             int total_hits = 0, total_lookups = 0, total_uniq = 0, total_pref_hits = 0, total_pref_issued = 0;
-            const bool use_prefetch = (prefetch_k > 0 && T <= 2);
+            const bool use_prefetch = (cur_prefk() > 0 && T <= 2);
             PrefetchState pref;
             id<MTLIOCommandBuffer> bank_pref_iocb[2] = {nil, nil};  // last prefetch into each staging bank
             begin_forward(T);
             io_lat_us.store(0);
+
 
             double t0 = now_ms();
             for (int b = 0; b < T; ++b) load_embed_into_hyper(toks[b], b);
@@ -1567,6 +1580,7 @@ struct Engine::Impl {
                 @autoreleasepool {
                     wait_router(l, prev_io);
                     double sw_r0 = now_ms();
+
                     int req_exp[32];
                     float req_w[32];
                     const float* rlog = static_cast<const float*>([b_router contents]);
@@ -1578,9 +1592,9 @@ struct Engine::Impl {
                     const bool want_next_pref = use_prefetch && (l >= 1) && (l + 1 < kLayers) && !layers[l + 1].has_ple;
                     if (want_next_pref) {
                         const float* prlog = static_cast<const float*>([b_pred_router contents]);
-                        router_top_k_union(prlog, T, std::min(prefetch_k, 12), prefetch_tau, pred_cand_exp, pred_cand_n);
+                        router_top_k_union(prlog, T, cur_prefk(), prefetch_tau, pred_cand_exp, pred_cand_n);
                     }
-                    if (want_next_pref && swr && swr->pref_prec >= 0.0f) pred_cand_n = swr->predict_next(std::min(prefetch_k, 12), pred_cand_exp);
+                    if (want_next_pref && swr && swr->pref_prec >= 0.0f) pred_cand_n = swr->predict_next(cur_prefk(), pred_cand_exp);
 
                     uint32_t slots[32] = {};
                     MoeExpertParamsTN mp_tn{};
@@ -1630,8 +1644,7 @@ struct Engine::Impl {
                         int nl = l + 1;
                         int next_bank_base = cache_slots + (nl & 1) * 16;
                         int np = 0, n_stage = 0;
-                        int max_np = std::min(prefetch_k, 12);
-                        for (int i = 0; i < pred_cand_n && np < max_np; ++i) {
+                        for (int i = 0; i < pred_cand_n && np < cur_prefk(); ++i) {
                             int e = pred_cand_exp[i];
                             int key = nl * kExperts + e;
                             if (key_to_slot[key] >= 0) continue;
@@ -1723,7 +1736,7 @@ struct Engine::Impl {
             double sw_gpu_busy = 0, sw_route = 0; int sw_syncs = 0;
             int total_hits = 0, total_lookups = 0, total_uniq = 0;
             int total_pref_hits = 0, total_pref_issued = 0;
-            const bool use_prefetch = (prefetch_k > 0 && T <= 2 && ckpts == nullptr);
+            const bool use_prefetch = (cur_prefk() > 0 && T <= 2 && ckpts == nullptr);
             PrefetchState pref;
             begin_forward(T);
 
@@ -1771,9 +1784,9 @@ struct Engine::Impl {
                     const bool want_next_pref = use_prefetch && (l >= 1) && (l + 1 < kLayers) && !layers[l + 1].has_ple;
                     if (want_next_pref) {
                         const float* prlog = static_cast<const float*>([b_pred_router contents]);
-                        router_top_k_union(prlog, T, std::min(prefetch_k, 12), prefetch_tau, pred_cand_exp, pred_cand_n);
+                        router_top_k_union(prlog, T, cur_prefk(), prefetch_tau, pred_cand_exp, pred_cand_n);
                     }
-                    if (want_next_pref && swr && swr->pref_prec >= 0.0f) pred_cand_n = swr->predict_next(std::min(prefetch_k, 12), pred_cand_exp);
+                    if (want_next_pref && swr && swr->pref_prec >= 0.0f) pred_cand_n = swr->predict_next(cur_prefk(), pred_cand_exp);
 
                     uint32_t slots[32] = {};
                     MoeExpertParamsTN mp_tn{};
@@ -1851,9 +1864,8 @@ struct Engine::Impl {
                         int nl = l + 1;
                         int next_bank_base = cache_slots + (nl & 1) * 16;
                         int np = 0;
-                        int max_np = std::min(prefetch_k, 12);
                         int n_stage = 0;
-                        for (int i = 0; i < pred_cand_n && np < max_np; ++i) {
+                        for (int i = 0; i < pred_cand_n && np < cur_prefk(); ++i) {
                             int e = pred_cand_exp[i];
                             int key = nl * kExperts + e;
                             if (key_to_slot[key] >= 0) continue; // already cached
@@ -2414,7 +2426,10 @@ int32_t Engine::step(int32_t token_id, bool compute_logits, StepCheckpoints* ckp
     if (timing) *timing = StepTiming{};
     if (impl_->pos + 1 >= impl_->max_seq) return impl_->eos_id;
     int32_t out_am[4] = {-1, -1, -1, -1};
+    impl_->ensure_knobs(false);
+    const double t0 = now_ms();
     impl_->forward_40(&token_id, 1, compute_logits, ckpts, timing, out_am);
+    if (compute_logits) impl_->tuner.record(1, now_ms() - t0);
     impl_->pos += 1;
     impl_->ple_hist[0] = impl_->ple_hist[1];
     impl_->ple_hist[1] = int64_t(token_id);
@@ -2439,6 +2454,7 @@ int32_t Engine::prefill_and_draft_n(const std::vector<int32_t>& prompt_ids,
                                     StepTiming* timing) {
     out_drafts[0] = -1; out_drafts[1] = -1; out_drafts[2] = -1;
     out_num_drafts = 0;
+    if (max_drafts <= 0) { impl_->ensure_knobs(true); max_drafts = impl_->tuner.value(impl_->knob_drafts); }
     if (prompt_ids.empty()) return -1;
     if (timing) *timing = StepTiming{};
     const size_t N = prompt_ids.size();
@@ -2512,12 +2528,16 @@ int Engine::step_mtp_n(int32_t cur_tok,
                        int max_drafts,
                        StepTiming* timing) {
     if (timing) *timing = StepTiming{};
+    const bool auto_drafts = max_drafts <= 0;  // draft depth chosen by the online tuner
+    impl_->ensure_knobs(auto_drafts);
+    if (auto_drafts) max_drafts = impl_->tuner.value(impl_->knob_drafts);
+    const double t_step0 = now_ms();
     for (int i = 0; i < 4; ++i) out_toks[i] = -1;
     for (int i = 0; i < 3; ++i) out_next_drafts[i] = -1;
     out_next_num_drafts = 0;
     out_accepted_drafts = 0;
 
-    int clamped_d = std::max(0, std::min(num_drafts, 3));
+    int clamped_d = std::max(0, std::min(std::min(num_drafts, 3), max_drafts));
     while (clamped_d > 0 && impl_->pos + 1 + clamped_d >= impl_->max_seq) clamped_d--;
 
     if (!impl_->mtp.enabled || !drafts || clamped_d <= 0) {
@@ -2575,11 +2595,12 @@ int Engine::step_mtp_n(int32_t cur_tok,
         timing->mtp_ms += mtp_ms;
         timing->total_ms += mtp_ms;
     }
+    impl_->tuner.record(emitted, now_ms() - t_step0);
     return emitted;
 }
 
 void Engine::set_prefetch_k(int k) {
-    impl_->prefetch_k = std::max(0, std::min(k, 12));
+    impl_->prefetch_k = std::max(-1, std::min(k, int(Impl::kPrefMax)));
 }
 
 int Engine::prefetch_k() const {
@@ -2615,6 +2636,9 @@ double Engine::footprint_gib() const {
     return 0.0;
 }
 bool Engine::cache_lru() const { return impl_->lru_mode; }
+int Engine::prefetch_k_now() const { return impl_->cur_prefk(); }
+int Engine::mtp_drafts_now() const { return impl_->tuner.adopted(impl_->knob_drafts); }
+int Engine::tuner_moves() const { return impl_->tuner.moves(); }
 double Engine::cache_working_set() const { return impl_->ws_ema; }
 
 int32_t Engine::eos_token_id() const {

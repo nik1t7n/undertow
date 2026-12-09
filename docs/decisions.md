@@ -128,3 +128,38 @@ Result (M5, interleaved A/B, identical tokens on 8 runs + the MLX reference prom
 - real prompts, 1024 slots: chat_code T=1 14.4-14.5 -> 14.6, chat_ru MTP 15.2-16.8 -> 17.1 tok/s.
 The remaining ~4-6 ms over the ~27 ms bandwidth floor are CPU wake/resolve latency per layer (40 handoffs). In IO-bound
 runs the critical path is now the miss IO latency per layer (~0.5 ms per load batch), which pipelining cannot hide.
+
+## D8. Prefetch depth and MTP draft depth are tuned online by measured ms per token (Stage 3)
+
+Requirement (Nikita, 2026-12-09): no constants tuned to one machine or one model; depths follow measurements.
+
+MTP head. The dead-code rule (the speculative head's only state is its KV cache, so MoE and LM head run only for
+the last token, and not at all during prefill) was already in the engine (q4mob Stage 4C), applies to any
+single-layer speculative head, and needed no change.
+
+Draft depth. Fixed depths on the M5, 1024 slots, K=9, two runs each (decode tok/s): chat_code 15.7 / 15.5 / 13.7 and
+chat_ru 16.7 / 15.8 / 14.6 for max_drafts 1 / 2 / 3, chat_en 14.0 / 15.4 / 12.6. The old default 3 was the worst
+everywhere (verifying 4 tokens touches 550-710 distinct experts per step vs 449-535 at depth 1, and disables the
+L->L+1 prefetch, which runs only for T <= 2); the best depth depends on the text.
+
+Prefetch depth, rejected rules (M5, 1024 slots, medians of 4 interleaved runs vs fixed K=9):
+- loads per layer = measured GPU window per layer x measured disk loads per ms: budget 2-3, chat_ru -8%;
+- load a candidate when precision(rank) x miss latency > (1 - precision) x load time, with precision learned per
+  predictor rank: depth 5-6, -2 to -7%.
+Both cost models undervalued deep prefetch: the SSD idles while the GPU computes, so a useless load rarely delays a
+real miss, and the small-batch load rate underestimates the SSD's parallel throughput.
+
+Choice. `engine/online_tuner.h`: coordinate descent over integer knobs by measured ms per token, paired blocks of 8
+decode steps (current value, then one knob at a neighbour), adopt if 3% cheaper, exponential back-off for a knob
+that loses both ways, one knob probed at a time. Knobs: prefetch K in [1, staging bank], starting at the model's
+top-k; MTP draft depth in [1, 3], starting at 1. Fixed values remain available (--prefetch K, --max-drafts D).
+
+Tuner iterations (M5, 1024 slots, MTP on, 384 tokens, medians of 2, decode tok/s, code / ru / en):
+- old fixed default (3 drafts, K=9): 14.3 / 13.8 / 12.8;
+- best fixed found by hand for this machine (1 draft, K=9): 15.2 / 15.8 / 13.6 (second run 14.8 / 15.9 / 14.1);
+- tuner v1, probe after every block, 3% margin: 14.3 / 15.3 / 14.2 (exploration about half the blocks);
+- v2, back-off after every failed probe: 14.9 / 14.8 / 13.9 (false wins from block noise: chat_ru went to K=4-6);
+- v3, adopt only if the win exceeds 2 standard errors of the difference of per-step block means: 14.7 / 15.3 / 13.9,
+  i.e. -1 / -4 / -2% against the hand-picked setting for this machine and +3 / +11 / +8% against the old default.
+The remaining gap is exploration on short runs and chat_ru settling at 2 drafts; the hand-picked setting is a constant
+for one machine and one cache size, which the requirement rules out.

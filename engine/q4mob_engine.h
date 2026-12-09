@@ -107,6 +107,9 @@ public:
     int governor_shrinks() const;
     int governor_grows() const;
     bool cache_lru() const;            // current policy: true = LRU, false = LFU admission
+    int prefetch_k_now() const;        // L->L+1 prefetch depth in effect (online-tuned unless fixed)
+    int mtp_drafts_now() const;        // MTP draft depth adopted by the online tuner (auto mode)
+    int tuner_moves() const;           // how many times the online tuner changed a knob
     double cache_working_set() const;  // measured distinct experts per decode step (EMA)
     int32_t eos_token_id() const;
 

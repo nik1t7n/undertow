@@ -10,6 +10,9 @@
 #include <cstring>
 #include <fcntl.h>
 #include <sys/stat.h>
+#include <sys/mman.h>
+#include <memory>
+#include "memory_governor.h"
 #include <unistd.h>
 #include <unordered_map>
 
@@ -387,6 +390,73 @@ struct Engine::Impl {
     std::array<uint16_t, kTotalLayerSlots * kExperts> key_freq;
     std::array<uint32_t, kTotalLayerSlots * kExperts> key_last_tok;
     uint32_t total_steps_seen = 0;
+    // Stage 1 cache policy. A token touches kLayers*kTopK distinct (layer, expert) pairs in cyclic order.
+    // Below that working set any recency policy thrashes to 0% (Belady), so the pool must be frequency-admitted
+    // (LFU, the iPhone regime). At or above it recency wins (measured on Qwen4 traces: LRU beats LFU by 2-6 points
+    // at 512-4096 slots), so the pool is plain LRU with always-admit. Chosen once from the pool size.
+    bool lru_mode = false;
+    int active_slots = 0;                 // slots [0, active_slots) are usable; the rest are returned to the OS
+    std::unique_ptr<spillway::MemoryGovernor> governor;
+    uint8_t* pool_mem = nullptr;          // anonymous VM behind b_exp_pool, so slot pages can be given back
+
+    void choose_policy() {
+        const char* pol = getenv("SPILLWAY_CACHE_POLICY");
+        lru_mode = pol ? (strcmp(pol, "lru") == 0) : (active_slots >= kLayers * kTopK);
+    }
+
+    // Apply the governor's target between tokens: nothing reads or DMAs into the pool at this point.
+    void apply_budget() {
+        if (!governor) return;
+        int t = std::min(governor->target(), cache_slots);
+        if (t == active_slots) return;
+        if (t < active_slots) {
+            for (int s = t; s < active_slots; ++s) {
+                if (slot_key[s] >= 0) { key_to_slot[slot_key[s]] = -1; slot_key[s] = -1; }
+            }
+            madvise(pool_mem + size_t(t) * expert_bytes, size_t(active_slots - t) * expert_bytes, MADV_FREE_REUSABLE);
+        } else {
+            madvise(pool_mem + size_t(active_slots) * expert_bytes, size_t(t - active_slots) * expert_bytes, MADV_FREE_REUSE);
+        }
+        active_slots = t;
+        choose_policy();
+    }
+    std::vector<uint64_t> slot_stamp;   // LRU recency per cache slot
+    uint64_t access_clock = 0;
+
+    // Cache slot for `key` (layer*kExperts+expert), evicting per policy, or -1 if the policy refuses admission.
+    // `busy`/`n_busy`: slots the GPU may still read in this step (only consulted in LFU mode; in LRU mode those
+    // slots were stamped most recently and can never be the victim while the pool exceeds one layer's working set).
+    int admit_to_cache(int key, const uint32_t* busy, int n_busy) {
+        if (active_slots <= 0) return -1;
+        int victim = -1;
+        if (lru_mode) {
+            uint64_t best = UINT64_MAX;
+            for (int s = 0; s < active_slots; ++s) {
+                if (slot_key[s] < 0) { victim = s; break; }
+                if (slot_stamp[s] < best) { best = slot_stamp[s]; victim = s; }
+            }
+        } else {
+            uint16_t best_freq = 65535;
+            uint32_t best_last = 0xFFFFFFFFu;
+            for (int s = 0; s < active_slots; ++s) {
+                bool is_busy = false;
+                for (int j = 0; j < n_busy; ++j) if (busy[j] == uint32_t(s)) { is_busy = true; break; }
+                if (is_busy) continue;
+                int32_t ck = slot_key[s];
+                if (ck < 0) { victim = s; best_freq = 0; break; }
+                if (key_freq[ck] < best_freq || (key_freq[ck] == best_freq && key_last_tok[ck] < best_last)) {
+                    best_freq = key_freq[ck]; best_last = key_last_tok[ck]; victim = s;
+                }
+            }
+            if (victim >= 0 && slot_key[victim] >= 0 && !(key_freq[key] > best_freq)) victim = -1;
+        }
+        if (victim < 0) return -1;
+        if (slot_key[victim] >= 0) key_to_slot[slot_key[victim]] = -1;
+        slot_key[victim] = key;
+        key_to_slot[key] = int16_t(victim);
+        slot_stamp[victim] = ++access_clock;
+        return victim;
+    }
 
     // Model weights directory
     std::unordered_map<std::string, TensorLoc> locs;
@@ -872,7 +942,19 @@ struct Engine::Impl {
             if (s >= 0) {
                 uniq_slots[u] = uint32_t(s);
                 pinned_u[u] = true;
-                hit_count++;
+                slot_stamp[s] = ++access_clock;
+                bool pending = false;
+                if (has_pref) {
+                    for (int j = 0; j < pref->count; ++j) {
+                        if (pref->slots[j] == uint32_t(s)) { pending = true; pref_used[j] = true; break; }
+                    }
+                }
+                if (pending) {  // prefetched straight into the cache; its DMA may still be in flight
+                    pref_hits++;
+                    if (out_need_wait_pref) *out_need_wait_pref = true;
+                } else {
+                    hit_count++;
+                }
             } else if (has_pref) {
                 for (int j = 0; j < pref->count; ++j) {
                     if (pref->exp_ids[j] == uniq_exp[u]) {
@@ -909,7 +991,8 @@ struct Engine::Impl {
                 if (out_need_wait_pref) *out_need_wait_pref = false;
             }
             for (int j = 0; j < pref->count; ++j) {
-                if (!pref_used[j]) stage_pool[stage_n++] = int(pref->slots[j]);
+                // only staging-bank slots may be recycled; a prefetch admitted to the cache keeps its slot
+                if (!pref_used[j] && pref->slots[j] >= uint32_t(cache_slots)) stage_pool[stage_n++] = int(pref->slots[j]);
             }
         }
 
@@ -921,35 +1004,12 @@ struct Engine::Impl {
             int chosen = -1;
 
             if (cache_slots > 0) {
-                int best_victim = -1;
-                uint16_t best_freq = 65535;
-                uint32_t best_last = 0xFFFFFFFFu;
-                for (int s = 0; s < cache_slots; ++s) {
-                    bool busy = false;
-                    for (int j = 0; j < unique_count; ++j) {
-                        if ((pinned_u[j] || j < u) && uniq_slots[j] == uint32_t(s)) {
-                            busy = true;
-                            break;
-                        }
-                    }
-                    if (busy) continue;
-                    int32_t cur_k = slot_key[s];
-                    if (cur_k < 0) { best_victim = s; best_freq = 0; break; }
-                    uint16_t vf = key_freq[cur_k];
-                    uint32_t vl = key_last_tok[cur_k];
-                    if (vf < best_freq || (vf == best_freq && vl < best_last)) {
-                        best_freq = vf;
-                        best_last = vl;
-                        best_victim = s;
-                    }
-                }
-                if (best_victim >= 0 && (slot_key[best_victim] < 0 || key_freq[key] > best_freq)) {
-                    int32_t old_k = slot_key[best_victim];
-                    if (old_k >= 0) key_to_slot[old_k] = -1;
-                    slot_key[best_victim] = key;
-                    key_to_slot[key] = int16_t(best_victim);
-                    chosen = best_victim;
-                }
+                uint32_t busy[48];
+                int n_busy = 0;
+                for (int j = 0; j < unique_count; ++j)
+                    if (pinned_u[j] || j < u) busy[n_busy++] = uniq_slots[j];
+                if (has_pref) for (int j = 0; j < pref->count; ++j) busy[n_busy++] = pref->slots[j];  // DMA may be in flight
+                chosen = admit_to_cache(key, busy, n_busy);
             }
             if (chosen < 0) {
                 chosen = stage_pool[stage_cursor++];
@@ -1337,11 +1397,13 @@ struct Engine::Impl {
         @autoreleasepool {
             double t_start = now_ms();
             double t_embed = 0, t_ple = 0, t_io = 0, t_lm = 0;
+            double sw_gpu_busy = 0, sw_route = 0; int sw_syncs = 0;
             int total_hits = 0, total_lookups = 0, total_uniq = 0;
             int total_pref_hits = 0, total_pref_issued = 0;
             const bool use_prefetch = (prefetch_k > 0 && T <= 2 && ckpts == nullptr);
             PrefetchState pref;
 
+            apply_budget();
             total_steps_seen += uint32_t(T);
             if ((total_steps_seen & 63u) < uint32_t(T)) {
                 for (auto& f : key_freq) f >>= 1;
@@ -1364,6 +1426,7 @@ struct Engine::Impl {
                 [enc0 endEncoding];
                 [cb0 commit];
                 [cb0 waitUntilCompleted];
+                sw_gpu_busy += (cb0.GPUEndTime - cb0.GPUStartTime) * 1e3; sw_syncs++;
             }
 
             bool logits_already_computed = false;
@@ -1374,6 +1437,7 @@ struct Engine::Impl {
                 @autoreleasepool {
                     const auto& lw = layers[l];
 
+                    double sw_r0 = now_ms();
                     int req_exp[32];
                     float req_w[32];
                     const float* rlog = static_cast<const float*>([b_router contents]);
@@ -1405,6 +1469,7 @@ struct Engine::Impl {
                                             use_prefetch ? (l & 1) : -1,
                                             use_prefetch ? &pref : nullptr,
                                             &pref_hits_l, &need_wait_pref);
+                    sw_route += now_ms() - sw_r0;
                     total_hits += hit_count;
                     total_lookups += uniq_count;
                     total_uniq += uniq_count;
@@ -1541,12 +1606,20 @@ struct Engine::Impl {
                         int next_bank_base = cache_slots + (nl & 1) * 16;
                         int np = 0;
                         int max_np = std::min(prefetch_k, 12);
+                        int n_stage = 0;
                         for (int i = 0; i < pred_cand_n && np < max_np; ++i) {
                             int e = pred_cand_exp[i];
                             int key = nl * kExperts + e;
-                            if (key_to_slot[key] >= 0) continue; // already in persistent LFU cache!
+                            if (key_to_slot[key] >= 0) continue; // already cached
+                            // Stage 1: prefetch goes through the same admission as a miss, zero-copy into the
+                            // cache slot (Stage 0 found staged prefetches never entered the pool).
+                            uint32_t busy[48];
+                            int n_busy = 0;
+                            for (int j = 0; j < T * kTopK; ++j) busy[n_busy++] = slots[j];
+                            if (pref.layer == l) for (int j = 0; j < pref.count; ++j) busy[n_busy++] = pref.slots[j];
+                            int cs = admit_to_cache(key, busy, n_busy);
                             next_pref.exp_ids[np] = e;
-                            next_pref.slots[np] = uint32_t(next_bank_base + np);
+                            next_pref.slots[np] = cs >= 0 ? uint32_t(cs) : uint32_t(next_bank_base + n_stage++);
                             np++;
                         }
                         if (np > 0) {
@@ -1597,6 +1670,7 @@ struct Engine::Impl {
                         t_io += now_ms() - tio0;
                     }
                     [cb waitUntilCompleted];
+                    sw_gpu_busy += (cb.GPUEndTime - cb.GPUStartTime) * 1e3; sw_syncs++;
                     // Ensure previous layer's prefetch buffer is 100% idle before its bank is reused on l+2
                     if (pref.iocb != nil) {
                         [pref.iocb waitUntilCompleted];
@@ -1628,6 +1702,7 @@ struct Engine::Impl {
                         [enca endEncoding];
                         [cba commit];
                         [cba waitUntilCompleted];
+                        sw_gpu_busy += (cba.GPUEndTime - cba.GPUStartTime) * 1e3; sw_syncs++;
                     }
                 }
             }
@@ -1642,6 +1717,7 @@ struct Engine::Impl {
                     [encf endEncoding];
                     [cbf commit];
                     [cbf waitUntilCompleted];
+                    sw_gpu_busy += (cbf.GPUEndTime - cbf.GPUStartTime) * 1e3; sw_syncs++;
                     t_lm = now_ms() - tlm0;
                 }
                 if (ckpts) {
@@ -1665,6 +1741,9 @@ struct Engine::Impl {
                 timing->ple_ms += t_ple;
                 timing->expert_io_ms += t_io;
                 timing->lm_head_ms += t_lm;
+                timing->gpu_busy_ms += sw_gpu_busy;
+                timing->route_ms += sw_route;
+                timing->syncs += sw_syncs;
                 timing->gpu_ms += std::max(0.0, (now_ms() - t_start) - t_embed - t_ple - t_io - t_lm);
                 timing->cache_hits += total_hits;
                 timing->cache_total += total_lookups;
@@ -2018,9 +2097,36 @@ bool Engine::load(const std::string& bundle_dir,
 
             // Expert cache pool (cache_slots persistent + 16 transient staging slots for T=2)
             size_t total_pool_slots = size_t(impl_->cache_slots + Impl::kStagingSlots);
-            impl_->b_exp_pool = impl_->make_shared(total_pool_slots * impl_->expert_bytes);
+            {
+                // Pool on our own anonymous VM wrapped zero-copy as a Metal buffer: slot pages can then be
+                // released to the OS (madvise) when the governor shrinks the cache. Slot size is a 16 KiB multiple.
+                size_t pg = size_t(getpagesize());
+                size_t bytes = (total_pool_slots * impl_->expert_bytes + pg - 1) / pg * pg;
+                void* mem = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+                if (mem == MAP_FAILED) { error_out = "mmap expert pool failed"; return false; }
+                impl_->pool_mem = static_cast<uint8_t*>(mem);
+                impl_->b_exp_pool = [impl_->device newBufferWithBytesNoCopy:mem length:bytes
+                                                                    options:MTLResourceStorageModeShared
+                                                                deallocator:^(void* p, NSUInteger n) { munmap(p, n); }];
+            }
             if (!impl_->b_exp_pool) { error_out = "Failed to allocate expert pool MTLBuffer"; return false; }
             impl_->slot_key.assign(impl_->cache_slots, -1);
+            impl_->slot_stamp.assign(impl_->cache_slots, 0);
+            impl_->active_slots = impl_->cache_slots;
+            if (getenv("SPILLWAY_RAM_GOVERNOR") && impl_->cache_slots > 0) {
+                spillway::MemoryGovernor::Config gc;
+                gc.cap_slots = impl_->cache_slots;
+                gc.min_slots = std::min(128, impl_->cache_slots);
+                gc.slot_gib = double(impl_->expert_bytes) / 1073741824.0;
+                int init = spillway::MemoryGovernor::initial_slots(gc);
+                impl_->governor = std::make_unique<spillway::MemoryGovernor>(gc, init);
+                impl_->active_slots = init;
+                if (init < impl_->cache_slots)
+                    madvise(impl_->pool_mem + size_t(init) * impl_->expert_bytes,
+                            size_t(impl_->cache_slots - init) * impl_->expert_bytes, MADV_FREE_REUSABLE);
+                impl_->governor->start();
+            }
+            impl_->choose_policy();
             impl_->key_to_slot.fill(-1);
             impl_->key_freq.fill(0);
             impl_->key_last_tok.fill(0);
@@ -2243,6 +2349,10 @@ int Engine::max_seq() const {
 double Engine::resident_gib() const {
     return double(impl_->resident_bytes) / (1024.0 * 1024.0 * 1024.0);
 }
+
+int Engine::cache_active_slots() const { return impl_->active_slots; }
+int Engine::governor_shrinks() const { return impl_->governor ? impl_->governor->shrinks() : 0; }
+int Engine::governor_grows() const { return impl_->governor ? impl_->governor->grows() : 0; }
 
 double Engine::footprint_gib() const {
     task_vm_info_data_t info;

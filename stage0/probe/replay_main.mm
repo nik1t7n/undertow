@@ -39,7 +39,7 @@ int main(int argc, char** argv) {
         if (!eng.load(argv[1], argv[2], 4096, err, cache, false)) { fprintf(stderr, "load: %s\n", err.c_str()); return 1; }
         eng.set_prefetch_k(prefk);
         printf("cache=%d prefK=%d resident=%.3f GiB footprint=%.3f GiB\n", cache, prefk, eng.resident_gib(), eng.footprint_gib());
-        double sum_io = 0, sum_gpu = 0, sum_tot = 0; long hits = 0, tot = 0, ph = 0, pi = 0;
+        double sum_io = 0, sum_gpu = 0, sum_tot = 0, sum_busy = 0, sum_route = 0; long sum_sync = 0; long hits = 0, tot = 0, ph = 0, pi = 0;
         double win_io = 0, win_gpu = 0, win_t0 = CFAbsoluteTimeGetCurrent(); long win_h = 0, win_n = 0;
         double t0 = CFAbsoluteTimeGetCurrent();
         int32_t tok = 1000;
@@ -52,14 +52,14 @@ int main(int argc, char** argv) {
             tok = 1000 + (i * 7919) % 200000;
             if (i == warm) { meas_t0 = CFAbsoluteTimeGetCurrent(); }
             if (i >= warm) {
-                meas_n++; sum_io += tm.expert_io_ms; sum_gpu += tm.gpu_ms; sum_tot += tm.total_ms;
+                meas_n++; sum_busy += tm.gpu_busy_ms; sum_route += tm.route_ms; sum_sync += tm.syncs; sum_io += tm.expert_io_ms; sum_gpu += tm.gpu_ms; sum_tot += tm.total_ms;
                 hits += tm.cache_hits; tot += tm.cache_total; ph += tm.prefetch_hits; pi += tm.prefetch_issued;
             }
             win_io += tm.expert_io_ms; win_gpu += tm.gpu_ms; win_h += tm.cache_hits; win_n += tm.cache_total;
             if ((i + 1) % 200 == 0) {
                 double dt = CFAbsoluteTimeGetCurrent() - win_t0;
-                printf("  [%5d] %.1f tok/s io=%.1f gpu=%.1f hit=%.1f%% fp=%.2f GiB thermal=%s\n", i + 1, 200 / dt,
-                       win_io / 200, win_gpu / 200, 100.0 * win_h / std::max(1L, win_n), eng.footprint_gib(), thermal());
+                printf("  [%5d] %.1f tok/s io=%.1f gpu=%.1f hit=%.1f%% fp=%.2f GiB slots=%d thermal=%s\n", i + 1, 200 / dt,
+                       win_io / 200, win_gpu / 200, 100.0 * win_h / std::max(1L, win_n), eng.footprint_gib(), eng.cache_active_slots(), thermal());
                 fflush(stdout);
                 win_io = win_gpu = 0; win_h = win_n = 0; win_t0 = CFAbsoluteTimeGetCurrent();
             }
@@ -67,11 +67,11 @@ int main(int argc, char** argv) {
         double dt = CFAbsoluteTimeGetCurrent() - meas_t0;
         Vm v1 = vm(); double sw1 = swap_used_mib();
         printf("RESULT cache=%d prefK=%d steps=%d tok/s=%.2f io=%.1f gpu=%.1f total=%.1f ms hit=%.1f%% pref=%.1f%% fp=%.3f GiB "
-               "swap_delta=%.0f MiB swapouts_delta=%llu compressed=%.2f->%.2f GiB filecache=%.2f->%.2f GiB thermal=%s wall=%.0fs\n",
+               "busy=%.1f route=%.2f syncs=%.0f swap_delta=%.0f MiB swapouts_delta=%llu compressed=%.2f->%.2f GiB filecache=%.2f->%.2f GiB thermal=%s wall=%.0fs slots_end=%d shrinks=%d grows=%d\n",
                cache, prefk, meas_n, meas_n / dt, sum_io / meas_n, sum_gpu / meas_n, sum_tot / meas_n,
                100.0 * hits / std::max(1L, tot), 100.0 * ph / std::max(1L, pi), eng.footprint_gib(),
-               sw1 - sw0, (unsigned long long)(v1.swapouts - v0.swapouts), v0.compressed_gib, v1.compressed_gib,
-               v0.file_gib, v1.file_gib, thermal(), CFAbsoluteTimeGetCurrent() - t0);
+               sum_busy / meas_n, sum_route / meas_n, double(sum_sync) / meas_n, sw1 - sw0, (unsigned long long)(v1.swapouts - v0.swapouts), v0.compressed_gib, v1.compressed_gib,
+               v0.file_gib, v1.file_gib, thermal(), CFAbsoluteTimeGetCurrent() - t0, eng.cache_active_slots(), eng.governor_shrinks(), eng.governor_grows());
         return 0;
     }
 }

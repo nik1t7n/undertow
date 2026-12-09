@@ -31,6 +31,11 @@ struct StepTiming {
     int unique_experts = 0; // for T=2..4 telemetry
     int prefetch_hits = 0;
     int prefetch_issued = 0;
+    // Stage 1 GPU breakdown: GPU execution time summed over command buffers (from GPUStartTime/GPUEndTime),
+    // CPU time spent on routing + cache resolution, and CPU<->GPU round trips per step.
+    double gpu_busy_ms = 0;
+    double route_ms = 0;
+    int syncs = 0;
 };
 
 class Engine {
@@ -98,6 +103,9 @@ public:
     int max_seq() const;
     double resident_gib() const;
     double footprint_gib() const;
+    int cache_active_slots() const;   // current expert-cache size under the memory governor
+    int governor_shrinks() const;
+    int governor_grows() const;
     int32_t eos_token_id() const;
 
 private:

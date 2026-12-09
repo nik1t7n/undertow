@@ -53,6 +53,10 @@ Idle control: 0 swapouts in 40 s. Thermal reached "fair" within about 50 s at 10
 | 2048 (3.38) | 81.6 / 78.0 | 79.6 / 74.9 |
 | 4096 (6.75) | 93.6 / 92.7 | 93.9 / 92.9 |
 
+Decode after the EN doc (8.9k prompt): LRU/LFU 42.8/40.4, 61.9/57.7, 78.7/77.0, 93.4/93.2 at 512/1024/2048/4096.
+Decode after the code doc (9.8k prompt): 47.1/44.2, 64.9/60.0, 82.3/76.9, 93.9/91.2. Batch of 2048 prompt tokens:
+229-231 distinct experts per layer for code and EN (816-820 tok/s IO-bound), 4096 tokens: 1556-1570 tok/s.
+
 Below 320 slots (one token's working set, 40 layers x 8) LRU is 0% (Belady cyclic thrashing) and LFU is the only
 working policy, which is why it was right for the iPhone. At 512+ slots LRU beats LFU by 2-6 points: adjacent tokens
 reuse experts, recency wins once a whole token fits.

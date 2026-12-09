@@ -73,7 +73,12 @@ int main(int argc, char** argv) {
         fflush(stdout);
 
         std::vector<int32_t> gen;
-        q4mob::StepTiming pt, dt;
+        q4mob::StepTiming pt, dt, st;
+        auto acc = [&](const q4mob::StepTiming& x) {
+            dt.expert_io_ms += x.expert_io_ms; dt.gpu_ms += x.gpu_ms; dt.gpu_busy_ms += x.gpu_busy_ms; dt.mtp_ms += x.mtp_ms;
+            dt.cache_hits += x.cache_hits; dt.cache_total += x.cache_total; dt.prefetch_hits += x.prefetch_hits;
+            dt.prefetch_issued += x.prefetch_issued; dt.syncs += x.syncs;
+        };
         int steps = 0, drafted = 0, accepted = 0;
         double t0 = CFAbsoluteTimeGetCurrent(), t_prefill = 0, t_decode = 0;
         auto is_eos = [&](int32_t t) { return t == 248046 || t == eng.eos_token_id(); };
@@ -86,10 +91,11 @@ int main(int argc, char** argv) {
             double td0 = CFAbsoluteTimeGetCurrent();
             while ((int)gen.size() < max_new && !is_eos(cur)) {
                 int32_t out[4] = {-1, -1, -1, -1}, nxt[3] = {-1, -1, -1};
-                int nnd = 0, acc = 0;
+                int nnd = 0, nacc = 0;
                 drafted += nd;
-                int emitted = eng.step_mtp_n(cur, drafts, nd, out, nxt, nnd, acc, max_drafts, &dt);
-                steps++; accepted += acc;
+                int emitted = eng.step_mtp_n(cur, drafts, nd, out, nxt, nnd, nacc, max_drafts, &st);
+                acc(st);
+                steps++; accepted += nacc;
                 bool stop = false;
                 for (int k = 0; k < emitted && (int)gen.size() < max_new; ++k) {
                     gen.push_back(out[k]); cur = out[k];
@@ -106,8 +112,13 @@ int main(int argc, char** argv) {
             t_prefill = CFAbsoluteTimeGetCurrent() - t0;
             gen.push_back(nxt);
             double td0 = CFAbsoluteTimeGetCurrent();
+            const char* top_at = getenv("SPILLWAY_TOP5_AT");  // print top-5 logits for generated index N
             while ((int)gen.size() < max_new && !is_eos(nxt)) {
-                nxt = eng.step(nxt, true, nullptr, &dt);
+                q4mob::StepCheckpoints ck;
+                bool want = top_at && (int)gen.size() == atoi(top_at);
+                nxt = eng.step(nxt, true, want ? &ck : nullptr, &st);
+                if (want) { printf("TOP5@%zu:", gen.size()); for (auto& kv : ck.top5) printf(" (%d %.4f)", kv.first, kv.second); printf("\n"); }
+                acc(st);
                 gen.push_back(nxt);
                 steps++;
             }

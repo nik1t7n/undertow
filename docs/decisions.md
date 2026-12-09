@@ -95,3 +95,36 @@ far below 0.1 logits, and it only changes a token where the top two are within ~
 valid continuations. Not a bug; parity is therefore checked per mode across machines (M5 vs Studio, identical ids
 required), and plain-vs-MTP equality is reported as "identical up to near-ties". Making T=1 and T=4 bit-identical
 (same reduction order in both kernels) is possible but costs T=4 speed; not needed now.
+
+## D7. Pipelined forward: the GPU no longer waits for the CPU between layers (Stage 2)
+
+Problem. D5: 42 synchronous CPU<->GPU round trips per token (~0.23 ms each) left the GPU idle 8-10 ms of a 36-38 ms
+all-hit token. Each layer ended with `waitUntilCompleted`, then the CPU read the router, resolved cache slots,
+encoded and committed the next command buffer while the GPU sat idle.
+
+Design. Command buffers are encoded one layer ahead. Layer l's buffer is: partA(l) + `signal router(l)` when not
+fused into l-1, shared expert(l), `wait ready(l)`, routed experts(l) with parameters read from a per-layer buffer
+(`b_route_params`, gate/up grid by indirect dispatch since the number of unique experts is only known after routing),
+hyper-connection write, then partA(l+1) + `signal router(l+1)` or the LM head. The CPU waits for router(l) on the
+shared event, resolves slots, writes the parameters and either signals ready(l) itself (all hits) or lets the miss IO
+command buffer signal it after the loads. The shared expert runs while the CPU resolves. `UNDERTOW_SYNC=1` keeps the
+old path for A/B; checkpoints (debug) use it too.
+
+Three things had to be right for IO-bound decoding not to lose speed (each measured, chat_code, 1024 slots):
+1. Miss loads go before the wait on this layer's prefetch inside the IO command buffer (commands in one IO buffer
+   run in order): 13.1 -> 13.65 tok/s.
+2. The next prefetch chains on the miss loads only (own event), and a staging bank is waited for right before the
+   next prefetch into that bank, not at the end of every layer, so the CPU is never late for router(l+1) because of
+   an unneeded prefetch.
+3. How the CPU waits: pure spinning was best with no IO (30.2-30.6 ms/token) but cost 3-7% when IO was in flight (a
+   P-core at full power competes with GPU and SSD for the laptop's power budget); polling with 10 us sleeps fixed IO
+   but gave back half the all-hit gain; ARM WFE behaved like spinning; an adaptive sleep-then-spin estimate fed back
+   on its own oversleep and was dropped. Rule kept: sleep-poll when the previous layer waits on IO (the router is
+   >0.5 ms away), spin when only GPU work is ahead.
+
+Result (M5, interleaved A/B, identical tokens on 8 runs + the MLX reference prompt):
+- all-hit replay: 37.3-37.8 -> 31.3-33.2 ms/token, 26.9 -> 30.3-31.3 tok/s (+14-17% at thermal "fair", +19% nominal);
+- 2048-slot replay with real routing: 19.3-19.9 -> 20.4-20.9 tok/s (+3-9%);
+- real prompts, 1024 slots: chat_code T=1 14.4-14.5 -> 14.6, chat_ru MTP 15.2-16.8 -> 17.1 tok/s.
+The remaining ~4-6 ms over the ~27 ms bandwidth floor are CPU wake/resolve latency per layer (40 handoffs). In IO-bound
+runs the critical path is now the miss IO latency per layer (~0.5 ms per load batch), which pipelining cannot hide.

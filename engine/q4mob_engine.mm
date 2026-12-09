@@ -1,5 +1,6 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#include <atomic>
 #import <mach/mach.h>
 
 #include "q4mob_engine.h"
@@ -324,6 +325,17 @@ struct Engine::Impl {
     uint64_t io_event_val = 0;
     id<MTLSharedEvent> pref_event = nil;
     uint64_t pref_event_val = 0;
+    // Stage 2 pipeline: per layer the GPU signals router_event when the router logits are written, and waits on
+    // ready_event before the routed experts; the CPU (or the miss IO) signals ready_event after resolving slots.
+    // Command buffers are encoded one layer ahead, so the GPU never idles while the CPU encodes.
+    id<MTLSharedEvent> router_event = nil;
+    id<MTLSharedEvent> ready_event = nil;
+    uint64_t route_seq = 0;
+    static constexpr size_t kRouteStride = 1024;  // per-layer MoE params slot (constant-buffer offsets: 256-aligned)
+    id<MTLBuffer> b_route_params = nil;           // (kLayers + 1) x kRouteStride
+    id<MTLBuffer> b_route_indirect = nil;         // (kLayers + 1) x 16 B threadgroup counts for the gate/up dispatch
+    bool pipelined = true;                        // UNDERTOW_SYNC=1 selects the synchronous per-layer path
+    std::atomic<uint64_t> io_lat_us{0};           // miss-IO latency (issue -> completion), overlaps GPU work
     int prefetch_mode = 0; // 0=chained waitForEvent (measured fastest: 29.09 tok/s on Studio!)
     float prefetch_tau = 0.0f;
 
@@ -1395,11 +1407,316 @@ struct Engine::Impl {
         }
     }
 
+    void begin_forward(int T) {
+        apply_budget();
+        if (step_ws > 0) {  // one decode step (forward + MTP head) since the previous forward started
+            ws_ema = 0.8 * ws_ema + 0.2 * step_ws;
+            step_ws = 0;
+            choose_policy();
+        }
+        total_steps_seen += uint32_t(T);
+        if ((total_steps_seen & 63u) < uint32_t(T)) {
+            for (auto& f : key_freq) f >>= 1;
+        }
+    }
+
+    // Routed-expert parameters live in a buffer (not setBytes) so a command buffer can be encoded before routing.
+    void write_route(int l, int T, const uint32_t* slots, const float* req_w, const MoeExpertParamsTN& mp_tn, int uniq) {
+        uint8_t* dst = static_cast<uint8_t*>([b_route_params contents]) + size_t(l) * kRouteStride;
+        if (T == 1) {
+            MoeExpertParams mp{};
+            for (int k = 0; k < kTopK; ++k) { mp.slots[k] = slots[k]; mp.weights[k] = req_w[k]; }
+            mp.expert_stride = uint32_t(expert_bytes);
+            mp.gw_off = uint32_t(ef[0].offset); mp.gs_off = uint32_t(ef[1].offset); mp.gb_off = uint32_t(ef[2].offset);
+            mp.uw_off = uint32_t(ef[3].offset); mp.us_off = uint32_t(ef[4].offset); mp.ub_off = uint32_t(ef[5].offset);
+            mp.dw_off = uint32_t(ef[6].offset); mp.ds_off = uint32_t(ef[7].offset); mp.db_off = uint32_t(ef[8].offset);
+            std::memcpy(dst, &mp, sizeof(mp));
+        } else {
+            std::memcpy(dst, &mp_tn, sizeof(mp_tn));
+        }
+        uint32_t* ind = static_cast<uint32_t*>([b_route_indirect contents]) + size_t(l) * 4;
+        ind[0] = kMoeInter / 4; ind[1] = uint32_t(T == 1 ? kTopK : uniq); ind[2] = 1;
+    }
+
+    void encode_shared_expert(id<MTLComputeCommandEncoder> enc, const LayerWeights& lw, int T) {
+        encode_qmv(enc, lw.moe.shared_gate, b_mixed, b_sh_g, T);
+        encode_qmv(enc, lw.moe.shared_up,   b_mixed, b_sh_u, T);
+        uint32_t sh_n = uint32_t(T * kSharedInter);
+        [enc setComputePipelineState:p_swiglu];
+        [enc setBuffer:b_sh_g offset:0 atIndex:0];
+        [enc setBuffer:b_sh_u offset:0 atIndex:1];
+        [enc setBuffer:b_sh_h offset:0 atIndex:2];
+        [enc setBytes:&sh_n length:4 atIndex:3];
+        [enc dispatchThreads:MTLSizeMake(sh_n, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        encode_qmv(enc, lw.moe.shared_down, b_sh_h, b_sh_y, T);
+        encode_qmv(enc, lw.moe.shared_expert_gate, b_mixed, b_sh_gate, T);
+    }
+
+    void encode_routed_experts(id<MTLComputeCommandEncoder> enc, int l, int T) {
+        const size_t off = size_t(l) * kRouteStride;
+        id<MTLComputePipelineState> gu = T == 1 ? p_moe_gu : (T == 2 ? p_moe_gu_t2_fast : p_moe_gu_tn);
+        id<MTLComputePipelineState> dn = T == 1 ? p_moe_down : (T == 2 ? p_moe_down_t2_fast : p_moe_down_tn);
+        [enc setComputePipelineState:gu];
+        [enc setBuffer:b_mixed offset:0 atIndex:0];
+        [enc setBuffer:b_exp_pool offset:0 atIndex:1];
+        [enc setBuffer:b_ex_h_all offset:0 atIndex:2];
+        [enc setBuffer:b_route_params offset:off atIndex:3];
+        [enc dispatchThreadgroupsWithIndirectBuffer:b_route_indirect indirectBufferOffset:size_t(l) * 16
+                              threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        [enc setComputePipelineState:dn];
+        [enc setBuffer:b_ex_h_all offset:0 atIndex:0];
+        [enc setBuffer:b_exp_pool offset:0 atIndex:1];
+        [enc setBuffer:b_sh_y offset:0 atIndex:2];
+        [enc setBuffer:b_sh_gate offset:0 atIndex:3];
+        [enc setBuffer:b_branch offset:0 atIndex:4];
+        [enc setBuffer:b_route_params offset:off atIndex:5];
+        [enc dispatchThreadgroups:MTLSizeMake(T <= 2 ? kHidden / 8 : kHidden / 4, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    }
+
+    void encode_lm_argmax(id<MTLComputeCommandEncoder> enc, int T) {
+        encode_hc(enc, final_mixer, b_hyper, b_mixed, nil, T);
+        encode_qmv(enc, lm_head, b_mixed, b_logits, T);
+        uint32_t vocab = kVocab;
+        [enc setComputePipelineState:p_argmax_conf];
+        [enc setBuffer:b_logits offset:0 atIndex:0];
+        [enc setBuffer:b_argmax_ids offset:0 atIndex:1];
+        [enc setBuffer:b_argmax_probs offset:0 atIndex:2];
+        [enc setBytes:&vocab length:4 atIndex:3];
+        [enc dispatchThreadgroups:MTLSizeMake(uint32_t(T), 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    }
+
+    // Stage 2 pipelined forward (no checkpoints). Per layer l the command buffer is:
+    //   [partA(l) + signal router(l) unless fused into l-1] shared expert(l) | wait ready(l) | routed experts(l)
+    //   hc write [partA(l+1) + signal router(l+1) | lm head + argmax]
+    // and it is encoded and committed while the GPU still runs layer l-1. The CPU spins on router(l), resolves
+    // slots, writes the params, then either signals ready(l) itself (all hits) or lets the miss IO signal it.
+    void forward_40_pipe(const int32_t* toks, int T, bool compute_logits, StepTiming* timing, int32_t* out_argmax) {
+        @autoreleasepool {
+            double t_start = now_ms();
+            double t_embed = 0, t_ple = 0, sw_route = 0;
+            int total_hits = 0, total_lookups = 0, total_uniq = 0, total_pref_hits = 0, total_pref_issued = 0;
+            const bool use_prefetch = (prefetch_k > 0 && T <= 2);
+            PrefetchState pref;
+            id<MTLIOCommandBuffer> bank_pref_iocb[2] = {nil, nil};  // last prefetch into each staging bank
+            begin_forward(T);
+            io_lat_us.store(0);
+
+            double t0 = now_ms();
+            for (int b = 0; b < T; ++b) load_embed_into_hyper(toks[b], b);
+            t_embed = now_ms() - t0;
+
+            const uint64_t base = route_seq;
+            route_seq += kLayers + 1;
+            auto fused = [&](int l) { return l + 1 < kLayers && !layers[l + 1].has_ple; };
+            auto partA = [&](id<MTLComputeCommandEncoder> enc, int nl) {
+                int ai = attn_idx[nl];
+                const LayerWeights* pred_after =
+                    (use_prefetch && nl >= 1 && nl + 1 < kLayers && !layers[nl + 1].has_ple) ? &layers[nl + 1] : nullptr;
+                encode_layer_partA(enc, layers[nl], gdn_idx[nl], ai >= 0 ? k_caches[ai] : nil, ai >= 0 ? v_caches[ai] : nil,
+                                   b_hyper, pos, T, pred_after);
+            };
+            std::vector<id<MTLCommandBuffer>> cbs;
+            cbs.reserve(kLayers);
+            auto encode_layer = [&](int l) {
+                id<MTLCommandBuffer> cb = [queue commandBuffer];
+                id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                if (l == 0 || !fused(l - 1)) {
+                    partA(enc, l);
+                    [enc endEncoding];
+                    [cb encodeSignalEvent:router_event value:base + l + 1];
+                    enc = [cb computeCommandEncoder];
+                }
+                encode_shared_expert(enc, layers[l], T);
+                [enc endEncoding];
+                [cb encodeWaitForEvent:ready_event value:base + l + 1];
+                enc = [cb computeCommandEncoder];
+                encode_routed_experts(enc, l, T);
+                encode_hc_write(enc, b_hyper, b_branch, b_inj, T);
+                if (fused(l)) {
+                    partA(enc, l + 1);
+                    [enc endEncoding];
+                    [cb encodeSignalEvent:router_event value:base + l + 2];
+                } else {
+                    if (l == kLayers - 1 && compute_logits) encode_lm_argmax(enc, T);
+                    [enc endEncoding];
+                }
+                [cb commit];
+                cbs.push_back(cb);
+            };
+            // Wait for router(l). While the previous layer waits on disk IO the router is >0.5 ms away, so poll with
+            // 10 us sleeps (a spinning P-core cost 3-7% decode speed in IO-bound runs: it competes with the GPU and
+            // SSD for the laptop's power budget); when only GPU work is in front, spin for the lowest wake latency
+            // (all-hit 30-33 ms/token spinning vs 34 ms polling vs 37 ms synchronous).
+            auto wait_router = [&](int l, bool after_io) {
+                const uint64_t v = base + l + 1;
+                if (router_event.signaledValue >= v) return;
+                const double tw = now_ms();
+                while (router_event.signaledValue < v) {
+                    if (after_io) usleep(10);
+                    if (now_ms() - tw > 20000.0) {
+                        fprintf(stderr, "undertow: GPU stalled before router of layer %d (cb status %ld)\n", l,
+                                (long)cbs.back().status);
+                        abort();
+                    }
+                }
+            };
+            bool prev_io = false;
+
+            encode_layer(0);
+            for (int l = 0; l < kLayers; ++l) {
+                @autoreleasepool {
+                    wait_router(l, prev_io);
+                    double sw_r0 = now_ms();
+                    int req_exp[32];
+                    float req_w[32];
+                    const float* rlog = static_cast<const float*>([b_router contents]);
+                    for (int b = 0; b < T; ++b) router_top8(rlog + b * kExperts, req_exp + b * kTopK, req_w + b * kTopK);
+                    SwReplay* swr = (T == 1) ? SwReplay::get() : nullptr;
+                    if (swr) swr->take(l, req_exp, req_w);
+                    int pred_cand_exp[16] = {};
+                    int pred_cand_n = 0;
+                    const bool want_next_pref = use_prefetch && (l >= 1) && (l + 1 < kLayers) && !layers[l + 1].has_ple;
+                    if (want_next_pref) {
+                        const float* prlog = static_cast<const float*>([b_pred_router contents]);
+                        router_top_k_union(prlog, T, std::min(prefetch_k, 12), prefetch_tau, pred_cand_exp, pred_cand_n);
+                    }
+                    if (want_next_pref && swr && swr->pref_prec >= 0.0f) pred_cand_n = swr->predict_next(std::min(prefetch_k, 12), pred_cand_exp);
+
+                    uint32_t slots[32] = {};
+                    MoeExpertParamsTN mp_tn{};
+                    int miss_exp[32] = {};
+                    uint32_t miss_slots[32] = {};
+                    int miss_count = 0, hit_count = 0, uniq_count = 0, pref_hits_l = 0;
+                    bool need_wait_pref = false;
+                    resolve_expert_slots_tn(l, req_exp, req_w, T, slots, (T >= 2 ? &mp_tn : nullptr),
+                                            miss_exp, miss_slots, miss_count, hit_count, uniq_count,
+                                            use_prefetch ? (l & 1) : -1, use_prefetch ? &pref : nullptr,
+                                            &pref_hits_l, &need_wait_pref);
+                    write_route(l, T, slots, req_w, mp_tn, uniq_count);
+                    sw_route += now_ms() - sw_r0;
+                    total_hits += hit_count; total_lookups += uniq_count; total_uniq += uniq_count;
+                    total_pref_hits += pref_hits_l;
+
+                    const uint64_t rv = base + l + 1;
+                    const bool wait_pref = need_wait_pref && pref.event_val > 0;
+                    uint64_t miss_ev = 0;  // misses done (the next prefetch chains on this, as in the sync path)
+                    if (miss_count > 0 || wait_pref) {
+                        // Misses load first; the wait for this layer's prefetch comes after them, so miss IO never
+                        // queues behind the prefetch (commands inside one IO command buffer run in order).
+                        id<MTLIOCommandBuffer> iocb = [io_queue commandBuffer];
+                        for (int m = 0; m < miss_count; ++m) {
+                            uint64_t file_slot = (uint64_t(l) * expert_num + uint64_t(miss_exp[m])) % experts_total_slots;
+                            [iocb loadBuffer:b_exp_pool offset:size_t(miss_slots[m]) * expert_bytes size:expert_bytes
+                                sourceHandle:experts_handle sourceHandleOffset:file_slot * expert_bytes];
+                        }
+                        if (miss_count > 0) [iocb signalEvent:io_event value:(miss_ev = ++io_event_val)];
+                        if (wait_pref) [iocb waitForEvent:pref_event value:pref.event_val];
+                        [iocb signalEvent:ready_event value:rv];
+                        const double t_issue = now_ms();
+                        std::atomic<uint64_t>* lat = &io_lat_us;
+                        [iocb addCompletedHandler:^(id<MTLIOCommandBuffer>) {
+                            lat->fetch_add(uint64_t((now_ms() - t_issue) * 1000.0));
+                        }];
+                        [iocb commit];
+                        prev_io = true;
+                    } else {
+                        ready_event.signaledValue = rv;
+                        prev_io = false;
+                    }
+
+                    // Cross-layer prefetch for l+1, admitted into the cache (D2); chained after this layer's misses.
+                    PrefetchState next_pref;
+                    if (want_next_pref && pred_cand_n > 0) {
+                        int nl = l + 1;
+                        int next_bank_base = cache_slots + (nl & 1) * 16;
+                        int np = 0, n_stage = 0;
+                        int max_np = std::min(prefetch_k, 12);
+                        for (int i = 0; i < pred_cand_n && np < max_np; ++i) {
+                            int e = pred_cand_exp[i];
+                            int key = nl * kExperts + e;
+                            if (key_to_slot[key] >= 0) continue;
+                            uint32_t busy[48];
+                            int n_busy = 0;
+                            for (int j = 0; j < T * kTopK; ++j) busy[n_busy++] = slots[j];
+                            if (pref.layer == l) for (int j = 0; j < pref.count; ++j) busy[n_busy++] = pref.slots[j];
+                            int cs = admit_to_cache(key, busy, n_busy);
+                            next_pref.exp_ids[np] = e;
+                            next_pref.slots[np] = cs >= 0 ? uint32_t(cs) : uint32_t(next_bank_base + n_stage++);
+                            np++;
+                        }
+                        if (np > 0) {
+                            // Waited here, after ready(l) is signalled, not at the end of the previous layer: the CPU
+                            // must not be late for router(l+1) because of a (possibly unneeded) older prefetch.
+                            id<MTLIOCommandBuffer> __strong& prev_in_bank = bank_pref_iocb[nl & 1];
+                            if (prev_in_bank != nil) { [prev_in_bank waitUntilCompleted]; prev_in_bank = nil; }
+                            id<MTLIOCommandBuffer> iocb_p = [io_queue commandBuffer];
+                            if (prefetch_mode == 0 && miss_ev > 0) [iocb_p waitForEvent:io_event value:miss_ev];
+                            for (int j = 0; j < np; ++j) {
+                                uint64_t file_slot = (uint64_t(nl) * expert_num + uint64_t(next_pref.exp_ids[j])) % experts_total_slots;
+                                [iocb_p loadBuffer:b_exp_pool offset:size_t(next_pref.slots[j]) * expert_bytes size:expert_bytes
+                                      sourceHandle:experts_handle sourceHandleOffset:file_slot * expert_bytes];
+                            }
+                            next_pref.event_val = ++pref_event_val;
+                            [iocb_p signalEvent:pref_event value:next_pref.event_val];
+                            [iocb_p commit];
+                            next_pref.layer = nl; next_pref.count = np; next_pref.bank_base = next_bank_base;
+                            next_pref.iocb = iocb_p;
+                            bank_pref_iocb[nl & 1] = iocb_p;
+                            total_pref_issued += np;
+                        }
+                    }
+
+                    if (l == 0) {  // PLE rows for layer 1, before layer 1's command buffer is encoded
+                        double tp0 = now_ms();
+                        float* ple_out = static_cast<float*>([b_ple_emb contents]);
+                        int64_t h0 = ple_hist[0], h1 = ple_hist[1];
+                        for (int b = 0; b < T; ++b) {
+                            load_ple_one(h0, h1, toks[b], ple_out + size_t(b) * kHidden);
+                            h0 = h1; h1 = int64_t(toks[b]);
+                        }
+                        t_ple = now_ms() - tp0;
+                    }
+
+                    if (l + 1 < kLayers) encode_layer(l + 1);
+                    pref = next_pref;
+                }
+            }
+            [cbs.back() waitUntilCompleted];
+            for (id<MTLIOCommandBuffer> b : bank_pref_iocb) if (b != nil) [b waitUntilCompleted];
+            double gpu_busy = 0;
+            for (id<MTLCommandBuffer> cb : cbs) {
+                if (cb.status == MTLCommandBufferStatusError) fprintf(stderr, "undertow: command buffer error %s\n", cb.error.localizedDescription.UTF8String);
+                gpu_busy += (cb.GPUEndTime - cb.GPUStartTime) * 1e3;
+            }
+            if (compute_logits) {
+                const int32_t* ids_gpu = static_cast<const int32_t*>([b_argmax_ids contents]);
+                for (int b = 0; b < T; ++b) out_argmax[b] = ids_gpu[b];
+            }
+            if (timing) {
+                double wall = now_ms() - t_start;
+                timing->total_ms += wall;
+                timing->embed_ms += t_embed;
+                timing->ple_ms += t_ple;
+                timing->expert_io_ms += io_lat_us.load() / 1000.0;
+                timing->gpu_busy_ms += gpu_busy;
+                timing->route_ms += sw_route;
+                timing->syncs += 1;
+                timing->gpu_ms += std::max(0.0, wall - t_embed - t_ple);
+                timing->cache_hits += total_hits;
+                timing->cache_total += total_lookups;
+                timing->unique_experts += total_uniq;
+                timing->prefetch_hits += total_pref_hits;
+                timing->prefetch_issued += total_pref_issued;
+            }
+        }
+    }
+
     // Core 40-layer forward pass supporting T in {1, 2, 3, 4}!
     // For T>=2: cur_bank is READ-ONLY (S_before_t0), alt_bank gets S_after_t_{T-1}, replay trace holds 0..T-2!
     void forward_40(const int32_t* toks, int T, bool compute_logits,
                     StepCheckpoints* ckpts, StepTiming* timing,
                     int32_t* out_argmax) {
+        if (pipelined && ckpts == nullptr) { forward_40_pipe(toks, T, compute_logits, timing, out_argmax); return; }
         @autoreleasepool {
             double t_start = now_ms();
             double t_embed = 0, t_ple = 0, t_io = 0, t_lm = 0;
@@ -1408,17 +1725,7 @@ struct Engine::Impl {
             int total_pref_hits = 0, total_pref_issued = 0;
             const bool use_prefetch = (prefetch_k > 0 && T <= 2 && ckpts == nullptr);
             PrefetchState pref;
-
-            apply_budget();
-            if (step_ws > 0) {  // one decode step (forward + MTP head) since the previous forward started
-                ws_ema = 0.8 * ws_ema + 0.2 * step_ws;
-                step_ws = 0;
-                choose_policy();
-            }
-            total_steps_seen += uint32_t(T);
-            if ((total_steps_seen & 63u) < uint32_t(T)) {
-                for (auto& f : key_freq) f >>= 1;
-            }
+            begin_forward(T);
 
             // 1. Embed lookup for T tokens
             double t0 = now_ms();
@@ -1504,81 +1811,17 @@ struct Engine::Impl {
                         [iocb commit];
                     }
 
+                    write_route(l, T, slots, req_w, mp_tn, uniq_count);
                     id<MTLCommandBuffer> cb = [queue commandBuffer];
                     id<MTLComputeCommandEncoder> enc_sh = [cb computeCommandEncoder];
-                    encode_qmv(enc_sh, lw.moe.shared_gate, b_mixed, b_sh_g, T);
-                    encode_qmv(enc_sh, lw.moe.shared_up,   b_mixed, b_sh_u, T);
-                    uint32_t sh_n = uint32_t(T * kSharedInter);
-                    [enc_sh setComputePipelineState:p_swiglu];
-                    [enc_sh setBuffer:b_sh_g offset:0 atIndex:0];
-                    [enc_sh setBuffer:b_sh_u offset:0 atIndex:1];
-                    [enc_sh setBuffer:b_sh_h offset:0 atIndex:2];
-                    [enc_sh setBytes:&sh_n length:4 atIndex:3];
-                    [enc_sh dispatchThreads:MTLSizeMake(sh_n, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-                    encode_qmv(enc_sh, lw.moe.shared_down, b_sh_h, b_sh_y, T);
-                    encode_qmv(enc_sh, lw.moe.shared_expert_gate, b_mixed, b_sh_gate, T);
+                    encode_shared_expert(enc_sh, lw, T);
                     [enc_sh endEncoding];
 
                     if (need_wait_pref && pref.event_val > 0) [cb encodeWaitForEvent:pref_event value:pref.event_val];
                     if (wait_ev > 0) [cb encodeWaitForEvent:io_event value:wait_ev];
 
                     id<MTLComputeCommandEncoder> enc2 = [cb computeCommandEncoder];
-                    if (T == 1) {
-                        MoeExpertParams mp{};
-                        for (int k = 0; k < kTopK; ++k) { mp.slots[k] = slots[k]; mp.weights[k] = req_w[k]; }
-                        mp.expert_stride = uint32_t(expert_bytes);
-                        mp.gw_off = uint32_t(ef[0].offset); mp.gs_off = uint32_t(ef[1].offset); mp.gb_off = uint32_t(ef[2].offset);
-                        mp.uw_off = uint32_t(ef[3].offset); mp.us_off = uint32_t(ef[4].offset); mp.ub_off = uint32_t(ef[5].offset);
-                        mp.dw_off = uint32_t(ef[6].offset); mp.ds_off = uint32_t(ef[7].offset); mp.db_off = uint32_t(ef[8].offset);
-
-                        [enc2 setComputePipelineState:p_moe_gu];
-                        [enc2 setBuffer:b_mixed offset:0 atIndex:0];
-                        [enc2 setBuffer:b_exp_pool offset:0 atIndex:1];
-                        [enc2 setBuffer:b_ex_h_all offset:0 atIndex:2];
-                        [enc2 setBytes:&mp length:sizeof(mp) atIndex:3];
-                        [enc2 dispatchThreadgroups:MTLSizeMake(kMoeInter / 4, kTopK, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-
-                        [enc2 setComputePipelineState:p_moe_down];
-                        [enc2 setBuffer:b_ex_h_all offset:0 atIndex:0];
-                        [enc2 setBuffer:b_exp_pool offset:0 atIndex:1];
-                        [enc2 setBuffer:b_sh_y offset:0 atIndex:2];
-                        [enc2 setBuffer:b_sh_gate offset:0 atIndex:3];
-                        [enc2 setBuffer:b_branch offset:0 atIndex:4];
-                        [enc2 setBytes:&mp length:sizeof(mp) atIndex:5];
-                        [enc2 dispatchThreadgroups:MTLSizeMake(kHidden / 8, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-                    } else if (T == 2) {
-                        [enc2 setComputePipelineState:p_moe_gu_t2_fast];
-                        [enc2 setBuffer:b_mixed offset:0 atIndex:0];
-                        [enc2 setBuffer:b_exp_pool offset:0 atIndex:1];
-                        [enc2 setBuffer:b_ex_h_all offset:0 atIndex:2];
-                        [enc2 setBytes:&mp_tn length:sizeof(mp_tn) atIndex:3];
-                        [enc2 dispatchThreadgroups:MTLSizeMake(kMoeInter / 4, uint32_t(uniq_count), 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-
-                        [enc2 setComputePipelineState:p_moe_down_t2_fast];
-                        [enc2 setBuffer:b_ex_h_all offset:0 atIndex:0];
-                        [enc2 setBuffer:b_exp_pool offset:0 atIndex:1];
-                        [enc2 setBuffer:b_sh_y offset:0 atIndex:2];
-                        [enc2 setBuffer:b_sh_gate offset:0 atIndex:3];
-                        [enc2 setBuffer:b_branch offset:0 atIndex:4];
-                        [enc2 setBytes:&mp_tn length:sizeof(mp_tn) atIndex:5];
-                        [enc2 dispatchThreadgroups:MTLSizeMake(kHidden / 8, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-                    } else {
-                        [enc2 setComputePipelineState:p_moe_gu_tn];
-                        [enc2 setBuffer:b_mixed offset:0 atIndex:0];
-                        [enc2 setBuffer:b_exp_pool offset:0 atIndex:1];
-                        [enc2 setBuffer:b_ex_h_all offset:0 atIndex:2];
-                        [enc2 setBytes:&mp_tn length:sizeof(mp_tn) atIndex:3];
-                        [enc2 dispatchThreadgroups:MTLSizeMake(kMoeInter / 4, uint32_t(uniq_count), 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-
-                        [enc2 setComputePipelineState:p_moe_down_tn];
-                        [enc2 setBuffer:b_ex_h_all offset:0 atIndex:0];
-                        [enc2 setBuffer:b_exp_pool offset:0 atIndex:1];
-                        [enc2 setBuffer:b_sh_y offset:0 atIndex:2];
-                        [enc2 setBuffer:b_sh_gate offset:0 atIndex:3];
-                        [enc2 setBuffer:b_branch offset:0 atIndex:4];
-                        [enc2 setBytes:&mp_tn length:sizeof(mp_tn) atIndex:5];
-                        [enc2 dispatchThreadgroups:MTLSizeMake(kHidden / 4, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-                    }
+                    encode_routed_experts(enc2, l, T);
 
                     encode_hc_write(enc2, b_hyper, b_branch, b_inj, T);
 
@@ -1594,15 +1837,7 @@ struct Engine::Impl {
                                            ai >= 0 ? v_caches[ai] : nil,
                                            b_hyper, pos, T, pred_after_nl);
                     } else if (fuse_lm) {
-                        encode_hc(enc2, final_mixer, b_hyper, b_mixed, nil, T);
-                        encode_qmv(enc2, lm_head, b_mixed, b_logits, T);
-                        uint32_t vocab = kVocab;
-                        [enc2 setComputePipelineState:p_argmax_conf];
-                        [enc2 setBuffer:b_logits offset:0 atIndex:0];
-                        [enc2 setBuffer:b_argmax_ids offset:0 atIndex:1];
-                        [enc2 setBuffer:b_argmax_probs offset:0 atIndex:2];
-                        [enc2 setBytes:&vocab length:4 atIndex:3];
-                        [enc2 dispatchThreadgroups:MTLSizeMake(uint32_t(T), 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                        encode_lm_argmax(enc2, T);
                         logits_already_computed = true;
                         gpu_argmax_computed = true;
                     }
@@ -1785,6 +2020,12 @@ bool Engine::load(const std::string& bundle_dir,
             impl_->io_event = [impl_->device newSharedEvent];
             impl_->io_event_val = 0;
             impl_->pref_event = [impl_->device newSharedEvent];
+            impl_->router_event = [impl_->device newSharedEvent];
+            impl_->ready_event = [impl_->device newSharedEvent];
+            impl_->b_route_params = impl_->make_shared((kLayers + 1) * Impl::kRouteStride);
+            impl_->b_route_indirect = impl_->make_shared((kLayers + 1) * 16);
+            impl_->pipelined = getenv("UNDERTOW_SYNC") == nullptr;
+            static_assert(sizeof(MoeExpertParamsTN) <= Impl::kRouteStride, "route params slot too small");
             impl_->pref_event_val = 0;
 
             NSError* err = nil;

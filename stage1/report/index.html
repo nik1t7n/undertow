@@ -1,0 +1,140 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Undertow Stage 1</title>
+<meta name="claude:search" content="Отчёт второго этапа движка, который запускает настоящую модель 35B с SSD на ноутбуке с 16 ГБ памяти: три режима памяти, MTP, паритет со Studio. Карточки вердиктов, блок предупреждений, график скорости от размера кэша и компактные таблицы. Похоже на инженерный отчёт о бенчмарке.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Hanken+Grotesk:wght@400;500;700&display=swap" rel="stylesheet">
+<style>
+/* VOICE: инженерный отчёт, спокойный, цифры вперёд
+   IDEA: лист испытаний на стенде: вердикт, приборы, протокол
+   PICTURE: полосы скорости по режимам памяти, с MTP и без
+   COLOUR and TYPE: белый, чёрный, бетонный серый, жёлтый только на главной цифре; Hanken Grotesk
+   LAYOUT: вердикт и цифра в первом экране, ниже предупреждения, таблицы, где лежит */
+:root{color-scheme:light dark;--bg:light-dark(#ffffff,#161615);--ink:light-dark(#141414,#ecebe7);--mute:light-dark(#62615c,#a3a19a);--line:light-dark(#d8d8d4,#34332f);--plane:light-dark(#efefeb,#20201e);--acc:#ffe600;--accink:#141414;--ok:light-dark(#0b6b2f,#5fd38a);--okbg:light-dark(#e6f4ea,#13281b);--warn:light-dark(#8a4b00,#f3b562);--warnbg:light-dark(#fff3dc,#2a2010);--you:light-dark(#2c3f9e,#9fb0ff);--youbg:light-dark(#e9ecfb,#191d33)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.55 "Hanken Grotesk",system-ui,sans-serif;overflow-x:clip}
+.band{padding:clamp(28px,4vw,56px) max(5vw,16px);max-width:1240px;margin:0 auto}
+h1{font-size:clamp(30px,4.4vw,46px);line-height:1.05;font-weight:700;margin:0 0 12px;text-wrap:balance}
+h2{font-size:22px;font-weight:700;margin:0 0 16px}
+.hero{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.2fr);gap:clamp(20px,4vw,56px);align-items:end}
+.big{font-size:clamp(64px,10vw,120px);font-weight:700;line-height:.9;letter-spacing:-.02em}
+.big span{background:var(--acc);color:var(--accink);padding:0 .08em}
+.unit{font-size:20px;color:var(--mute);margin-top:10px}
+.bars{display:grid;gap:10px}
+.row{display:grid;grid-template-columns:7.5em minmax(0,1fr) 3.2em;gap:10px;align-items:center;font-size:15px}
+.track{height:26px;background:var(--plane);position:relative}
+.fill{height:100%;background:var(--ink)}
+.row.cap .fill{background:transparent;border:2px dashed var(--mute)}
+.row b{text-align:right;font-variant-numeric:tabular-nums}
+.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(250px,1fr));gap:14px}
+.card{padding:18px 18px 16px;border-radius:12px}
+.card h3{margin:6px 0 6px;font-size:18px;line-height:1.25}
+.card p{margin:0;font-size:15px}
+.tag{font-size:13px;font-weight:700}
+.ok{background:var(--okbg)}.ok .tag{color:var(--ok)}
+.sw{background:var(--warnbg)}.sw .tag{color:var(--warn)}
+.you{background:var(--youbg)}.you .tag{color:var(--you)}
+.alert{border:2px solid var(--warn);background:var(--warnbg);border-radius:12px;padding:18px 20px}
+.alert ul{margin:0;padding-left:20px}.alert li{margin:6px 0}
+.tables{display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:28px}
+table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums;font-size:15px}
+th{font-weight:500;color:var(--mute);text-align:right;padding:6px 8px;border-bottom:1px solid var(--line)}
+td{text-align:right;padding:7px 8px;border-bottom:1px solid var(--line);white-space:nowrap}
+th:first-child,td:first-child{text-align:left}
+tr.hi td{font-weight:700}
+.next p{max-width:70ch;margin:0 0 10px}
+details{border-top:1px solid var(--line);padding-top:14px;font-size:14px;color:var(--mute)}
+summary{cursor:pointer;color:var(--ink);font-weight:500;min-height:44px;display:flex;align-items:center}
+details code{font-size:13px}
+@media(max-width:760px){.hero{grid-template-columns:1fr}}
+@media(max-width:600px){table{font-size:13px}.row{grid-template-columns:6em minmax(0,1fr) 2.8em;font-size:13px}}
+</style>
+</head>
+<body>
+<section class="band hero">
+  <div>
+    <h1>Настоящая 35B с MTP идёт на M5 и совпадает со Studio токен в токен</h1>
+    <div class="big"><span>14.3</span></div>
+    <div class="unit">tok/s на M5 при 4 GiB памяти, 1024 слота + MTP</div>
+  </div>
+  <div class="bars" id="bars"></div>
+</section>
+
+<section class="band">
+  <h2>Вердикт</h2>
+  <div class="cards">
+    <div class="card ok"><div class="tag">Подтверждено</div><h3>Паритет 18 из 18</h3><p>Все три режима, с MTP и без, на трёх текстах: ноут выдаёт те же 128 токенов, что Studio. Эталонный вопрос даёт «Paris».</p></div>
+    <div class="card ok"><div class="tag">Найдено</div><h3>Лишние миллисекунды GPU</h3><p>8-10 мс на токен GPU стоит без дела: 42 раза за токен ждёт, пока процессор прочтёт роутер и выберет экспертов. Это цель Stage 2.</p></div>
+    <div class="card ok"><div class="tag">Починено</div><h3>Кэш выбирает политику сам</h3><p>Движок меряет, сколько экспертов трогает шаг, и по этому выбирает LRU или LFU. С MTP на 512 слотах это дало +30-37%.</p></div>
+    <div class="card sw"><div class="tag">Сюрприз</div><h3>MTP на M5 даёт только +9-16%</h3><p>GPU на токен вдвое меньше, но проверка 4 токенов тянет 550-710 экспертов вместо 320, и диск читает больше.</p></div>
+    <div class="card sw"><div class="tag">Сюрприз</div><h3>Бюджет по памяти слишком осторожен</h3><p>Под давлением сжал кэш до 128 слотов и обратно не вырос. Своп почти 0, но скорость на 35% ниже, чем у 1024.</p></div>
+    <div class="card you"><div class="tag">Твоё решение</div><h3>Stage 2: убрать простои GPU</h3><p>Маршрутизация на GPU и команды без ожиданий процессора. Оценка: 8-10 мс с каждого токена. Стартую по твоему слову.</p></div>
+  </div>
+</section>
+
+<section class="band">
+  <div class="alert">
+    <h2>Что важно знать</h2>
+    <ul>
+      <li>Ноут во время замеров был под нагрузкой: давление памяти 1-2, чужой своп 6-7 GB, GPU делился с интерфейсом. Старый движок Stage 0 сейчас тоже на 25% медленнее, чем днём, так что это не регрессия. Все сравнения шли попеременно.</li>
+      <li>7 декабря на HuggingFace обновили MTP-голову. Ноут скачал новую, на Studio я сделал копию бандла с ней. Оригинал iOS-сессии не тронут. Новая голова угадывает больше: код 3.0 токена за шаг вместо 2.8.</li>
+      <li>MTP и обычный режим расходятся только на почти-ничьих, где два лучших слова отличаются на 0.04-0.13 логита. Это порядок сложения в пакетных ядрах, откат проверен оракулом.</li>
+      <li>На диске ноута осталось 33 GiB свободных, бандл занимает 32 GiB.</li>
+    </ul>
+  </div>
+</section>
+
+<section class="band tables">
+  <div>
+    <h2>Скорость на M5, tok/s</h2>
+    <table class="stack"><thead><tr><th>Режим</th><th>Память</th><th>Без MTP</th><th>С MTP</th></tr></thead>
+    <tbody id="t1"></tbody></table>
+  </div>
+  <div>
+    <h2>Попадание в кэш</h2>
+    <table class="stack"><thead><tr><th>Режим</th><th>Без MTP</th><th>С MTP</th><th>Своп</th></tr></thead>
+    <tbody id="t2"></tbody></table>
+  </div>
+  <div>
+    <h2>Время токена без диска</h2>
+    <table class="stack"><thead><tr><th>Часть</th><th>Сейчас</th><th>Днём</th></tr></thead>
+    <tbody id="t3"></tbody></table>
+  </div>
+  <div>
+    <h2>MTP, 1024 слота</h2>
+    <table class="stack"><thead><tr><th>Текст</th><th>Токенов за шаг</th><th>M5</th><th>Studio</th></tr></thead>
+    <tbody id="t4"></tbody></table>
+  </div>
+</section>
+
+<section class="band next">
+  <h2>Дальше</h2>
+  <p>Stage 2 снимает с GPU ожидание процессора. Сейчас каждый слой заканчивается тем, что процессор читает выбор роутера, подбирает слоты в кэше и только потом запускает экспертов. Если перенести этот выбор на GPU и заранее записать команды на весь токен, уходят 8-10 мс из 36-48. Это до +25% к скорости без MTP, с MTP меньше.</p>
+  <p>Для MTP главный рычаг другой: диск. Упреждение, которое знает черновики, и кэш побольше при свободной памяти. Сюда же правило роста бюджета, чтобы он возвращал кэш, когда давление спадает.</p>
+  <p>Отложено осознанно: адаптивная политика на границе LRU и LFU, побитовое совпадение пакетных ядер с одиночными, длинные документы на настоящих весах.</p>
+</section>
+
+<section class="band">
+  <details><summary>Где лежит</summary>
+    <p>Репо <code>nik1t7n/undertow</code> (приватный), локально <code>~/Projects/undertow</code>. Цифры и методика: <code>stage1/RESULTS.md</code>, обоснования решений: <code>docs/decisions.md</code> (D1-D6). Прогон режимов <code>stage1/run_modes.sh</code>, сверка токенов <code>stage1/parity.py</code>, CLI <code>tools/undertow_cli.mm</code>, бюджет памяти <code>engine/memory_governor.h</code>.</p>
+    <p>Бандл на ноуте <code>~/undertow-data/qwen4-35b-a3b.q4mob</code>, упакован <code>tools/pack_incremental.py</code>, сверка <code>tools/region_diff.py</code>. Бандл Studio с новой MTP <code>/Volumes/DEV_TEST2/dev_test2/undertow/qwen4-35b-a3b-mtp1207.q4mob</code>, эталонные прогоны <code>~/undertow/out/ref2</code>. Ревизия весов HF b2ba2a33.</p>
+  </details>
+</section>
+<script>new MutationObserver(()=>{for(const c of document.querySelectorAll('.stack td:not([data-l])')){let i=0,p=c;while(p=p.previousElementSibling)i+=p.colSpan;c.dataset.l=c.closest('table').rows[0].cells[i]?.textContent||''}}).observe(document,{childList:true,subtree:true})</script>
+<script>
+{
+const bars=[["1024 + MTP",14.3],["1024",13.1],["512 + MTP",12.7],["512",11.0],["Бюджет + MTP",10.4],["Бюджет",8.6]];
+document.getElementById('bars').innerHTML=bars.map(([l,v])=>`<div class="row"><span>${l}</span><div class="track"><div class="fill" style="width:${v/16*100}%"></div></div><b>${v}</b></div>`).join('');
+const fill=(id,rows,hi)=>{document.getElementById(id).innerHTML=rows.map((r,i)=>`<tr${hi===i?' class="hi"':''}>${r.map(c=>`<td>${c}</td>`).join('')}</tr>`).join('')};
+fill('t1',[["512 слотов","3.2 GiB","11.0","12.7"],["1024 слота","4.1 GiB","13.1","14.3"],["Бюджет","2.6 GiB","8.6","10.4"]],1);
+fill('t2',[["512 слотов","41-57%","32-47%","0"],["1024 слота","61-74%","45-59%","0"],["Бюджет","20-31%","12-20%","до +638 MiB"]],1);
+fill('t3',[["Всего","47.5 мс","37 мс"],["GPU считает","40 мс","27.5 мс"],["GPU ждёт","8 мс","9-10 мс"],["Ожиданий на токен","42","42"]],2);
+fill('t4',[["Английский","2.3","13.1","16.6"],["Русский","2.1","15.3","18.1"],["Код","3.0","14.5","17.6"]]);
+}
+</script>
+</body>
+</html>

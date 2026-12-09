@@ -12,7 +12,13 @@ Evidence. Below 320 slots plain LRU hits 0% (Belady cyclic thrashing) and freque
 policy that works (iPhone regime: 96-144 slots, ~30%). From 512 slots up, LRU beats LFU by 2-6 points on every
 text (2048 slots: LRU 79-82% vs LFU 75-78%), because consecutive tokens reuse experts and a whole token now fits.
 
-Choice. `lru_mode = active_slots >= layers * top_k`, recomputed when the governor resizes the pool; LRU always
+Choice (revised after the first real-weight runs). The threshold is the measured working set of a decode step, not
+`layers * top_k`: MTP verifying up to 4 tokens touches 550-710 distinct experts per step, so a 512-slot pool chosen
+as LRU by the old rule thrashed to 0% hits (M5, chat_code, MTP: LRU 9.8 tok/s, LFU 13.2 tok/s, +34%). The engine now
+keeps an EMA of distinct experts resolved per step and uses LRU when `active_slots >= 1.05 * ws` (0.95 to switch
+back, hysteresis). Effect at 512 slots with MTP on three prompts: 8.7/9.9/9.9 -> 11.3/13.6/13.1 tok/s, identical
+tokens. Near the boundary (1024 slots, ws ~700) the winner depends on the text (chat_code LFU +10%, chat_en LRU +4%);
+an adaptive policy (ARC-like) is the next step if that gap matters. Recomputed every step and on pool resizes; LRU always
 admits, LFU admits only when the candidate's decayed frequency beats the coldest slot. One admission function
 (`admit_to_cache`) serves misses and prefetches. Override: `UNDERTOW_CACHE_POLICY=lru|lfu`.
 

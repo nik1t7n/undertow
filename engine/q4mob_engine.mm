@@ -390,18 +390,23 @@ struct Engine::Impl {
     std::array<uint16_t, kTotalLayerSlots * kExperts> key_freq;
     std::array<uint32_t, kTotalLayerSlots * kExperts> key_last_tok;
     uint32_t total_steps_seen = 0;
-    // Stage 1 cache policy. A token touches kLayers*kTopK distinct (layer, expert) pairs in cyclic order.
-    // Below that working set any recency policy thrashes to 0% (Belady), so the pool must be frequency-admitted
-    // (LFU, the iPhone regime). At or above it recency wins (measured on Qwen4 traces: LRU beats LFU by 2-6 points
-    // at 512-4096 slots), so the pool is plain LRU with always-admit. Chosen once from the pool size.
+    // Stage 1 cache policy. A decode step touches its working set of distinct (layer, expert) pairs in cyclic
+    // order: kLayers*kTopK = 320 at T=1, ~700 with MTP verifying 4 tokens. Below the working set any recency policy
+    // thrashes to 0% (Belady), so the pool must be frequency-admitted (LFU, the iPhone regime). At or above it
+    // recency wins (Qwen4 traces: LRU beats LFU by 2-6 points at 512-4096 slots at T=1), so the pool is plain LRU
+    // with always-admit. The working set is measured per step (EMA) rather than assumed, because MTP, batch size
+    // and the model change it; measured on the M5 at 512 slots with MTP: LRU 0% hits 9.8 tok/s, LFU 36.5% 13.2 tok/s.
     bool lru_mode = false;
+    double ws_ema = kLayers * kTopK + kTopK;  // distinct experts per decode step, smoothed
+    int step_ws = 0;                          // distinct experts resolved since the last step started
     int active_slots = 0;                 // slots [0, active_slots) are usable; the rest are returned to the OS
     std::unique_ptr<undertow::MemoryGovernor> governor;
     uint8_t* pool_mem = nullptr;          // anonymous VM behind b_exp_pool, so slot pages can be given back
 
     void choose_policy() {
         const char* pol = getenv("UNDERTOW_CACHE_POLICY");
-        lru_mode = pol ? (strcmp(pol, "lru") == 0) : (active_slots >= kLayers * kTopK);
+        if (pol) { lru_mode = strcmp(pol, "lru") == 0; return; }
+        lru_mode = lru_mode ? active_slots >= ws_ema * 0.95 : active_slots >= ws_ema * 1.05;  // hysteresis
     }
 
     // Apply the governor's target between tokens: nothing reads or DMAs into the pool at this point.
@@ -915,6 +920,7 @@ struct Engine::Impl {
                 if (found < 0) {
                     found = unique_count;
                     uniq_exp[unique_count++] = e;
+                    step_ws++;
                 }
                 req_to_uniq[i] = found;
                 uniq_mask[found] |= (1u << b);
@@ -1404,6 +1410,11 @@ struct Engine::Impl {
             PrefetchState pref;
 
             apply_budget();
+            if (step_ws > 0) {  // one decode step (forward + MTP head) since the previous forward started
+                ws_ema = 0.8 * ws_ema + 0.2 * step_ws;
+                step_ws = 0;
+                choose_policy();
+            }
             total_steps_seen += uint32_t(T);
             if ((total_steps_seen & 63u) < uint32_t(T)) {
                 for (auto& f : key_freq) f >>= 1;
@@ -2362,6 +2373,8 @@ double Engine::footprint_gib() const {
     }
     return 0.0;
 }
+bool Engine::cache_lru() const { return impl_->lru_mode; }
+double Engine::cache_working_set() const { return impl_->ws_ema; }
 
 int32_t Engine::eos_token_id() const {
     return impl_->eos_id;

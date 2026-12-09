@@ -106,6 +106,8 @@ public:
     int cache_active_slots() const;   // current expert-cache size under the memory governor
     int governor_shrinks() const;
     int governor_grows() const;
+    bool cache_lru() const;            // current policy: true = LRU, false = LFU admission
+    double cache_working_set() const;  // measured distinct experts per decode step (EMA)
     int32_t eos_token_id() const;
 
 private:

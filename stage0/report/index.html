@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Spillway Stage 0</title>
+<title>Undertow Stage 0</title>
 <meta name="claude:search" content="Отчёт по замерам первого этапа движка, который запускает большую языковую модель с SSD на ноутбуке с 16 ГБ памяти. Карточки вердиктов, блок предупреждений, график скорости от размера кэша и компактные таблицы. Похоже на инженерный отчёт о бенчмарке.">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link href="https://fonts.googleapis.com/css2?family=Hanken+Grotesk:wght@400;500;700&display=swap" rel="stylesheet">
@@ -112,15 +112,15 @@ details code{font-size:13px}
 
 <section class="band next">
   <h2>Дальше</h2>
-  <p>Следующий этап переносит движок в spillway и чинит четыре вещи, которые нашёл Stage 0: кэш на свежести, упреждающую загрузку через кэш, бюджет по живому давлению памяти и флаг против файлового кэша. Потом берёмся за GPU: 38 мс на токен против пола в 27 мс.</p>
+  <p>Следующий этап переносит движок в undertow и чинит четыре вещи, которые нашёл Stage 0: кэш на свежести, упреждающую загрузку через кэш, бюджет по живому давлению памяти и флаг против файлового кэша. Потом берёмся за GPU: 38 мс на токен против пола в 27 мс.</p>
   <p>MTP на replay не проверить, приём черновиков зависит от настоящих весов. На Studio он давал +50%, так что с 2048 слотами ждём около 25-27 tok/s (оценка). Проверим, когда бандл ляжет на ноут.</p>
   <p>Отложено осознанно: другие модели, сравнение с llama.cpp, обобщение упреждения на обычные MoE.</p>
 </section>
 
 <section class="band">
   <details><summary>Где лежит</summary>
-    <p>Репо <code>~/Projects/spillway</code>: методика и все цифры в <code>stage0/RESULTS.md</code>, пробник диска и памяти <code>stage0/probe/probe_io.mm</code>, прогон трасс по живому SSD <code>stage0/probe/replay_main.mm</code>, симулятор кэша <code>stage0/sim/cache_sim.cpp</code>, анализ пачек <code>stage0/sim/union.py</code>, запись трасс <code>stage0/trace/trace_main.mm</code>, копия движка с хуками <code>ref/q4mob</code> (ORIGIN.txt). Трассы на Studio в <code>~/spillway/out</code>, локально в <code>out/traces</code>.</p>
-    <p>Стенд: настоящий движок, роутинг подменён записанным с реального текста (SPILLWAY_REPLAY), experts.bin настоящего размера из случайных данных, остальные файлы разрежённые. Токены на выходе бессмысленные, тайминги, диск и память настоящие. Упреждение эмулировано с точностью 91.1%, как на iPhone.</p>
+    <p>Репо <code>~/Projects/undertow</code>: методика и все цифры в <code>stage0/RESULTS.md</code>, пробник диска и памяти <code>stage0/probe/probe_io.mm</code>, прогон трасс по живому SSD <code>stage0/probe/replay_main.mm</code>, симулятор кэша <code>stage0/sim/cache_sim.cpp</code>, анализ пачек <code>stage0/sim/union.py</code>, запись трасс <code>stage0/trace/trace_main.mm</code>, копия движка с хуками <code>ref/q4mob</code> (ORIGIN.txt). Трассы на Studio в <code>~/undertow/out</code>, локально в <code>out/traces</code>.</p>
+    <p>Стенд: настоящий движок, роутинг подменён записанным с реального текста (UNDERTOW_REPLAY), experts.bin настоящего размера из случайных данных, остальные файлы разрежённые. Токены на выходе бессмысленные, тайминги, диск и память настоящие. Упреждение эмулировано с точностью 91.1%, как на iPhone.</p>
   </details>
 </section>
 

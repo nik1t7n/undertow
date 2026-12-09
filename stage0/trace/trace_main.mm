@@ -1,8 +1,8 @@
 // Stage 0 routing tracer: runs Qwen4 T=1 (no MTP) over a prompt and greedy decode,
-// the engine hook writes every (token, layer) top-8 routing decision to $SPILLWAY_TRACE.
+// the engine hook writes every (token, layer) top-8 routing decision to $UNDERTOW_TRACE.
 // usage: trace BUNDLE METAL PROMPT_FILE MODE MAX_NEW CACHE_SLOTS IDS_OUT
 //   MODE = chat  (prompt file is the user message, wrapped in the chat template)
-//   MODE = doc   (prompt file is a document; wrapped as user message + question from env SPILLWAY_Q)
+//   MODE = doc   (prompt file is a document; wrapped as user message + question from env UNDERTOW_Q)
 #import <Foundation/Foundation.h>
 #include "q4mob_engine.h"
 #include "q4mob_tokenizer.h"
@@ -24,7 +24,7 @@ int main(int argc, char** argv) {
         std::stringstream ss; ss << f.rdbuf();
         std::string text = ss.str();
         if (mode == "doc") {
-            const char* q = getenv("SPILLWAY_Q");
+            const char* q = getenv("UNDERTOW_Q");
             text = text + "\n\n" + (q ? q : "Summarize the text above and point out its weakest parts.");
         }
         q4mob::Tokenizer tok;

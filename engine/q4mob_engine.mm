@@ -233,9 +233,9 @@ void router_top_k_union(const float* rlog, int T, int K, float min_prob, int* ou
     out_n = n;
 }
 
-// spillway stage0: routing replay (env SPILLWAY_REPLAY=trace.bin from the T=1 tracer).
+// undertow stage0: routing replay (env UNDERTOW_REPLAY=trace.bin from the T=1 tracer).
 // Overrides router top-8 with recorded real routing so timing/IO/LFU behave as on real text,
-// independent of weight values. SPILLWAY_PREF_PREC=p emulates L->L+1 prefetch with precision p
+// independent of weight values. UNDERTOW_PREF_PREC=p emulates L->L+1 prefetch with precision p
 // (each true next-layer expert kept with prob p, else replaced by a random expert).
 struct SwReplay {
     std::vector<uint8_t> ids;   // [n_rec * 8]
@@ -246,7 +246,7 @@ struct SwReplay {
     uint64_t rng = 0x9E3779B97F4A7C15ull;
     static SwReplay* get() {
         static SwReplay* inst = []() -> SwReplay* {
-            const char* p = getenv("SPILLWAY_REPLAY");
+            const char* p = getenv("UNDERTOW_REPLAY");
             if (!p) return nullptr;
             FILE* f = fopen(p, "rb");
             if (!f) return nullptr;
@@ -262,8 +262,8 @@ struct SwReplay {
             fclose(f);
             size_t n = r->layer.size() / 40 * 40;
             r->layer.resize(n); r->ids.resize(n * 8); r->w.resize(n * 8);
-            if (const char* pp = getenv("SPILLWAY_PREF_PREC")) r->pref_prec = float(atof(pp));
-            fprintf(stderr, "[spillway] replay %zu tokens from %s\n", n / 40, p);
+            if (const char* pp = getenv("UNDERTOW_PREF_PREC")) r->pref_prec = float(atof(pp));
+            fprintf(stderr, "[undertow] replay %zu tokens from %s\n", n / 40, p);
             return n ? r : nullptr;
         }();
         return inst;
@@ -396,11 +396,11 @@ struct Engine::Impl {
     // at 512-4096 slots), so the pool is plain LRU with always-admit. Chosen once from the pool size.
     bool lru_mode = false;
     int active_slots = 0;                 // slots [0, active_slots) are usable; the rest are returned to the OS
-    std::unique_ptr<spillway::MemoryGovernor> governor;
+    std::unique_ptr<undertow::MemoryGovernor> governor;
     uint8_t* pool_mem = nullptr;          // anonymous VM behind b_exp_pool, so slot pages can be given back
 
     void choose_policy() {
-        const char* pol = getenv("SPILLWAY_CACHE_POLICY");
+        const char* pol = getenv("UNDERTOW_CACHE_POLICY");
         lru_mode = pol ? (strcmp(pol, "lru") == 0) : (active_slots >= kLayers * kTopK);
     }
 
@@ -888,8 +888,8 @@ struct Engine::Impl {
                                  int* out_pref_hits = nullptr,
                                  bool* out_need_wait_pref = nullptr) {
         if (out_pref_hits) *out_pref_hits = 0;
-        // spillway stage0: routing trace hook (env SPILLWAY_TRACE=path). Record: u8 layer, u8 T, T*8 u8 ids, T*8 f32 weights.
-        static FILE* sw_trace = []() -> FILE* { const char* p = getenv("SPILLWAY_TRACE"); return p ? fopen(p, "wb") : nullptr; }();
+        // undertow stage0: routing trace hook (env UNDERTOW_TRACE=path). Record: u8 layer, u8 T, T*8 u8 ids, T*8 f32 weights.
+        static FILE* sw_trace = []() -> FILE* { const char* p = getenv("UNDERTOW_TRACE"); return p ? fopen(p, "wb") : nullptr; }();
         if (sw_trace) {
             uint8_t hdr[2] = {uint8_t(layer_slot), uint8_t(T)};
             fwrite(hdr, 1, 2, sw_trace);
@@ -1917,9 +1917,9 @@ bool Engine::load(const std::string& bundle_dir,
             }
             NSString* xpath = [@(bundle_dir.c_str()) stringByAppendingPathComponent:@"experts.bin"];
             { struct stat st{}; if (stat(xpath.UTF8String, &st) == 0) impl_->experts_total_slots = std::max<uint64_t>(1, uint64_t(st.st_size) / impl_->expert_bytes); }
-            // spillway stage0: on macOS MTLIO reads fill the unified buffer cache unless the file is marked
+            // undertow stage0: on macOS MTLIO reads fill the unified buffer cache unless the file is marked
             // F_GLOBAL_NOCACHE (measured: +2.1 GiB page cache per 60 GB read without it, 0 with it, same GB/s).
-            if (!getenv("SPILLWAY_PAGECACHE")) { int gfd = open(xpath.UTF8String, O_RDONLY); if (gfd >= 0) fcntl(gfd, F_GLOBAL_NOCACHE, 1); }
+            if (!getenv("UNDERTOW_PAGECACHE")) { int gfd = open(xpath.UTF8String, O_RDONLY); if (gfd >= 0) fcntl(gfd, F_GLOBAL_NOCACHE, 1); }
             impl_->experts_handle = [impl_->device newIOFileHandleWithURL:[NSURL fileURLWithPath:xpath] error:&err];
             if (!impl_->experts_handle) { error_out = "newIOFileHandle failed"; return false; }
             MTLIOCommandQueueDescriptor* iod = [MTLIOCommandQueueDescriptor new];
@@ -2113,13 +2113,13 @@ bool Engine::load(const std::string& bundle_dir,
             impl_->slot_key.assign(impl_->cache_slots, -1);
             impl_->slot_stamp.assign(impl_->cache_slots, 0);
             impl_->active_slots = impl_->cache_slots;
-            if (getenv("SPILLWAY_RAM_GOVERNOR") && impl_->cache_slots > 0) {
-                spillway::MemoryGovernor::Config gc;
+            if (getenv("UNDERTOW_RAM_GOVERNOR") && impl_->cache_slots > 0) {
+                undertow::MemoryGovernor::Config gc;
                 gc.cap_slots = impl_->cache_slots;
                 gc.min_slots = std::min(128, impl_->cache_slots);
                 gc.slot_gib = double(impl_->expert_bytes) / 1073741824.0;
-                int init = spillway::MemoryGovernor::initial_slots(gc);
-                impl_->governor = std::make_unique<spillway::MemoryGovernor>(gc, init);
+                int init = undertow::MemoryGovernor::initial_slots(gc);
+                impl_->governor = std::make_unique<undertow::MemoryGovernor>(gc, init);
                 impl_->active_slots = init;
                 if (init < impl_->cache_slots)
                     madvise(impl_->pool_mem + size_t(init) * impl_->expert_bytes,

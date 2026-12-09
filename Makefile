@@ -5,9 +5,9 @@ FW := -framework Foundation -framework Metal
 ENGINE := engine/q4mob_engine.mm engine/q4mob_tokenizer.mm
 HDRS := engine/q4mob_engine.h engine/memory_governor.h
 
-all: out/spillway_cli out/replay out/probe_io out/cache_sim
+all: out/undertow_cli out/replay out/probe_io out/cache_sim
 
-out/spillway_cli: tools/spillway_cli.mm $(ENGINE) $(HDRS)
+out/undertow_cli: tools/undertow_cli.mm $(ENGINE) $(HDRS)
 	@mkdir -p out && $(CXX) $(FLAGS) $(ENGINE) $< $(FW) -o $@
 out/replay: stage0/probe/replay_main.mm $(ENGINE) $(HDRS)
 	@mkdir -p out && $(CXX) $(FLAGS) $(ENGINE) $< $(FW) -o $@

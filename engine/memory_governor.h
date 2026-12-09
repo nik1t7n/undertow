@@ -19,7 +19,7 @@
 #include <sys/sysctl.h>
 #include <thread>
 
-namespace spillway {
+namespace undertow {
 
 struct MemorySample {
     int pressure_level = 1;        // 1 normal, 2 warn, 4 critical
@@ -113,4 +113,4 @@ private:
     std::thread thr_;
 };
 
-}  // namespace spillway
+}  // namespace undertow

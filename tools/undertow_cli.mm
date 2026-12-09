@@ -1,5 +1,5 @@
-// spillway CLI (Stage 1): greedy generation on a q4mob bundle with full telemetry.
-// usage: spillway_cli BUNDLE [--metal PATH] [--prompt-file F | --ids a,b,c] [--max-new N] [--cache SLOTS]
+// undertow CLI (Stage 1): greedy generation on a q4mob bundle with full telemetry.
+// usage: undertow_cli BUNDLE [--metal PATH] [--prompt-file F | --ids a,b,c] [--max-new N] [--cache SLOTS]
 //                     [--mtp] [--max-drafts D] [--prefetch K] [--json OUT]
 // Prints generated ids (for exact parity checks across machines and cache settings) and one RESULT line.
 #import <Foundation/Foundation.h>
@@ -35,7 +35,7 @@ static const char* thermal() {
 
 int main(int argc, char** argv) {
     @autoreleasepool {
-        if (argc < 2) { fprintf(stderr, "usage: spillway_cli BUNDLE [options]\n"); return 2; }
+        if (argc < 2) { fprintf(stderr, "usage: undertow_cli BUNDLE [options]\n"); return 2; }
         std::string bundle = argv[1], metal = "engine/q4mob_kernels.metal", prompt_file, ids_arg, json_out;
         int max_new = 128, cache = 1024, max_drafts = 3, prefk = 9;
         bool mtp = false;
@@ -112,7 +112,7 @@ int main(int argc, char** argv) {
             t_prefill = CFAbsoluteTimeGetCurrent() - t0;
             gen.push_back(nxt);
             double td0 = CFAbsoluteTimeGetCurrent();
-            const char* top_at = getenv("SPILLWAY_TOP5_AT");  // print top-5 logits for generated index N
+            const char* top_at = getenv("UNDERTOW_TOP5_AT");  // print top-5 logits for generated index N
             while ((int)gen.size() < max_new && !is_eos(nxt)) {
                 q4mob::StepCheckpoints ck;
                 bool want = top_at && (int)gen.size() == atoi(top_at);

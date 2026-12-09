@@ -1,6 +1,6 @@
 // Stage 0 trace replay on the local Mac: the real q4mob engine (real Metal kernels, real LFU pool,
 // real MTLIO from an experts-sized file) with router decisions replaced by recorded Qwen4 routing
-// (SPILLWAY_REPLAY). Weight values are irrelevant to timing; output tokens are meaningless.
+// (UNDERTOW_REPLAY). Weight values are irrelevant to timing; output tokens are meaningless.
 // usage: replay BUNDLE METAL STEPS CACHE_SLOTS PREFETCH_K
 #import <Foundation/Foundation.h>
 #include "q4mob_engine.h"

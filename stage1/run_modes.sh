@@ -3,7 +3,7 @@
 # Modes: fixed 512 slots, fixed 1024 slots, live governor (cap 2048). Every run prints GEN_IDS for parity checks
 # against the Studio reference (same engine, same mode) and a RESULT line with speed, IO, GPU, cache, swap, thermal.
 cd ${0:A:h}/..
-B=${BUNDLE:-$HOME/spillway-data/qwen4-35b-a3b.q4mob}
+B=${BUNDLE:-$HOME/undertow-data/qwen4-35b-a3b.q4mob}
 OUT=out/stage1
 mkdir -p $OUT
 N=${MAX_NEW:-128}
@@ -15,9 +15,9 @@ for mode in c512 c1024 gov; do
       case $mode in
         c512) args+=(--cache 512) ; env_gov=() ;;
         c1024) args+=(--cache 1024) ; env_gov=() ;;
-        gov) args+=(--cache 2048) ; env_gov=(SPILLWAY_RAM_GOVERNOR=1) ;;
+        gov) args+=(--cache 2048) ; env_gov=(UNDERTOW_RAM_GOVERNOR=1) ;;
       esac
-      env $env_gov ./out/spillway_cli $B $args > $OUT/${mode}_${kind}_${p}.txt 2>&1
+      env $env_gov ./out/undertow_cli $B $args > $OUT/${mode}_${kind}_${p}.txt 2>&1
       echo "$mode $kind $p $(grep -o 'decode=[0-9.]* tok/s.*' $OUT/${mode}_${kind}_${p}.txt | cut -c1-200)"
       sleep 5
     done

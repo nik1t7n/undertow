@@ -7,7 +7,7 @@ Mac Studio M3 Ultra (traces only).
 ## Method
 
 1. Routing traces. The q4mob engine (copied to `ref/q4mob`, see `ORIGIN.txt`) runs on Studio at T=1 without MTP
-   and writes every routing decision (`SPILLWAY_TRACE`). Six prompts: three chats (EN, RU, code; ~60-77 token
+   and writes every routing decision (`UNDERTOW_TRACE`). Six prompts: three chats (EN, RU, code; ~60-77 token
    prompt + 768 generated) and three long documents (code 9.8k, EN 8.9k, RU 7.6k tokens + 256 generated).
    Tool: `stage0/trace/trace_main.mm`.
 2. Raw silicon on M5: `stage0/probe/probe_io.mm` (random aligned reads from a 17.30 GiB incompressible file the
@@ -16,7 +16,7 @@ Mac Studio M3 Ultra (traces only).
 3. Cache policy simulator: `stage0/sim/cache_sim.cpp` (LRU, the engine's scan-resistant LFU, static oracle).
 4. Batch union analysis: `stage0/sim/union.py` (distinct experts per layer for T consecutive tokens).
 5. Live replay on M5: `stage0/probe/replay_main.mm` runs the real engine (real kernels, real LFU pool, real
-   MTLIO) with router decisions replaced by the recorded traces (`SPILLWAY_REPLAY`). The bundle is a stand-in:
+   MTLIO) with router decisions replaced by the recorded traces (`UNDERTOW_REPLAY`). The bundle is a stand-in:
    `experts.bin` is real incompressible data of the exact size, `resident/embed/ple.bin` are sparse files of the
    exact size (resident is still copied into RAM, so footprint is real; embed/ple reads hit holes, about 1-2 ms
    per token of real work is missing). Tokens are meaningless, timing, IO and memory are real. T=1 only: MTP

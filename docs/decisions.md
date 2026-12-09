@@ -1,4 +1,4 @@
-# spillway engineering decisions
+# undertow engineering decisions
 
 Each entry: the problem and how it was measured, alternatives, the choice, the evidence. Numbers come from
 `stage0/RESULTS.md` and `stage1/RESULTS.md`.
@@ -14,7 +14,7 @@ text (2048 slots: LRU 79-82% vs LFU 75-78%), because consecutive tokens reuse ex
 
 Choice. `lru_mode = active_slots >= layers * top_k`, recomputed when the governor resizes the pool; LRU always
 admits, LFU admits only when the candidate's decayed frequency beats the coldest slot. One admission function
-(`admit_to_cache`) serves misses and prefetches. Override: `SPILLWAY_CACHE_POLICY=lru|lfu`.
+(`admit_to_cache`) serves misses and prefetches. Override: `UNDERTOW_CACHE_POLICY=lru|lfu`.
 
 Rejected. ARC/2Q: more state for at most the gap between LRU and the static oracle, which the traces show is small
 at laptop sizes; revisit if a model with weaker locality shows a bigger gap.
@@ -50,7 +50,7 @@ Choice. `engine/memory_governor.h`: a 250 ms sampler of `kern.memorystatus_vm_pr
 Pressure or fresh swapouts (more than 1 MiB per period) shrink the pool by 25% with a 10 s growth cooldown; 2 s of
 calm with 1.5 GiB of reclaimable memory to spare grows it by 128 slots, up to the user cap. The engine applies the
 target between tokens. The pool lives on anonymous VM wrapped zero-copy as a Metal buffer, so dropped slots are
-returned with `madvise(MADV_FREE_REUSABLE)` and the footprint really falls. Enable: `SPILLWAY_RAM_GOVERNOR=1`.
+returned with `madvise(MADV_FREE_REUSABLE)` and the footprint really falls. Enable: `UNDERTOW_RAM_GOVERNOR=1`.
 
 Evidence so far. Under a parallel compile storm (another session building with clang, 110 MB/s of system
 swapouts) the governor shrank 2048 -> 128 slots within seconds and held the footprint at 2.6 GiB.

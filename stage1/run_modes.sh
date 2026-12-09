@@ -19,7 +19,7 @@ for mode in c512 c1024 gov; do
       esac
       env $env_gov ./out/undertow_cli $B $args > $OUT/${mode}_${kind}_${p}.txt 2>&1
       echo "$mode $kind $p $(grep -o 'decode=[0-9.]* tok/s.*' $OUT/${mode}_${kind}_${p}.txt | cut -c1-200)"
-      sleep 5
+      echo "  pressure=$(sysctl -n kern.memorystatus_vm_pressure_level) $(sysctl -n vm.swapusage | grep -o "used = [0-9.]*M")"; sleep 5
     done
   done
 done

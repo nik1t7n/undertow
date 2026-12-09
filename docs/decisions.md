@@ -69,3 +69,23 @@ Conclusion. The kernels already run at the memory-bandwidth floor. The missing ~
 commits the MoE command buffer, and the GPU sits idle meanwhile. Stage 2 target: take the CPU off the critical
 path (encode the token's layers ahead, gate each MoE on a shared event the CPU signals after resolving slots, keep
 slot tables in a shared buffer), worth up to ~35% at T=1 (36 -> 27 ms/token) and proportionally less with MTP.
+
+## D6. MTP output equals plain decoding except at near-ties (Stage 1)
+
+Problem. Greedy decoding with MTP should be lossless, yet on the Studio reference runs (same engine, same bundle) the
+MTP output left the plain T=1 output at token 28 (chat_en) and 35 (chat_ru); chat_code matched 128/128.
+
+Experiments (Studio, bundle with the 2026-12-07 MTP head, `tools/undertow_cli.mm` diagnostics):
+- Oracle drafts (`UNDERTOW_ORACLE`): drafts are the T=1 continuation, so every verify accepts and the partial-accept
+  replay never runs. Divergence stays at exactly 28 and 35, so the rollback replay is not the cause.
+- Draft depth 1, 2, 3: divergence at 35 in all three.
+- Plain T=1 decoding after the same T=4 chunked prompt prefill (`UNDERTOW_BATCHED_PREFILL`): diverges from
+  step-by-step prefill at 28 and 35, and then matches MTP 128/128 (chat_en) and up to token 52 (chat_ru).
+- Top-2 logit gaps at every divergence: 0.10 (chat_en@28: 22.43 vs 22.33), 0.04 (chat_ru@35: 18.69 vs 18.65),
+  0.13 (chat_ru@52: 15.18 vs 15.05).
+
+Conclusion. The T=4 kernels reduce in a different order than T=1 (fp16 state, fp32 accumulation), the difference is
+far below 0.1 logits, and it only changes a token where the top two are within ~0.1, after which the texts are both
+valid continuations. Not a bug; parity is therefore checked per mode across machines (M5 vs Studio, identical ids
+required), and plain-vs-MTP equality is reported as "identical up to near-ties". Making T=1 and T=4 bit-identical
+(same reduction order in both kernels) is possible but costs T=4 speed; not needed now.

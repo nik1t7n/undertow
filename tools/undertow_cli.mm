@@ -82,6 +82,11 @@ int main(int argc, char** argv) {
         int steps = 0, drafted = 0, accepted = 0;
         double t0 = CFAbsoluteTimeGetCurrent(), t_prefill = 0, t_decode = 0;
         auto is_eos = [&](int32_t t) { return t == 248046 || t == eng.eos_token_id(); };
+        std::vector<int32_t> oracle;  // UNDERTOW_ORACLE=file with a GEN_IDS line of a reference run
+        if (const char* of = getenv("UNDERTOW_ORACLE")) {
+            std::ifstream f(of); std::string line;
+            while (std::getline(f, line)) if (line.rfind("GEN_IDS:", 0) == 0) { std::stringstream ls(line.substr(8)); int v; while (ls >> v) oracle.push_back(v); }
+        }
         if (mtp) {
             int32_t drafts[3] = {-1, -1, -1};
             int nd = 0;
@@ -104,11 +109,20 @@ int main(int argc, char** argv) {
                 if (stop) break;
                 for (int k = 0; k < 3; ++k) drafts[k] = nxt[k];
                 nd = nnd;
+                if (!oracle.empty()) {  // diagnostic: drafts = the reference continuation, so every step is all-accept
+                    nd = 0;
+                    for (int k = 0; k < max_drafts && gen.size() + k < oracle.size(); ++k) drafts[nd++] = oracle[gen.size() + k];
+                }
             }
             t_decode = CFAbsoluteTimeGetCurrent() - td0;
         } else {
             int32_t nxt = -1;
-            for (size_t i = 0; i < prompt.size(); ++i) nxt = eng.step(prompt[i], i + 1 == prompt.size(), nullptr, &pt);
+            if (getenv("UNDERTOW_BATCHED_PREFILL")) {  // diagnostic: T=4 chunked prefill, then T=1 decode
+                int32_t d[3]; int n = 0;
+                nxt = eng.prefill_and_draft_n(prompt, d, n, 0, &pt);
+            } else {
+                for (size_t i = 0; i < prompt.size(); ++i) nxt = eng.step(prompt[i], i + 1 == prompt.size(), nullptr, &pt);
+            }
             t_prefill = CFAbsoluteTimeGetCurrent() - t0;
             gen.push_back(nxt);
             double td0 = CFAbsoluteTimeGetCurrent();

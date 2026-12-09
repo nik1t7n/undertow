@@ -10,7 +10,8 @@ revision), so the result is byte-identical to the bundle the full packer makes; 
 
 usage:
   pack_incremental.py init   MANIFEST OUT_DIR            create sparse output files of final size + copy manifest
-  pack_incremental.py shard  OUT_DIR SHARD [--delete]    write all tensors of one shard, record progress
+  pack_incremental.py shard  OUT_DIR SHARD [--delete] [--only=PREFIX]  write tensors of one shard (optionally only
+                                                         names starting with PREFIX), record progress
   pack_incremental.py status OUT_DIR                     which tensors are still missing
 """
 import json
@@ -58,7 +59,7 @@ def cmd_init(manifest: Path, out: Path):
     print("init ok", {p: m[p]["total_bytes"] for p in ("resident", "embed", "ple", "experts")})
 
 
-def cmd_shard(out: Path, shard: Path, delete: bool):
+def cmd_shard(out: Path, shard: Path, delete: bool, only: str = ""):
     m = json.loads((out / "manifest.json").read_text())
     names, layers = expected_tensors(m)
     done = set(json.loads((out / ".packed.json").read_text()))
@@ -75,7 +76,7 @@ def cmd_shard(out: Path, shard: Path, delete: bool):
     n = 0
     with shard.open("rb") as f:
         for name, (off, nbytes, shape) in hdr.items():
-            if name not in names:
+            if name not in names or not name.startswith(only):
                 continue  # vision tower etc. (text-only bundle)
             f.seek(off)
             raw = np.frombuffer(f.read(nbytes), dtype=np.uint8)
@@ -127,6 +128,7 @@ if __name__ == "__main__":
     if c == "init":
         cmd_init(Path(sys.argv[2]), Path(sys.argv[3]))
     elif c == "shard":
-        cmd_shard(Path(sys.argv[2]), Path(sys.argv[3]), "--delete" in sys.argv)
+        only = next((a.split("=", 1)[1] for a in sys.argv if a.startswith("--only=")), "")
+        cmd_shard(Path(sys.argv[2]), Path(sys.argv[3]), "--delete" in sys.argv, only)
     elif c == "status":
         sys.exit(cmd_status(Path(sys.argv[2])))

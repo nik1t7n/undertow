@@ -31,15 +31,13 @@ Modern MoE models weigh **30-100+ GB** on disk, yet each token activates only a 
 
 ## How It Works
 
-```mermaid
-flowchart LR
-    SSD["NVMe Flash\nHot Q4 + Cold Hadamard Q2/Q3"] --> IO["MTLIOCommandQueue\nAsync L+1 Prefetch"]
-    IO --> Cache["Dynamic mmap Expert Pool\nLFU / LRU + RAM Governor"]
-    Backbone["Auto-Compressed Backbone\nKL-Calibrated Mixed Precision"] --> Metal["Pipelined Metal 3 Engine\nCoalesced Shaders + On-the-Fly Rotation"]
-    Cache --> Metal
-    Metal --> Tuner["Live 2*SE Auto-Tuner\nPrefetch Depth & Speculation"]
-    Tuner --> App["Native SwiftUI App & CLI"]
-```
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/architecture-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/architecture-light.svg" />
+    <img src="assets/architecture-dark.svg" alt="Undertow streaming inference architecture" width="100%" />
+  </picture>
+</p>
 
 - **Direct Flash-to-GPU Streaming:** `MTLIOCommandQueue` with `F_GLOBAL_NOCACHE` streams experts straight into Metal buffers under active GPU compute - zero OS page-cache bloat.
 - **Model-Agnostic Backbone Compression:** Automated KL-bounded sensitivity calibration ([tools/calibrate_resident.py](tools/calibrate_resident.py)) shrinks the always-resident skeleton ~35-40% without hurting quality, multiplying live cache capacity.

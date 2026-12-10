@@ -1,0 +1,135 @@
+<svg viewBox="0 0 1120 380" width="1120" height="380" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Undertow streaming inference architecture">
+  <defs>
+    <linearGradient id="l-canvas" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#ffffff"/>
+      <stop offset="100%" stop-color="#eef4fc"/>
+    </linearGradient>
+    <linearGradient id="l-wave1" x1="0" y1="0" x2="1" y2="0.3">
+      <stop offset="0%" stop-color="#7dd3fc"/>
+      <stop offset="100%" stop-color="#3b82f6"/>
+    </linearGradient>
+    <linearGradient id="l-wave2" x1="0" y1="0" x2="1" y2="0.4">
+      <stop offset="0%" stop-color="#38bdf8"/>
+      <stop offset="100%" stop-color="#1d4ed8"/>
+    </linearGradient>
+    <linearGradient id="l-wave3" x1="0" y1="0" x2="1" y2="0.6">
+      <stop offset="0%" stop-color="#1e40af"/>
+      <stop offset="100%" stop-color="#0b152c"/>
+    </linearGradient>
+    <linearGradient id="l-hero" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#2563eb"/>
+      <stop offset="55%" stop-color="#1d4ed8"/>
+      <stop offset="100%" stop-color="#0f2350"/>
+    </linearGradient>
+    <linearGradient id="l-flow" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#0284c7"/>
+      <stop offset="100%" stop-color="#1d4ed8"/>
+    </linearGradient>
+    <filter id="l-card-sh" x="-8%" y="-10%" width="116%" height="128%">
+      <feDropShadow dx="0" dy="3" stdDeviation="6" flood-color="#0f172a" flood-opacity="0.06"/>
+    </filter>
+    <filter id="l-glow" x="-15%" y="-20%" width="130%" height="145%">
+      <feDropShadow dx="0" dy="10" stdDeviation="14" flood-color="#1d4ed8" flood-opacity="0.26"/>
+    </filter>
+    <clipPath id="l-clip">
+      <rect x="0.5" y="0.5" width="1119" height="379" rx="20"/>
+    </clipPath>
+    <marker id="l-arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#1d4ed8"/>
+    </marker>
+    <marker id="l-arrow-soft" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#0284c7" opacity="0.8"/>
+    </marker>
+    <style>
+      .t-zone  { font: 600 10.5px -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", sans-serif; fill: #64748b; letter-spacing: 1.2px; }
+      .t-title { font: 600 15px -apple-system, BlinkMacSystemFont, "SF Pro Display", "Segoe UI", sans-serif; fill: #0f172a; }
+      .t-sub   { font: 400 12px -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", sans-serif; fill: #475569; }
+      .t-ht    { font: 700 16.5px -apple-system, BlinkMacSystemFont, "SF Pro Display", "Segoe UI", sans-serif; fill: #ffffff; }
+      .t-hs    { font: 500 12px -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", sans-serif; fill: #dbeafe; }
+      .t-pill  { font: 600 11px -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", sans-serif; fill: #1d4ed8; }
+      .t-loop  { font: 500 11px -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", sans-serif; fill: #0369a1; }
+    </style>
+  </defs>
+
+  <g clip-path="url(#l-clip)">
+    <!-- Canvas -->
+    <rect width="1120" height="380" fill="url(#l-canvas)"/>
+
+    <!-- Subtle Classic Tidal Ocean Ribbons -->
+    <path d="M-20 302 C 210 264, 410 342, 690 294 C 870 264, 990 282, 1140 298 L 1140 390 L -20 390 Z" fill="url(#l-wave1)" opacity="0.10"/>
+    <path d="M-20 326 C 230 290, 440 356, 730 314 C 900 290, 1010 306, 1140 320 L 1140 390 L -20 390 Z" fill="url(#l-wave2)" opacity="0.14"/>
+    <path d="M-20 350 C 260 322, 490 374, 780 340 C 940 322, 1030 334, 1140 346 L 1140 390 L -20 390 Z" fill="url(#l-wave3)" opacity="0.18"/>
+    <path d="M-20 326 C 230 290, 440 356, 730 314 C 900 290, 1010 306, 1140 320" fill="none" stroke="#ffffff" stroke-opacity="0.75" stroke-width="1.4"/>
+
+    <!-- Unified Memory Group Frame -->
+    <rect x="304" y="34" width="248" height="218" rx="16" fill="#ffffff" fill-opacity="0.55" stroke="#bfdbfe" stroke-width="1.2" stroke-dasharray="4 4"/>
+    <text x="428" y="54" text-anchor="middle" class="t-zone">UNIFIED MEMORY · 2-3 GiB</text>
+
+    <!-- Zone Headers -->
+    <text x="128" y="54" text-anchor="middle" class="t-zone">STORAGE</text>
+    <text x="724" y="54" text-anchor="middle" class="t-zone">APPLE SILICON GPU</text>
+    <text x="994" y="54" text-anchor="middle" class="t-zone">RUNTIME</text>
+
+    <!-- Stream Paths -->
+    <path d="M 222 114 L 312 114" fill="none" stroke="#1d4ed8" stroke-width="2" marker-end="url(#l-arrow)"/>
+    <rect x="234" y="103" width="66" height="22" rx="11" fill="#eff6ff" stroke="#93c5fd" stroke-width="1"/>
+    <text x="267" y="118" text-anchor="middle" class="t-pill">MTLIO</text>
+
+    <path d="M 536 114 C 570 114, 570 138, 602 138" fill="none" stroke="#1d4ed8" stroke-width="2" marker-end="url(#l-arrow)"/>
+    <path d="M 536 202 C 570 202, 570 176, 602 176" fill="none" stroke="#1d4ed8" stroke-width="2" marker-end="url(#l-arrow)"/>
+    <path d="M 840 157 L 896 157" fill="none" stroke="#1d4ed8" stroke-width="2" marker-end="url(#l-arrow)"/>
+
+    <!-- Closed-Loop Auto-Tuner Feedback -->
+    <path d="M 762 214 L 762 274" fill="none" stroke="#0284c7" stroke-opacity="0.65" stroke-width="1.5" stroke-dasharray="4 4" marker-end="url(#l-arrow-soft)"/>
+    <path d="M 686 280 L 686 220" fill="none" stroke="#0284c7" stroke-opacity="0.65" stroke-width="1.5" stroke-dasharray="4 4" marker-end="url(#l-arrow-soft)"/>
+    <path d="M 608 308 L 284 308 Q 267 308 267 291 L 267 132" fill="none" stroke="#0284c7" stroke-opacity="0.65" stroke-width="1.5" stroke-dasharray="4 4" marker-end="url(#l-arrow-soft)"/>
+    <text x="436" y="300" text-anchor="middle" class="t-loop">Prefetch Depth · Speculative Drafts (0..3)</text>
+
+    <!-- Node 1: NVMe Flash -->
+    <g filter="url(#l-card-sh)">
+      <rect x="34" y="76" width="188" height="76" rx="14" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.1"/>
+    </g>
+    <text x="128" y="108" text-anchor="middle" class="t-title">NVMe Flash</text>
+    <text x="128" y="130" text-anchor="middle" class="t-sub">Hot Q4 · Cold Had-128</text>
+
+    <!-- Node 2A: Dynamic Expert Pool -->
+    <g filter="url(#l-card-sh)">
+      <rect x="320" y="76" width="216" height="76" rx="14" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.1"/>
+    </g>
+    <text x="428" y="108" text-anchor="middle" class="t-title">Dynamic Expert Pool</text>
+    <text x="428" y="130" text-anchor="middle" class="t-sub">mmap LFU · RAM Governor</text>
+
+    <!-- Node 2B: Compressed Backbone -->
+    <g filter="url(#l-card-sh)">
+      <rect x="320" y="164" width="216" height="76" rx="14" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.1"/>
+    </g>
+    <text x="428" y="196" text-anchor="middle" class="t-title">Compressed Backbone</text>
+    <text x="428" y="218" text-anchor="middle" class="t-sub">KL-Calibrated Q4 / Q6 / Q8</text>
+
+    <!-- Node 3: Hero Metal 3 Pipeline -->
+    <g filter="url(#l-glow)">
+      <rect x="608" y="100" width="232" height="114" rx="16" fill="url(#l-hero)" stroke="#3b82f6" stroke-width="1.2"/>
+      <line x1="628" y1="101.2" x2="820" y2="101.2" stroke="#bae6fd" stroke-opacity="0.7" stroke-width="1.4" stroke-linecap="round"/>
+      <text x="724" y="142" text-anchor="middle" class="t-ht">Metal 3 Pipeline</text>
+      <text x="724" y="166" text-anchor="middle" class="t-hs">Coalesced Shaders</text>
+      <text x="724" y="186" text-anchor="middle" class="t-hs">On-the-Fly Hadamard-128</text>
+    </g>
+
+    <!-- Node 4: Native App & CLI -->
+    <g filter="url(#l-card-sh)">
+      <rect x="904" y="114" width="180" height="86" rx="14" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.1"/>
+    </g>
+    <text x="994" y="150" text-anchor="middle" class="t-title">SwiftUI App &amp; CLI</text>
+    <text x="994" y="172" text-anchor="middle" class="t-sub">Zero Xcode · Live Stats</text>
+
+    <!-- Node 5: Live 2*SE Auto-Tuner -->
+    <g filter="url(#l-card-sh)">
+      <rect x="608" y="280" width="232" height="56" rx="14" fill="#ffffff" stroke="#93c5fd" stroke-width="1.2"/>
+    </g>
+    <text x="724" y="304" text-anchor="middle" class="t-title">Live 2*SE Auto-Tuner</text>
+    <text x="724" y="323" text-anchor="middle" class="t-sub">OnlineTuner · SpecGov</text>
+  </g>
+
+  <!-- Crisp Outer Rim -->
+  <rect x="0.75" y="0.75" width="1118.5" height="378.5" rx="20" fill="none" stroke="rgba(15,23,42,0.12)" stroke-width="1.5"/>
+</svg>

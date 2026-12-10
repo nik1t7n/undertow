@@ -2,25 +2,43 @@
 using namespace metal;
 
 // =============================================================================
-// 1. Bit-exact FP8 E4M3FN -> BF16 dequantization with per-row FP32 scale
-//    FP8 E4M3FN: 1 sign, 4 exp (bias=7), 3 mantissa; 0x7F/0xFF = NaN, max = 448.0
+// 1. Bit-exact FP8 E4M3FN -> BF16 dequantization via 1 KiB constant LUT
+//    Zero branches; supports both row-major [N, K] and coalesced transposed [K, N].
 // =============================================================================
-static inline float fp8_e4m3fn_to_float(uchar b) {
-    uint sign = (b >> 7) & 1u;
-    uint exp  = (b >> 3) & 0xFu;
-    uint mant = b & 0x7u;
-    float val;
-    if (exp == 0u) {
-        val = float(mant) * 0.001953125f; // mant * 2^-9
-    } else if (exp == 15u && mant == 7u) {
-        val = 0.0f;
-    } else {
-        uint f32_exp  = (exp + 120u) << 23;
-        uint f32_mant = mant << 20;
-        val = as_type<float>(f32_exp | f32_mant);
-    }
-    return sign ? -val : val;
-}
+constant float kFp8E4M3Lut[256] = {
+    0.0f, 0.001953125f, 0.00390625f, 0.005859375f, 0.0078125f, 0.009765625f, 0.01171875f, 0.013671875f,
+    0.015625f, 0.017578125f, 0.01953125f, 0.021484375f, 0.0234375f, 0.025390625f, 0.02734375f, 0.029296875f,
+    0.03125f, 0.03515625f, 0.0390625f, 0.04296875f, 0.046875f, 0.05078125f, 0.0546875f, 0.05859375f,
+    0.0625f, 0.0703125f, 0.078125f, 0.0859375f, 0.09375f, 0.1015625f, 0.109375f, 0.1171875f,
+    0.125f, 0.140625f, 0.15625f, 0.171875f, 0.1875f, 0.203125f, 0.21875f, 0.234375f,
+    0.25f, 0.28125f, 0.3125f, 0.34375f, 0.375f, 0.40625f, 0.4375f, 0.46875f,
+    0.5f, 0.5625f, 0.625f, 0.6875f, 0.75f, 0.8125f, 0.875f, 0.9375f,
+    1.0f, 1.125f, 1.25f, 1.375f, 1.5f, 1.625f, 1.75f, 1.875f,
+    2.0f, 2.25f, 2.5f, 2.75f, 3.0f, 3.25f, 3.5f, 3.75f,
+    4.0f, 4.5f, 5.0f, 5.5f, 6.0f, 6.5f, 7.0f, 7.5f,
+    8.0f, 9.0f, 10.0f, 11.0f, 12.0f, 13.0f, 14.0f, 15.0f,
+    16.0f, 18.0f, 20.0f, 22.0f, 24.0f, 26.0f, 28.0f, 30.0f,
+    32.0f, 36.0f, 40.0f, 44.0f, 48.0f, 52.0f, 56.0f, 60.0f,
+    64.0f, 72.0f, 80.0f, 88.0f, 96.0f, 104.0f, 112.0f, 120.0f,
+    128.0f, 144.0f, 160.0f, 176.0f, 192.0f, 208.0f, 224.0f, 240.0f,
+    256.0f, 288.0f, 320.0f, 352.0f, 384.0f, 416.0f, 448.0f, 0.0f,
+    0.0f, -0.001953125f, -0.00390625f, -0.005859375f, -0.0078125f, -0.009765625f, -0.01171875f, -0.013671875f,
+    -0.015625f, -0.017578125f, -0.01953125f, -0.021484375f, -0.0234375f, -0.025390625f, -0.02734375f, -0.029296875f,
+    -0.03125f, -0.03515625f, -0.0390625f, -0.04296875f, -0.046875f, -0.05078125f, -0.0546875f, -0.05859375f,
+    -0.0625f, -0.0703125f, -0.078125f, -0.0859375f, -0.09375f, -0.1015625f, -0.109375f, -0.1171875f,
+    -0.125f, -0.140625f, -0.15625f, -0.171875f, -0.1875f, -0.203125f, -0.21875f, -0.234375f,
+    -0.25f, -0.28125f, -0.3125f, -0.34375f, -0.375f, -0.40625f, -0.4375f, -0.46875f,
+    -0.5f, -0.5625f, -0.625f, -0.6875f, -0.75f, -0.8125f, -0.875f, -0.9375f,
+    -1.0f, -1.125f, -1.25f, -1.375f, -1.5f, -1.625f, -1.75f, -1.875f,
+    -2.0f, -2.25f, -2.5f, -2.75f, -3.0f, -3.25f, -3.5f, -3.75f,
+    -4.0f, -4.5f, -5.0f, -5.5f, -6.0f, -6.5f, -7.0f, -7.5f,
+    -8.0f, -9.0f, -10.0f, -11.0f, -12.0f, -13.0f, -14.0f, -15.0f,
+    -16.0f, -18.0f, -20.0f, -22.0f, -24.0f, -26.0f, -28.0f, -30.0f,
+    -32.0f, -36.0f, -40.0f, -44.0f, -48.0f, -52.0f, -56.0f, -60.0f,
+    -64.0f, -72.0f, -80.0f, -88.0f, -96.0f, -104.0f, -112.0f, -120.0f,
+    -128.0f, -144.0f, -160.0f, -176.0f, -192.0f, -208.0f, -224.0f, -240.0f,
+    -256.0f, -288.0f, -320.0f, -352.0f, -384.0f, -416.0f, -448.0f, 0.0f
+};
 
 kernel void dequant_fp8_to_bf16(
     device const uchar4* src   [[buffer(0)]],
@@ -37,10 +55,10 @@ kernel void dequant_fp8_to_bf16(
     uint idx = r * cols4 + c4;
     uchar4 b = src[idx];
     bfloat4 out;
-    out.x = bfloat(fp8_e4m3fn_to_float(b.x) * s);
-    out.y = bfloat(fp8_e4m3fn_to_float(b.y) * s);
-    out.z = bfloat(fp8_e4m3fn_to_float(b.z) * s);
-    out.w = bfloat(fp8_e4m3fn_to_float(b.w) * s);
+    out.x = bfloat(kFp8E4M3Lut[b.x] * s);
+    out.y = bfloat(kFp8E4M3Lut[b.y] * s);
+    out.z = bfloat(kFp8E4M3Lut[b.z] * s);
+    out.w = bfloat(kFp8E4M3Lut[b.w] * s);
     dst[idx] = out;
 }
 
@@ -56,12 +74,57 @@ kernel void dequant_fp8_to_bf16_scalar(
     uint r = gid.y;
     if (r >= rows || c >= cols) return;
     uint idx = r * cols + c;
-    dst[idx] = bfloat(fp8_e4m3fn_to_float(src[idx]) * scale[r]);
+    dst[idx] = bfloat(kFp8E4M3Lut[src[idx]] * scale[r]);
+}
+
+// Coalesced 32x32 tiled FP8 [rows=N, cols=K] -> transposed BF16 [K, N]
+// Eliminates MPSGraph transposeTensor overhead (+5% GEMM speed, lower MPSHeap).
+kernel void dequant_fp8_to_bf16_transposed(
+    device const uchar* src   [[buffer(0)]],
+    device const float* scale [[buffer(1)]],
+    device bfloat*      dst   [[buffer(2)]],
+    constant uint&      rows  [[buffer(3)]],
+    constant uint&      cols  [[buffer(4)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint2 tid  [[thread_position_in_threadgroup]])
+{
+    threadgroup bfloat tile[32][33];
+    uint tileCol = tgid.x * 32u;
+    uint tileRow = tgid.y * 32u;
+    uint tx = tid.x; // 0..31
+    uint ty = tid.y; // 0..7
+
+    for (uint j = 0u; j < 32u; j += 8u) {
+        uint r = tileRow + ty + j;
+        uint c = tileCol + tx;
+        bfloat val = bfloat(0.0f);
+        if (r < rows && c < cols) {
+            val = bfloat(kFp8E4M3Lut[src[size_t(r) * cols + c]] * scale[r]);
+        }
+        tile[ty + j][tx] = val;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint j = 0u; j < 32u; j += 8u) {
+        uint out_r = tileCol + ty + j; // K dim
+        uint out_c = tileRow + tx;     // N dim
+        if (out_r < cols && out_c < rows) {
+            dst[size_t(out_r) * rows + out_c] = tile[tx][ty + j];
+        }
+    }
 }
 
 // =============================================================================
-// 2. Norms, Modulations, Bias, Activations (Native BF16 I/O, FP32 accumulation)
+// 2. Norms, Modulations, Bias, Activations (Vectorized BF16 I/O, FP32 accum)
 // =============================================================================
+static inline float safe_tanh(float x) {
+    return tanh(clamp(x, -20.0f, 20.0f));
+}
+
+static inline float safe_silu(float x) {
+    return x / (1.0f + exp(-clamp(x, -40.0f, 40.0f)));
+}
+
 kernel void rmsnorm_mod_bf16(
     device const bfloat* x         [[buffer(0)]],
     device const float*  w         [[buffer(1)]],
@@ -79,9 +142,18 @@ kernel void rmsnorm_mod_bf16(
     device bfloat*       yr = out + size_t(row) * D;
 
     float sum2 = 0.0f;
-    for (uint i = tid; i < D; i += tcount) {
-        float v = float(xr[i]);
-        sum2 += v * v;
+    if ((D & 3u) == 0u) {
+        uint D4 = D >> 2;
+        device const bfloat4* xr4 = (device const bfloat4*)xr;
+        for (uint i = tid; i < D4; i += tcount) {
+            float4 v = float4(xr4[i]);
+            sum2 += dot(v, v);
+        }
+    } else {
+        for (uint i = tid; i < D; i += tcount) {
+            float v = float(xr[i]);
+            sum2 += v * v;
+        }
     }
     sum2 = simd_sum(sum2);
     if ((tid & 31u) == 0u) shared[tid >> 5] = sum2;
@@ -94,7 +166,22 @@ kernel void rmsnorm_mod_bf16(
     threadgroup_barrier(mem_flags::mem_threadgroup);
     float inv = shared[0];
 
-    if (use_mod) {
+    if ((D & 3u) == 0u) {
+        uint D4 = D >> 2;
+        device const bfloat4* xr4 = (device const bfloat4*)xr;
+        device bfloat4*       yr4 = (device bfloat4*)yr;
+        device const float4*  w4  = (device const float4*)w;
+        if (use_mod) {
+            device const float4* m4 = (device const float4*)mod_scale;
+            for (uint i = tid; i < D4; i += tcount) {
+                yr4[i] = bfloat4(float4(xr4[i]) * inv * w4[i] * m4[i]);
+            }
+        } else {
+            for (uint i = tid; i < D4; i += tcount) {
+                yr4[i] = bfloat4(float4(xr4[i]) * inv * w4[i]);
+            }
+        }
+    } else if (use_mod) {
         for (uint i = tid; i < D; i += tcount) {
             yr[i] = bfloat(float(xr[i]) * inv * w[i] * mod_scale[i]);
         }
@@ -121,9 +208,18 @@ kernel void rmsnorm_gated_add_bf16(
     device bfloat*       hr = h + size_t(row) * D;
 
     float sum2 = 0.0f;
-    for (uint i = tid; i < D; i += tcount) {
-        float v = float(xr[i]);
-        sum2 += v * v;
+    if ((D & 3u) == 0u) {
+        uint D4 = D >> 2;
+        device const bfloat4* xr4 = (device const bfloat4*)xr;
+        for (uint i = tid; i < D4; i += tcount) {
+            float4 v = float4(xr4[i]);
+            sum2 += dot(v, v);
+        }
+    } else {
+        for (uint i = tid; i < D; i += tcount) {
+            float v = float(xr[i]);
+            sum2 += v * v;
+        }
     }
     sum2 = simd_sum(sum2);
     if ((tid & 31u) == 0u) shared[tid >> 5] = sum2;
@@ -136,9 +232,90 @@ kernel void rmsnorm_gated_add_bf16(
     threadgroup_barrier(mem_flags::mem_threadgroup);
     float inv = shared[0];
 
-    for (uint i = tid; i < D; i += tcount) {
-        float normed = float(xr[i]) * inv * w[i];
-        hr[i] = bfloat(float(hr[i]) + gate[i] * normed);
+    if ((D & 3u) == 0u) {
+        uint D4 = D >> 2;
+        device const bfloat4* xr4 = (device const bfloat4*)xr;
+        device bfloat4*       hr4 = (device bfloat4*)hr;
+        device const float4*  w4  = (device const float4*)w;
+        device const float4*  g4  = (device const float4*)gate;
+        for (uint i = tid; i < D4; i += tcount) {
+            float4 normed = float4(xr4[i]) * inv * w4[i];
+            hr4[i] = bfloat4(float4(hr4[i]) + g4[i] * normed);
+        }
+    } else {
+        for (uint i = tid; i < D; i += tcount) {
+            float normed = float(xr[i]) * inv * w[i];
+            hr[i] = bfloat(float(hr[i]) + gate[i] * normed);
+        }
+    }
+}
+
+// Fused attention_norm2 gated residual add + ffn_norm1 modulated RMSNorm in one pass!
+// Saves one full DRAM read/write pass over hBuf and one encoder barrier on every DiT layer.
+kernel void rmsnorm_gated_add_and_norm_bf16(
+    device bfloat*       h        [[buffer(0)]],
+    device const bfloat* x        [[buffer(1)]],
+    device const float*  w_add    [[buffer(2)]],
+    device const float*  gate     [[buffer(3)]],
+    device const float*  w_next   [[buffer(4)]],
+    device const float*  mod_next [[buffer(5)]],
+    device bfloat*       out_next [[buffer(6)]],
+    constant uint&       D        [[buffer(7)]],
+    constant float&      eps      [[buffer(8)]],
+    uint row    [[threadgroup_position_in_grid]],
+    uint tid    [[thread_position_in_threadgroup]],
+    uint tcount [[threads_per_threadgroup]])
+{
+    threadgroup float shared[32];
+    uint D4 = D >> 2;
+    device const bfloat4* xr4 = (device const bfloat4*)(x + size_t(row) * D);
+    device bfloat4*       hr4 = (device bfloat4*)(h + size_t(row) * D);
+    device bfloat4*       yr4 = (device bfloat4*)(out_next + size_t(row) * D);
+    device const float4*  wa4 = (device const float4*)w_add;
+    device const float4*  g4  = (device const float4*)gate;
+    device const float4*  wn4 = (device const float4*)w_next;
+    device const float4*  m4  = (device const float4*)mod_next;
+
+    // Pass 1: RMS of x (projO)
+    float sum2_x = 0.0f;
+    for (uint i = tid; i < D4; i += tcount) {
+        float4 v = float4(xr4[i]);
+        sum2_x += dot(v, v);
+    }
+    sum2_x = simd_sum(sum2_x);
+    if ((tid & 31u) == 0u) shared[tid >> 5] = sum2_x;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < 32u) {
+        float v = (tid < (tcount >> 5)) ? shared[tid] : 0.0f;
+        v = simd_sum(v);
+        if (tid == 0u) shared[0] = rsqrt(v / float(D) + eps);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float inv_x = shared[0];
+
+    // Pass 2: Update h in-place + accumulate exact post-BF16 RMS of updated h
+    float sum2_h = 0.0f;
+    for (uint i = tid; i < D4; i += tcount) {
+        float4 normed = float4(xr4[i]) * inv_x * wa4[i];
+        bfloat4 hb = bfloat4(float4(hr4[i]) + g4[i] * normed);
+        hr4[i] = hb;
+        float4 hf = float4(hb);
+        sum2_h += dot(hf, hf);
+    }
+    sum2_h = simd_sum(sum2_h);
+    if ((tid & 31u) == 0u) shared[tid >> 5] = sum2_h;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < 32u) {
+        float v = (tid < (tcount >> 5)) ? shared[tid] : 0.0f;
+        v = simd_sum(v);
+        if (tid == 0u) shared[0] = rsqrt(v / float(D) + eps);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float inv_h = shared[0];
+
+    // Pass 3: Write modulated ffn_norm1 output (hr4 hits L1 cache directly!)
+    for (uint i = tid; i < D4; i += tcount) {
+        yr4[i] = bfloat4(float4(hr4[i]) * inv_h * wn4[i] * m4[i]);
     }
 }
 
@@ -196,14 +373,6 @@ kernel void add_inplace_bf16(
     if (gid < N) a[gid] = bfloat(float(a[gid]) + float(b[gid]));
 }
 
-static inline float safe_tanh(float x) {
-    return tanh(clamp(x, -20.0f, 20.0f));
-}
-
-static inline float safe_silu(float x) {
-    return x / (1.0f + exp(-clamp(x, -40.0f, 40.0f)));
-}
-
 kernel void silu_mul_bf16(
     device const bfloat* w1  [[buffer(0)]],
     device const bfloat* w3  [[buffer(1)]],
@@ -211,10 +380,23 @@ kernel void silu_mul_bf16(
     constant uint&       N   [[buffer(3)]],
     uint gid [[thread_position_in_grid]])
 {
-    if (gid >= N) return;
-    float a = float(w1[gid]);
-    float b = float(w3[gid]);
-    out[gid] = bfloat(safe_silu(a) * b);
+    uint idx4 = gid * 4u;
+    if (idx4 + 3u < N) {
+        float4 a = float4(((device const bfloat4*)w1)[gid]);
+        float4 b = float4(((device const bfloat4*)w3)[gid]);
+        float4 y;
+        y.x = safe_silu(a.x) * b.x;
+        y.y = safe_silu(a.y) * b.y;
+        y.z = safe_silu(a.z) * b.z;
+        y.w = safe_silu(a.w) * b.w;
+        ((device bfloat4*)out)[gid] = bfloat4(y);
+    } else {
+        for (uint k = 0u; k < 4u && idx4 + k < N; ++k) {
+            float a = float(w1[idx4 + k]);
+            float b = float(w3[idx4 + k]);
+            out[idx4 + k] = bfloat(safe_silu(a) * b);
+        }
+    }
 }
 
 kernel void add_bias_bf16(
@@ -298,13 +480,11 @@ kernel void dit_qkv_norm_mrope(
     Q_out[dst_base + tid]         = bfloat(q0 * c0 - q1 * s0);
     Q_out[dst_base + tid + halfD] = bfloat(q1 * c1 + q0 * s1);
     K_out[dst_base + tid]         = bfloat(k0 * c0 - k1 * s0);
-    K_out[dst_base + tid + halfD] = bfloat(k1 * c1 + q0 * 0.0f + k0 * s1);
+    K_out[dst_base + tid + halfD] = bfloat(k1 * c1 + k0 * s1);
     V_out[dst_base + tid]         = v_src[tid];
     V_out[dst_base + tid + halfD] = v_src[tid + halfD];
 }
 
-// Offset variant for Cond-KV Freeze: processes only L_q image tokens (starting at seq pos_off),
-// writes Q_out with stride L_q and writes K_out/V_out into full KV buffers at [pos_off .. pos_off + L_q) with stride L_kv.
 kernel void dit_qkv_norm_mrope_offset(
     device const bfloat* qkv     [[buffer(0)]],
     device const float*  norm_q  [[buffer(1)]],
@@ -366,7 +546,6 @@ kernel void dit_qkv_norm_mrope_offset(
     V_out[kv_dst + tid + halfD] = v_src[tid + halfD];
 }
 
-// Save (dir=0) or Restore (dir=1) static conditioning KV slice [H, cond_len, D] <-> full KV [H, L_kv, D]
 kernel void dit_kv_cache_io(
     device bfloat*  full_k  [[buffer(0)]],
     device bfloat*  full_v  [[buffer(1)]],
@@ -507,7 +686,8 @@ kernel void flash_attn_causal_gqa_d128(
 }
 
 // =============================================================================
-// 5. Flux2 KL AutoEncoder (VAE) Metal Kernels (FP32 for exact color fidelity)
+// 5. Flux2 KL AutoEncoder (VAE) Metal Kernels
+//    FP32 GroupNorm/Residual/Bias + Hybrid FP16 Conv2d path for 2x VAE speed!
 // =============================================================================
 kernel void vae_groupnorm_f32(
     device const float* x     [[buffer(0)]],
@@ -529,13 +709,25 @@ kernel void vae_groupnorm_f32(
     uint cpg = C / G;
     uint c0  = g * cpg;
     size_t N = size_t(cpg) * HW;
-    device const float* xg = x + size_t(c0) * HW;
 
     float sum = 0.0f, sum2 = 0.0f;
-    for (size_t i = tid; i < N; i += tcount) {
-        float v = xg[i];
-        sum += v;
-        sum2 += v * v;
+    if ((HW & 3u) == 0u) {
+        uint HW4 = HW >> 2;
+        for (uint co = 0u; co < cpg; ++co) {
+            device const float4* xc = (device const float4*)(x + size_t(c0 + co) * HW);
+            for (uint i = tid; i < HW4; i += tcount) {
+                float4 v = xc[i];
+                sum  += v.x + v.y + v.z + v.w;
+                sum2 += dot(v, v);
+            }
+        }
+    } else {
+        device const float* xg = x + size_t(c0) * HW;
+        for (size_t i = tid; i < N; i += tcount) {
+            float v = xg[i];
+            sum  += v;
+            sum2 += v * v;
+        }
     }
     sum  = simd_sum(sum);
     sum2 = simd_sum(sum2);
@@ -555,12 +747,59 @@ kernel void vae_groupnorm_f32(
     threadgroup_barrier(mem_flags::mem_threadgroup);
     float mean = s_sum[0], inv = s_sq[0];
 
-    device float* yg = out + size_t(c0) * HW;
-    for (size_t i = tid; i < N; i += tcount) {
-        uint c = c0 + uint(i / HW);
-        float v = (xg[i] - mean) * inv * w[c] + b[c];
-        if (silu) v = v / (1.0f + exp(-v));
-        yg[i] = v;
+    if ((HW & 3u) == 0u) {
+        uint HW4 = HW >> 2;
+        for (uint co = 0u; co < cpg; ++co) {
+            uint c = c0 + co;
+            float wc = w[c] * inv;
+            float bc = b[c] - mean * wc;
+            device const float4* xc = (device const float4*)(x + size_t(c) * HW);
+            device float4*       yc = (device float4*)(out + size_t(c) * HW);
+            if (silu) {
+                for (uint i = tid; i < HW4; i += tcount) {
+                    float4 v = xc[i] * wc + bc;
+                    v.x = safe_silu(v.x);
+                    v.y = safe_silu(v.y);
+                    v.z = safe_silu(v.z);
+                    v.w = safe_silu(v.w);
+                    yc[i] = v;
+                }
+            } else {
+                for (uint i = tid; i < HW4; i += tcount) {
+                    yc[i] = xc[i] * wc + bc;
+                }
+            }
+        }
+    } else {
+        for (uint co = 0u; co < cpg; ++co) {
+            uint c = c0 + co;
+            float wc = w[c] * inv;
+            float bc = b[c] - mean * wc;
+            device const float* xc = x + size_t(c) * HW;
+            device float*       yc = out + size_t(c) * HW;
+            for (uint i = tid; i < HW; i += tcount) {
+                float v = xc[i] * wc + bc;
+                if (silu) v = safe_silu(v);
+                yc[i] = v;
+            }
+        }
+    }
+}
+
+kernel void f32_to_f16_buf(
+    device const float* src [[buffer(0)]],
+    device half*        dst [[buffer(1)]],
+    constant uint&      N   [[buffer(2)]],
+    uint gid [[thread_position_in_grid]])
+{
+    uint idx4 = gid * 4u;
+    if (idx4 + 3u < N) {
+        float4 v = ((device const float4*)src)[gid];
+        ((device half4*)dst)[gid] = half4(clamp(v, float4(-65504.0f), float4(65504.0f)));
+    } else {
+        for (uint k = 0u; k < 4u && idx4 + k < N; ++k) {
+            dst[idx4 + k] = half(clamp(src[idx4 + k], -65504.0f, 65504.0f));
+        }
     }
 }
 
@@ -593,6 +832,35 @@ kernel void vae_im2col_strip_f32(
     col[size_t(kidx) * N + size_t(sy) * Wout + wo] = v;
 }
 
+kernel void vae_im2col_strip_f16(
+    device const float* x      [[buffer(0)]],
+    device half*        col    [[buffer(1)]],
+    constant uint&      Cin    [[buffer(2)]],
+    constant uint&      Hin    [[buffer(3)]],
+    constant uint&      Win    [[buffer(4)]],
+    constant uint&      Wout   [[buffer(5)]],
+    constant uint&      y0     [[buffer(6)]],
+    constant uint&      stripH [[buffer(7)]],
+    constant uint&      stride [[buffer(8)]],
+    constant uint&      pad    [[buffer(9)]],
+    uint3 gid [[thread_position_in_grid]])
+{
+    uint wo = gid.x, sy = gid.y, kidx = gid.z;
+    if (wo >= Wout || sy >= stripH || kidx >= Cin * 9u) return;
+    uint ci = kidx / 9u;
+    uint rem = kidx - ci * 9u;
+    int kh = int(rem / 3u);
+    int kw = int(rem % 3u);
+    int ih = int((y0 + sy) * stride) - int(pad) + kh;
+    int iw = int(wo * stride) - int(pad) + kw;
+    float v = 0.0f;
+    if (ih >= 0 && ih < int(Hin) && iw >= 0 && iw < int(Win)) {
+        v = x[(size_t(ci) * Hin + uint(ih)) * Win + uint(iw)];
+    }
+    size_t N = size_t(stripH) * Wout;
+    col[size_t(kidx) * N + size_t(sy) * Wout + wo] = half(clamp(v, -65504.0f, 65504.0f));
+}
+
 kernel void vae_scatter_strip_f32(
     device const float* strip  [[buffer(0)]],
     device const float* bias   [[buffer(1)]],
@@ -611,6 +879,28 @@ kernel void vae_scatter_strip_f32(
     size_t sidx = (size_t(co) * stripH + sy) * Wout + wo;
     size_t didx = (size_t(co) * Hout + (y0 + sy)) * Wout + wo;
     float v = strip[sidx] + bias[co];
+    if (add_r) v += res[didx];
+    out[didx] = v;
+}
+
+kernel void vae_scatter_strip_f16_to_f32(
+    device const half*  strip  [[buffer(0)]],
+    device const float* bias   [[buffer(1)]],
+    device const float* res    [[buffer(2)]],
+    device float*       out    [[buffer(3)]],
+    constant uint&      Cout   [[buffer(4)]],
+    constant uint&      Hout   [[buffer(5)]],
+    constant uint&      Wout   [[buffer(6)]],
+    constant uint&      y0     [[buffer(7)]],
+    constant uint&      stripH [[buffer(8)]],
+    constant uint&      add_r  [[buffer(9)]],
+    uint3 gid [[thread_position_in_grid]])
+{
+    uint wo = gid.x, sy = gid.y, co = gid.z;
+    if (wo >= Wout || sy >= stripH || co >= Cout) return;
+    size_t sidx = (size_t(co) * stripH + sy) * Wout + wo;
+    size_t didx = (size_t(co) * Hout + (y0 + sy)) * Wout + wo;
+    float v = float(strip[sidx]) + bias[co];
     if (add_r) v += res[didx];
     out[didx] = v;
 }

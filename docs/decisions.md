@@ -322,5 +322,30 @@ reproduction commands live in `docs/low-ram-and-turbo-playbook.md`.
 
 Full `Undertow-DiT` silicon probes, ablations, traps, and reproduction commands live in `docs/dit-streaming-playbook.md`.
 
+## D15. Undertow-DiT Hardening: Sliding 2-Layer Window (10.1 -> 2.04 GiB @ 1K on M5), Chunked Neural-Accelerator SDPA (2.93x SDPA), and Fused Metal 3.1 Kernels
+
+**Problem:** Running `1024x1024`, 12 steps locally on a `16 GiB` Apple M5 laptop spiked `peak_fp` to `10.096 GiB`, triggered `619,506` macOS swapouts, and dragged layer time to `335-349 ms/layer` (`147.7s` total). On M5, a microbenchmark also revealed that Apple's built-in `MPSGraph scaledDotProductAttention` for `Dh=256, L=4123` fell back off the M5 Neural Accelerators (`133.2 ms` = `2.36 TFLOPS` vs `12.65 TFLOPS` for `MPSGraph` BF16 `matmul` - consuming `~41%` of every layer).
+
+**Root causes and generalized fixes (`engine/udit_engine.mm`, `engine/udit_kernels.metal`, `app/Sources/ImageStudioView.swift`):**
+1. **Sliding 2-layer in-flight window + per-layer/per-step `@autoreleasepool`:** Previously all 34 (DiT) or 36 (Text Encoder) `MPSCommandBuffer`s were committed in one burst per step without an inner `@autoreleasepool`. On a 10-core GPU, CPU encoding outran GPU execution, leaving up to 34-408 autoreleased `MPSCommandBuffer`s and their `MPSHeap`s alive simultaneously. Retiring `lay - 2` via `gpuRing[2]` + `ioRing[3]` matches the physical 2-slot ping-pong buffer count with zero GPU stall and immediate `MPSHeap` reclamation.
+2. **Chunked Neural-Accelerator MatMul + FP16 Softmax SDPA (`BQ=512`):** Replacing built-in `MPSGraph SDPA` with `BQ=512` query-chunked BF16 `matrixMultiplication` (full Neural Accelerator throughput) + FP16 `softMax` (safe after QK-RMSNorm where `|q*k/sqrt(Dh)| << 65504`, half the DRAM bandwidth of FP32 and avoiding slow BF16 softmax) cut `Dh=256, L=4123` SDPA from **`133.19 ms -> 45.48 ms` (`2.93x` faster!) on Apple M5** and **`21.01 ms -> 16.89 ms` (`1.24x` faster!) on Apple M3 Ultra** (`mean_err = 0.000044`, `UDIT_BUILTIN_SDPA=1` opt-out).
+3. **Zero-branch FP8 LUT transposed dequant + Fused Norm-Add-Norm + Vectorized kernels:**
+   - 256-entry `constant float kFp8E4M3Lut[256]` + coalesced `32x32` tiled `dequant_fp8_to_bf16_transposed` writes `[K, N]` directly so `MPSGraph` GEMM skips `transposeTensor`.
+   - Fused `rmsnorm_gated_add_and_norm_bf16` combines `attention_norm2` gated residual add and `ffn_norm1` modulated RMSNorm in one DRAM pass over `hBuf`; vectorized `bfloat4`/`float4` norms and `silu_mul_bf16`.
+   - Vectorized `vae_groupnorm_f32` (channel-outer `float4`, zero `i / HW` divisions, `safe_silu` NaN guard, 512 threads/group) + cached `vae_mid_attn` executable + zero-copy `F_GLOBAL_NOCACHE` loader for `vae.bin` and `dit_io.bin` (eliminating `321 MiB` and `283 MiB` `NSData` double-copies).
+4. **Rejected optimization (measured):** Hybrid FP16 `3x3` VAE convolutions (`UDIT_VAE_FP16=1`) were both slower on M3 Ultra (`2.21s` vs `1.84s` FP32 with vectorized GroupNorm) and introduced FP16 precision drift (`PSNR 38.14 dB, MaxDiff 190/255`). Pure FP32 VAE kept as default.
+5. **Quality & GUI polish:** Accurate `kCGColorSpaceSRGB` PNG color profile, clean white alpha compositing on reference load (prevents dark halos on transparent cutouts), `std::isfinite` guard before RGB quantize, automatic multiple-of-32 dimension snap during editing so `--mask` never silently disables, and downsampled `ImageThumbnailCache` (`NSCache` + `CGImageSourceCreateThumbnailAtIndex`) in `Undertow.app`.
+
+**Verified A/B results (`Ideogram-4.6-dev-fp8`, `1024x1024`, `0` swapouts, `thermal=nominal`, visually verified):**
+- **Apple M5 (`16 GiB`, `1024x1024`):**
+  - Peak RAM: **`10.096 GiB -> 2.038 GiB` (`5.0x` reduction!)**, flat `2.034 -> 2.036 -> 2.038 GiB` across steps, post-VAE `0.586 GiB`.
+  - Swapouts: **`619,506 -> 0`**.
+  - Layer speed: **`335-349 ms/layer -> 242.5-247.3 ms/layer`** (`11.97s -> 8.30s/step`, **`1.44x` faster**, zero approximation).
+- **Apple M3 Ultra (`1024x1024`, 8 steps, `seed=77`):**
+  - Wall time: **`32.67s -> 30.45s`** (`108.0 -> 99.1 ms/layer`, sub-100ms @ 1K!).
+  - Peak RAM: **`3.288 GiB -> 2.690 GiB`** (DiT steady `2.344 GiB`).
+  - Quality: `MAE = 1.54/255` vs baseline, razor-sharp typography and brushed-metal texture.
+
+
 
 

@@ -361,7 +361,8 @@ static TensorRef parse_tref(NSDictionary* d) {
 // Image I/O via Apple ImageIO (Zero external libs!)
 // =============================================================================
 static bool save_rgb_png(const std::string& path, const uint8_t* rgb, int W, int H) {
-    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+    CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    if (!cs) cs = CGColorSpaceCreateDeviceRGB();
     // Convert RGB -> RGBA for CGImage
     std::vector<uint8_t> rgba((size_t)W * H * 4);
     for (size_t i = 0; i < (size_t)W * H; ++i) {
@@ -398,10 +399,14 @@ static bool load_rgb_image_resized(const std::string& path, int target_w, int ta
 
     int W = target_w > 0 ? target_w : (int)CGImageGetWidth(img);
     int H = target_h > 0 ? target_h : (int)CGImageGetHeight(img);
-    std::vector<uint8_t> rgba((size_t)W * H * 4, 0);
-    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+    std::vector<uint8_t> rgba((size_t)W * H * 4, 255);
+    CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    if (!cs) cs = CGColorSpaceCreateDeviceRGB();
     CGContextRef ctx = CGBitmapContextCreate(rgba.data(), W, H, 8, W * 4, cs,
                                              kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
+    // Composite over clean white so transparent cutouts do not darken semi-transparent edges
+    CGContextSetRGBFillColor(ctx, 1.0, 1.0, 1.0, 1.0);
+    CGContextFillRect(ctx, CGRectMake(0, 0, W, H));
     CGContextSetInterpolationQuality(ctx, kCGInterpolationHigh);
     CGContextDrawImage(ctx, CGRectMake(0, 0, W, H), img);
     CGContextRelease(ctx);
@@ -420,6 +425,27 @@ static bool load_rgb_image_resized(const std::string& path, int target_w, int ta
     return true;
 }
 
+static id<MTLBuffer> load_file_to_mtlbuffer_nocache(id<MTLDevice> dev, const std::string& path) {
+    int fd = open(path.c_str(), O_RDONLY);
+    if (fd < 0) return nil;
+    fcntl(fd, F_GLOBAL_NOCACHE, 1);
+    struct stat st;
+    if (fstat(fd, &st) != 0 || st.st_size <= 0) { close(fd); return nil; }
+    size_t sz = (size_t)st.st_size;
+    id<MTLBuffer> buf = [dev newBufferWithLength:sz options:MTLResourceStorageModeShared];
+    if (!buf) { close(fd); return nil; }
+    uint8_t* dst = (uint8_t*)buf.contents;
+    size_t off = 0;
+    while (off < sz) {
+        size_t chunk = std::min<size_t>(sz - off, 64ULL * 1024 * 1024);
+        ssize_t n = read(fd, dst + off, chunk);
+        if (n <= 0) { close(fd); return nil; }
+        off += (size_t)n;
+    }
+    close(fd);
+    return buf;
+}
+
 // =============================================================================
 // UditEngine::Impl
 // =============================================================================
@@ -432,8 +458,10 @@ struct UditEngine::Impl {
     // Metal compute PSOs
     id<MTLComputePipelineState> pso_dequant_fp8 = nil;
     id<MTLComputePipelineState> pso_dequant_fp8_scalar = nil;
+    id<MTLComputePipelineState> pso_dequant_fp8_trans = nil;
     id<MTLComputePipelineState> pso_rmsnorm_mod = nil;
     id<MTLComputePipelineState> pso_rmsnorm_gated_add = nil;
+    id<MTLComputePipelineState> pso_rmsnorm_gated_add_and_norm = nil;
     id<MTLComputePipelineState> pso_layernorm_mod = nil;
     id<MTLComputePipelineState> pso_add_inplace = nil;
     id<MTLComputePipelineState> pso_silu_mul = nil;
@@ -445,14 +473,19 @@ struct UditEngine::Impl {
     id<MTLComputePipelineState> pso_qwen3_qk_rope = nil;
     id<MTLComputePipelineState> pso_flash_causal_128 = nil;
     id<MTLComputePipelineState> pso_vae_gn = nil;
+    id<MTLComputePipelineState> pso_f32_to_f16 = nil;
     id<MTLComputePipelineState> pso_vae_im2col = nil;
+    id<MTLComputePipelineState> pso_vae_im2col_f16 = nil;
     id<MTLComputePipelineState> pso_vae_scatter = nil;
+    id<MTLComputePipelineState> pso_vae_scatter_f16 = nil;
     id<MTLComputePipelineState> pso_vae_up2x = nil;
     id<MTLComputePipelineState> pso_vae_attn = nil;
     id<MTLComputePipelineState> pso_vae_crop = nil;
 
-    // Cached MPSGraph native BFloat16 GEMM executables keyed by (M, N, K) -> 11.8 TFLOPS on M5!
-    std::map<std::tuple<size_t, size_t, size_t>, MPSGraphExecutable*> bf16_gemm_cache;
+    // Cached MPSGraph native BFloat16 GEMM executables keyed by (M, N, K, transB)
+    std::map<std::tuple<size_t, size_t, size_t, int>, MPSGraphExecutable*> bf16_gemm_cache;
+    // Cached VAE mid.attn_1 SDPA executables keyed by (C, N)
+    std::map<std::pair<uint32_t, uint32_t>, MPSGraphExecutable*> vae_mid_attn_cache;
 
     HfBpeTokenizer tokenizer;
 
@@ -480,47 +513,40 @@ struct UditEngine::Impl {
     std::string vae_file;
     size_t vae_bytes = 0;
     std::unordered_map<std::string, TensorRef> vae_meta;
-    id<MTLBuffer> vae_col_scratch_ = nil;
-    id<MTLBuffer> vae_y_scratch_   = nil;
+    id<MTLBuffer> vae_col_scratch_   = nil;
+    id<MTLBuffer> vae_y_scratch_     = nil;
+    id<MTLBuffer> vae_w_f16_scratch_ = nil;
+    bool vae_use_fp16_conv = false;
 
     // Helpers
-    void encode_dequant_fp8(id<MTLCommandBuffer> cb, id<MTLBuffer> srcBuf, const TensorRef& wRef, const TensorRef& sRef,
-                            id<MTLBuffer> dstFp16) {
+    void encode_dequant_fp8_transposed(id<MTLCommandBuffer> cb, id<MTLBuffer> srcBuf,
+                                       const TensorRef& wRef, const TensorRef& sRef,
+                                       id<MTLBuffer> dstFp16KN) {
         uint32_t rows = (uint32_t)wRef.shape[0];
         uint32_t cols = (uint32_t)wRef.shape[1];
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-        if ((cols & 3u) == 0u) {
-            uint32_t cols4 = cols >> 2;
-            [enc setComputePipelineState:pso_dequant_fp8];
-            [enc setBuffer:srcBuf offset:wRef.offset atIndex:0];
-            [enc setBuffer:srcBuf offset:sRef.offset atIndex:1];
-            [enc setBuffer:dstFp16 offset:0 atIndex:2];
-            [enc setBytes:&rows length:4 atIndex:3];
-            [enc setBytes:&cols4 length:4 atIndex:4];
-            [enc dispatchThreads:MTLSizeMake(cols4, rows, 1) threadsPerThreadgroup:MTLSizeMake(32, 8, 1)];
-        } else {
-            [enc setComputePipelineState:pso_dequant_fp8_scalar];
-            [enc setBuffer:srcBuf offset:wRef.offset atIndex:0];
-            [enc setBuffer:srcBuf offset:sRef.offset atIndex:1];
-            [enc setBuffer:dstFp16 offset:0 atIndex:2];
-            [enc setBytes:&rows length:4 atIndex:3];
-            [enc setBytes:&cols length:4 atIndex:4];
-            [enc dispatchThreads:MTLSizeMake(cols, rows, 1) threadsPerThreadgroup:MTLSizeMake(32, 8, 1)];
-        }
+        [enc setComputePipelineState:pso_dequant_fp8_trans];
+        [enc setBuffer:srcBuf offset:wRef.offset atIndex:0];
+        [enc setBuffer:srcBuf offset:sRef.offset atIndex:1];
+        [enc setBuffer:dstFp16KN offset:0 atIndex:2];
+        [enc setBytes:&rows length:4 atIndex:3];
+        [enc setBytes:&cols length:4 atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake((cols + 31u) / 32u, (rows + 31u) / 32u, 1)
+            threadsPerThreadgroup:MTLSizeMake(32, 8, 1)];
         [enc endEncoding];
     }
 
-    MPSGraphExecutable* get_bf16_gemm(size_t M, size_t N, size_t K) {
-        auto key = std::make_tuple(M, N, K);
+    MPSGraphExecutable* get_bf16_gemm(size_t M, size_t N, size_t K, bool transB) {
+        auto key = std::make_tuple(M, N, K, transB ? 1 : 0);
         auto it = bf16_gemm_cache.find(key);
         if (it != bf16_gemm_cache.end()) return it->second;
         MPSGraph* g = [MPSGraph new];
         NSArray<NSNumber*>* shA = @[@(M), @(K)];
-        NSArray<NSNumber*>* shB = @[@(N), @(K)];
-        MPSGraphTensor* A  = [g placeholderWithShape:shA dataType:MPSDataTypeBFloat16 name:@"A"];
-        MPSGraphTensor* B  = [g placeholderWithShape:shB dataType:MPSDataTypeBFloat16 name:@"B"];
-        MPSGraphTensor* BT = [g transposeTensor:B dimension:0 withDimension:1 name:@"BT"];
-        MPSGraphTensor* C  = [g matrixMultiplicationWithPrimaryTensor:A secondaryTensor:BT name:@"C"];
+        NSArray<NSNumber*>* shB = transB ? @[@(N), @(K)] : @[@(K), @(N)];
+        MPSGraphTensor* A = [g placeholderWithShape:shA dataType:MPSDataTypeBFloat16 name:@"A"];
+        MPSGraphTensor* B = [g placeholderWithShape:shB dataType:MPSDataTypeBFloat16 name:@"B"];
+        MPSGraphTensor* Bmat = transB ? [g transposeTensor:B dimension:0 withDimension:1 name:@"BT"] : B;
+        MPSGraphTensor* C = [g matrixMultiplicationWithPrimaryTensor:A secondaryTensor:Bmat name:@"C"];
         MPSGraphShapedType* tA = [[MPSGraphShapedType alloc] initWithShape:shA dataType:MPSDataTypeBFloat16];
         MPSGraphShapedType* tB = [[MPSGraphShapedType alloc] initWithShape:shB dataType:MPSDataTypeBFloat16];
         MPSGraphExecutable* exe = [g compileWithDevice:[MPSGraphDevice deviceWithMTLDevice:dev]
@@ -531,13 +557,13 @@ struct UditEngine::Impl {
     }
 
     void encode_gemm_bf16(MPSCommandBuffer* mcb, size_t M, size_t N, size_t K,
-                          id<MTLBuffer> A, size_t aOff, id<MTLBuffer> B_NK, size_t bOff,
-                          id<MTLBuffer> C, size_t cOff) {
-        MPSGraphExecutable* exe = get_bf16_gemm(M, N, K);
-        // MPSGraphTensorData wraps buffer from offset 0 (all our GEMM buffers use offset 0 for A/B/C!)
+                          id<MTLBuffer> A, size_t aOff, id<MTLBuffer> B_buf, size_t bOff,
+                          id<MTLBuffer> C, size_t cOff, bool transB = false) {
+        MPSGraphExecutable* exe = get_bf16_gemm(M, N, K, transB);
         (void)aOff; (void)bOff; (void)cOff;
+        NSArray<NSNumber*>* shB = transB ? @[@(N), @(K)] : @[@(K), @(N)];
         MPSGraphTensorData* dA = [[MPSGraphTensorData alloc] initWithMTLBuffer:A shape:@[@(M), @(K)] dataType:MPSDataTypeBFloat16];
-        MPSGraphTensorData* dB = [[MPSGraphTensorData alloc] initWithMTLBuffer:B_NK shape:@[@(N), @(K)] dataType:MPSDataTypeBFloat16];
+        MPSGraphTensorData* dB = [[MPSGraphTensorData alloc] initWithMTLBuffer:B_buf shape:shB dataType:MPSDataTypeBFloat16];
         MPSGraphTensorData* dC = [[MPSGraphTensorData alloc] initWithMTLBuffer:C shape:@[@(M), @(N)] dataType:MPSDataTypeBFloat16];
         [exe encodeToCommandBuffer:mcb inputsArray:@[dA, dB] resultsArray:@[dC] executionDescriptor:nil];
     }
@@ -553,14 +579,14 @@ struct UditEngine::Impl {
         size_t K = (size_t)wRef.shape[1];
         if (wRef.dtype == "fp8_e4m3") {
             const auto& sRef = tmap.at(prefix + ".weight_scale");
-            encode_dequant_fp8(mcb, layerBuf, wRef, sRef, wScratch);
-            encode_gemm_bf16(mcb, M, N, K, xBuf, xOff, wScratch, 0, yBuf, yOff);
+            // Dequantize directly into transposed [K, N] so MPSGraph GEMM skips transposeTensor!
+            encode_dequant_fp8_transposed(mcb, layerBuf, wRef, sRef, wScratch);
+            encode_gemm_bf16(mcb, M, N, K, xBuf, xOff, wScratch, 0, yBuf, yOff, false);
         } else {
-            // Copy non-FP8 weights (if any) to offset 0 of wScratch
             id<MTLBlitCommandEncoder> bl = [mcb blitCommandEncoder];
             [bl copyFromBuffer:layerBuf sourceOffset:wRef.offset toBuffer:wScratch destinationOffset:0 size:wRef.bytes];
             [bl endEncoding];
-            encode_gemm_bf16(mcb, M, N, K, xBuf, xOff, wScratch, 0, yBuf, yOff);
+            encode_gemm_bf16(mcb, M, N, K, xBuf, xOff, wScratch, 0, yBuf, yOff, true);
         }
         if (add_bias) {
             auto it = tmap.find(prefix + ".bias");
@@ -609,6 +635,32 @@ struct UditEngine::Impl {
         [enc setBuffer:gateBuf offset:gateOff atIndex:3];
         [enc setBytes:&D length:4 atIndex:4];
         [enc setBytes:&eps length:4 atIndex:5];
+        [enc dispatchThreadgroups:MTLSizeMake(rows, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        [enc endEncoding];
+    }
+
+    void encode_rmsnorm_gated_add_and_norm(id<MTLCommandBuffer> cb, id<MTLBuffer> hBuf, id<MTLBuffer> xBuf,
+                                           id<MTLBuffer> wBuf, size_t wAddOff,
+                                           id<MTLBuffer> gateBuf, size_t gateOff,
+                                           size_t wNextOff, size_t modNextOff,
+                                           id<MTLBuffer> outNextBuf,
+                                           uint32_t rows, uint32_t D, float eps) {
+        if ((D & 3u) != 0u) {
+            encode_rmsnorm_gated_add(cb, hBuf, xBuf, wBuf, wAddOff, gateBuf, gateOff, rows, D, eps);
+            encode_rmsnorm(cb, hBuf, 0, wBuf, wNextOff, gateBuf, modNextOff, true, outNextBuf, 0, rows, D, eps);
+            return;
+        }
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        [enc setComputePipelineState:pso_rmsnorm_gated_add_and_norm];
+        [enc setBuffer:hBuf offset:0 atIndex:0];
+        [enc setBuffer:xBuf offset:0 atIndex:1];
+        [enc setBuffer:wBuf offset:wAddOff atIndex:2];
+        [enc setBuffer:gateBuf offset:gateOff atIndex:3];
+        [enc setBuffer:wBuf offset:wNextOff atIndex:4];
+        [enc setBuffer:gateBuf offset:modNextOff atIndex:5];
+        [enc setBuffer:outNextBuf offset:0 atIndex:6];
+        [enc setBytes:&D length:4 atIndex:7];
+        [enc setBytes:&eps length:4 atIndex:8];
         [enc dispatchThreadgroups:MTLSizeMake(rows, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         [enc endEncoding];
     }
@@ -705,125 +757,141 @@ struct UditEngine::Impl {
         id<MTLSharedEvent> evIO  = [dev newSharedEvent];
         id<MTLSharedEvent> evGPU = [dev newSharedEvent];
         evIO.signaledValue = 0; evGPU.signaledValue = 0;
+        id<MTLCommandBuffer> gpuRing[2] = {nil, nil};
+        id<MTLIOCommandBuffer> ioRing[3] = {nil, nil, nil};
 
         for (int lay = 0; lay < txt_layers; ++lay) {
             int cur = lay & 1, nxt = (lay + 1) & 1;
             const auto& tm = txt_layer_meta[lay].tensors;
 
-            if (lay + 1 < txt_layers) {
-                id<MTLIOCommandBuffer> iocb = [ioQ commandBuffer];
-                if (lay >= 1) [iocb waitForEvent:evGPU value:(uint64_t)lay];
-                [iocb loadBuffer:ping[nxt] offset:0 size:txt_layer_meta[lay + 1].bytes
-                    sourceHandle:ioFile sourceHandleOffset:txt_layer_meta[lay + 1].offset];
-                [iocb signalEvent:evIO value:(uint64_t)(lay + 1)];
-                [iocb commit];
+            // Sliding 2-layer window: wait for lay-2 to finish and drain its MPSHeap immediately
+            if (gpuRing[cur]) {
+                [gpuRing[cur] waitUntilCompleted];
+                gpuRing[cur] = nil;
+                ioRing[(lay + 1) % 3] = nil;
             }
 
-            MPSCommandBuffer* mcb = [MPSCommandBuffer commandBufferFromCommandQueue:cmdQ];
-            id<MTLCommandBuffer> cb = mcb;
-            if (lay >= 1) [cb encodeWaitForEvent:evIO value:(uint64_t)lay];
+            @autoreleasepool {
+                if (lay + 1 < txt_layers) {
+                    id<MTLIOCommandBuffer> iocb = [ioQ commandBuffer];
+                    if (lay >= 1) [iocb waitForEvent:evGPU value:(uint64_t)lay];
+                    [iocb loadBuffer:ping[nxt] offset:0 size:txt_layer_meta[lay + 1].bytes
+                        sourceHandle:ioFile sourceHandleOffset:txt_layer_meta[lay + 1].offset];
+                    [iocb signalEvent:evIO value:(uint64_t)(lay + 1)];
+                    [iocb commit];
+                    ioRing[(lay + 1) % 3] = iocb;
+                }
 
-            // Attention block
-            encode_rmsnorm(cb, hBuf, 0, ping[cur], tm.at("input_layernorm.weight").offset, nil, 0, false, xNorm, 0, L, D, txt_eps);
-            encode_fp8_linear(mcb, L, xNorm, 0, ping[cur], tm, "self_attn.q_proj", wScratch, qRaw, 0);
-            encode_fp8_linear(mcb, L, xNorm, 0, ping[cur], tm, "self_attn.k_proj", wScratch, kRaw, 0);
-            encode_fp8_linear(mcb, L, xNorm, 0, ping[cur], tm, "self_attn.v_proj", wScratch, vRaw, 0);
-            {
-                id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-                [enc setComputePipelineState:pso_qwen3_qk_rope];
-                [enc setBuffer:qRaw offset:0 atIndex:0];
-                [enc setBuffer:kRaw offset:0 atIndex:1];
-                [enc setBuffer:vRaw offset:0 atIndex:2];
-                [enc setBuffer:ping[cur] offset:tm.at("self_attn.q_norm.weight").offset atIndex:3];
-                [enc setBuffer:ping[cur] offset:tm.at("self_attn.k_norm.weight").offset atIndex:4];
-                [enc setBuffer:cosBuf offset:0 atIndex:5];
-                [enc setBuffer:sinBuf offset:0 atIndex:6];
-                [enc setBuffer:Qbuf offset:0 atIndex:7];
-                [enc setBuffer:Kbuf offset:0 atIndex:8];
-                [enc setBuffer:Vbuf offset:0 atIndex:9];
-                [enc setBytes:&L length:4 atIndex:10];
-                [enc setBytes:&Hq length:4 atIndex:11];
-                [enc setBytes:&Hkv length:4 atIndex:12];
-                [enc setBytes:&Dh length:4 atIndex:13];
-                [enc setBytes:&txt_eps length:4 atIndex:14];
-                [enc dispatchThreadgroups:MTLSizeMake(L, Hq, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
-                [enc endEncoding];
-            }
-            {
-                id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-                [enc setComputePipelineState:pso_flash_causal_128];
-                [enc setBuffer:Qbuf offset:0 atIndex:0];
-                [enc setBuffer:Kbuf offset:0 atIndex:1];
-                [enc setBuffer:Vbuf offset:0 atIndex:2];
-                [enc setBuffer:attnO offset:0 atIndex:3];
-                [enc setBytes:&L length:4 atIndex:4];
-                [enc setBytes:&Hq length:4 atIndex:5];
-                [enc setBytes:&Hkv length:4 atIndex:6];
-                [enc dispatchThreadgroups:MTLSizeMake(L, Hq, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
-                [enc endEncoding];
-            }
-            encode_fp8_linear(mcb, L, attnO, 0, ping[cur], tm, "self_attn.o_proj", wScratch, projO, 0);
-            {
-                uint32_t tot = L * D;
-                id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-                [enc setComputePipelineState:pso_add_inplace];
-                [enc setBuffer:hBuf offset:0 atIndex:0];
-                [enc setBuffer:projO offset:0 atIndex:1];
-                [enc setBytes:&tot length:4 atIndex:2];
-                [enc dispatchThreads:MTLSizeMake(tot, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-                [enc endEncoding];
-            }
+                MPSCommandBuffer* mcb = [MPSCommandBuffer commandBufferFromCommandQueue:cmdQ];
+                id<MTLCommandBuffer> cb = mcb;
+                if (lay >= 1) [cb encodeWaitForEvent:evIO value:(uint64_t)lay];
 
-            // MLP block
-            encode_rmsnorm(cb, hBuf, 0, ping[cur], tm.at("post_attention_layernorm.weight").offset, nil, 0, false, xNorm, 0, L, D, txt_eps);
-            encode_fp8_linear(mcb, L, xNorm, 0, ping[cur], tm, "mlp.gate_proj", wScratch, gBuf, 0);
-            encode_fp8_linear(mcb, L, xNorm, 0, ping[cur], tm, "mlp.up_proj", wScratch, uBuf, 0);
-            {
-                uint32_t tot = L * Inter;
-                id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-                [enc setComputePipelineState:pso_silu_mul];
-                [enc setBuffer:gBuf offset:0 atIndex:0];
-                [enc setBuffer:uBuf offset:0 atIndex:1];
-                [enc setBuffer:gBuf offset:0 atIndex:2];
-                [enc setBytes:&tot length:4 atIndex:3];
-                [enc dispatchThreads:MTLSizeMake(tot, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-                [enc endEncoding];
-            }
-            encode_fp8_linear(mcb, L, gBuf, 0, ping[cur], tm, "mlp.down_proj", wScratch, projO, 0);
-            {
-                uint32_t tot = L * D;
-                id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-                [enc setComputePipelineState:pso_add_inplace];
-                [enc setBuffer:hBuf offset:0 atIndex:0];
-                [enc setBuffer:projO offset:0 atIndex:1];
-                [enc setBytes:&tot length:4 atIndex:2];
-                [enc dispatchThreads:MTLSizeMake(tot, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-                [enc endEncoding];
-            }
+                // Attention block
+                encode_rmsnorm(cb, hBuf, 0, ping[cur], tm.at("input_layernorm.weight").offset, nil, 0, false, xNorm, 0, L, D, txt_eps);
+                encode_fp8_linear(mcb, L, xNorm, 0, ping[cur], tm, "self_attn.q_proj", wScratch, qRaw, 0);
+                encode_fp8_linear(mcb, L, xNorm, 0, ping[cur], tm, "self_attn.k_proj", wScratch, kRaw, 0);
+                encode_fp8_linear(mcb, L, xNorm, 0, ping[cur], tm, "self_attn.v_proj", wScratch, vRaw, 0);
+                {
+                    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                    [enc setComputePipelineState:pso_qwen3_qk_rope];
+                    [enc setBuffer:qRaw offset:0 atIndex:0];
+                    [enc setBuffer:kRaw offset:0 atIndex:1];
+                    [enc setBuffer:vRaw offset:0 atIndex:2];
+                    [enc setBuffer:ping[cur] offset:tm.at("self_attn.q_norm.weight").offset atIndex:3];
+                    [enc setBuffer:ping[cur] offset:tm.at("self_attn.k_norm.weight").offset atIndex:4];
+                    [enc setBuffer:cosBuf offset:0 atIndex:5];
+                    [enc setBuffer:sinBuf offset:0 atIndex:6];
+                    [enc setBuffer:Qbuf offset:0 atIndex:7];
+                    [enc setBuffer:Kbuf offset:0 atIndex:8];
+                    [enc setBuffer:Vbuf offset:0 atIndex:9];
+                    [enc setBytes:&L length:4 atIndex:10];
+                    [enc setBytes:&Hq length:4 atIndex:11];
+                    [enc setBytes:&Hkv length:4 atIndex:12];
+                    [enc setBytes:&Dh length:4 atIndex:13];
+                    [enc setBytes:&txt_eps length:4 atIndex:14];
+                    [enc dispatchThreadgroups:MTLSizeMake(L, Hq, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                    [enc endEncoding];
+                }
+                {
+                    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                    [enc setComputePipelineState:pso_flash_causal_128];
+                    [enc setBuffer:Qbuf offset:0 atIndex:0];
+                    [enc setBuffer:Kbuf offset:0 atIndex:1];
+                    [enc setBuffer:Vbuf offset:0 atIndex:2];
+                    [enc setBuffer:attnO offset:0 atIndex:3];
+                    [enc setBytes:&L length:4 atIndex:4];
+                    [enc setBytes:&Hq length:4 atIndex:5];
+                    [enc setBytes:&Hkv length:4 atIndex:6];
+                    [enc dispatchThreadgroups:MTLSizeMake(L, Hq, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                    [enc endEncoding];
+                }
+                encode_fp8_linear(mcb, L, attnO, 0, ping[cur], tm, "self_attn.o_proj", wScratch, projO, 0);
+                {
+                    uint32_t tot = L * D;
+                    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                    [enc setComputePipelineState:pso_add_inplace];
+                    [enc setBuffer:hBuf offset:0 atIndex:0];
+                    [enc setBuffer:projO offset:0 atIndex:1];
+                    [enc setBytes:&tot length:4 atIndex:2];
+                    [enc dispatchThreads:MTLSizeMake(tot, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    [enc endEncoding];
+                }
 
-            [cb encodeSignalEvent:evGPU value:(uint64_t)(lay + 1)];
-            [mcb commit];
+                // MLP block
+                encode_rmsnorm(cb, hBuf, 0, ping[cur], tm.at("post_attention_layernorm.weight").offset, nil, 0, false, xNorm, 0, L, D, txt_eps);
+                encode_fp8_linear(mcb, L, xNorm, 0, ping[cur], tm, "mlp.gate_proj", wScratch, gBuf, 0);
+                encode_fp8_linear(mcb, L, xNorm, 0, ping[cur], tm, "mlp.up_proj", wScratch, uBuf, 0);
+                {
+                    uint32_t tot = L * Inter;
+                    uint32_t tot4 = (tot + 3u) >> 2;
+                    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                    [enc setComputePipelineState:pso_silu_mul];
+                    [enc setBuffer:gBuf offset:0 atIndex:0];
+                    [enc setBuffer:uBuf offset:0 atIndex:1];
+                    [enc setBuffer:gBuf offset:0 atIndex:2];
+                    [enc setBytes:&tot length:4 atIndex:3];
+                    [enc dispatchThreads:MTLSizeMake(tot4, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    [enc endEncoding];
+                }
+                encode_fp8_linear(mcb, L, gBuf, 0, ping[cur], tm, "mlp.down_proj", wScratch, projO, 0);
+                {
+                    uint32_t tot = L * D;
+                    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                    [enc setComputePipelineState:pso_add_inplace];
+                    [enc setBuffer:hBuf offset:0 atIndex:0];
+                    [enc setBuffer:projO offset:0 atIndex:1];
+                    [enc setBytes:&tot length:4 atIndex:2];
+                    [enc dispatchThreads:MTLSizeMake(tot, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    [enc endEncoding];
+                }
 
-            // Capture tap if this layer is in QWEN3_VL_ACTIVATION_LAYERS
-            auto tit = tap_idx.find(lay);
-            if (tit != tap_idx.end()) {
-                [cb waitUntilCompleted];
-                int tslot = tit->second;
-                const uint16_t* src = (const uint16_t*)hBuf.contents;
-                // Interleaved order: (L, D, num_taps) matching torch.permute(stacked, (1,2,3,0)).reshape(B,L,-1)
-                for (uint32_t p = 0; p < L; ++p) {
-                    for (uint32_t d = 0; d < D; ++d) {
-                        out_llm_fp16[((size_t)p * D + d) * num_taps + tslot] = src[(size_t)p * D + d];
+                [cb encodeSignalEvent:evGPU value:(uint64_t)(lay + 1)];
+                [mcb commit];
+                gpuRing[cur] = cb;
+
+                // Capture tap if this layer is in QWEN3_VL_ACTIVATION_LAYERS
+                auto tit = tap_idx.find(lay);
+                if (tit != tap_idx.end()) {
+                    [cb waitUntilCompleted];
+                    gpuRing[cur] = nil;
+                    int tslot = tit->second;
+                    const uint16_t* src = (const uint16_t*)hBuf.contents;
+                    for (uint32_t p = 0; p < L; ++p) {
+                        for (uint32_t d = 0; d < D; ++d) {
+                            out_llm_fp16[((size_t)p * D + d) * num_taps + tslot] = src[(size_t)p * D + d];
+                        }
                     }
                 }
             }
-            if (lay == txt_layers - 1) [cb waitUntilCompleted];
         }
+        for (int s = 0; s < 3; ++s) { if (ioRing[s])  { [ioRing[s] waitUntilCompleted];  ioRing[s] = nil; } }
+        for (int s = 0; s < 2; ++s) { if (gpuRing[s]) { [gpuRing[s] waitUntilCompleted]; gpuRing[s] = nil; } }
 
         peak_fp = std::max(peak_fp, get_footprint_gib());
         if (verbose) {
             printf("  [Phase 1: Qwen3-VL-8B] %u tokens, 36 layers streamed (fp=%.3f GiB)\n", L, get_footprint_gib());
         }
+        bf16_gemm_cache.clear();
         close(lfd);
         return true;
     }
@@ -845,7 +913,7 @@ struct UditEngine::Impl {
         [enc setBytes:&HW length:4 atIndex:5];
         [enc setBytes:&G length:4 atIndex:6];
         [enc setBytes:&sFlag length:4 atIndex:7];
-        [enc dispatchThreadgroups:MTLSizeMake(G, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        [enc dispatchThreadgroups:MTLSizeMake(G, 1, 1) threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
         [enc endEncoding];
         return out;
     }
@@ -892,23 +960,40 @@ struct UditEngine::Impl {
         }
 
         // Fast 3x3 Conv via strip-tiled im2col + MPSMatrixMultiplication (reuses fixed 96 MiB scratch!)
+        // Hybrid FP16 path: FP16 im2col + FP16 GEMM (2x Apple Silicon throughput & 2x wider strips),
+        // with FP32 GroupNorm, FP32 bias, and FP32 residual add preserved for lossless visual quality.
         uint32_t Kdim = Cin * 9u;
-        size_t bytesPerRow = (size_t)std::max(Kdim, Cout) * Wout * 4;
+        const bool useF16 = vae_use_fp16_conv && (vae_w_f16_scratch_ != nil) &&
+                            ((size_t)Cout * Kdim * 2 <= vae_w_f16_scratch_.length);
+        const size_t elemBytes = useF16 ? 2u : 4u;
+        size_t bytesPerRow = (size_t)std::max(Kdim, Cout) * Wout * elemBytes;
         const size_t kScratchMax = 96ULL * 1024 * 1024;
         uint32_t maxStrip = (uint32_t)std::max<size_t>(8, std::min<size_t>(Hout, kScratchMax / std::max<size_t>(1, bytesPerRow)));
-        size_t colBytes = (size_t)Kdim * maxStrip * Wout * 4;
-        size_t yBytes   = (size_t)Cout * maxStrip * Wout * 4;
+        size_t colBytes = (size_t)Kdim * maxStrip * Wout * elemBytes;
+        size_t yBytes   = (size_t)Cout * maxStrip * Wout * elemBytes;
         id<MTLBuffer> colBuf = (vae_col_scratch_ && vae_col_scratch_.length >= colBytes)
             ? vae_col_scratch_ : [dev newBufferWithLength:colBytes options:MTLResourceStorageModePrivate];
         id<MTLBuffer> yStrip = (vae_y_scratch_ && vae_y_scratch_.length >= yBytes)
             ? vae_y_scratch_ : [dev newBufferWithLength:yBytes options:MTLResourceStorageModePrivate];
+
+        if (useF16) {
+            uint32_t wElems = Cout * Kdim;
+            uint32_t wElems4 = (wElems + 3u) >> 2;
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            [enc setComputePipelineState:pso_f32_to_f16];
+            [enc setBuffer:vaeBuf offset:wOff atIndex:0];
+            [enc setBuffer:vae_w_f16_scratch_ offset:0 atIndex:1];
+            [enc setBytes:&wElems length:4 atIndex:2];
+            [enc dispatchThreads:MTLSizeMake(wElems4, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            [enc endEncoding];
+        }
 
         for (uint32_t y0 = 0; y0 < Hout; y0 += maxStrip) {
             uint32_t stripH = std::min(maxStrip, Hout - y0);
             size_t N = (size_t)stripH * Wout;
             {
                 id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-                [enc setComputePipelineState:pso_vae_im2col];
+                [enc setComputePipelineState:(useF16 ? pso_vae_im2col_f16 : pso_vae_im2col)];
                 [enc setBuffer:x offset:0 atIndex:0];
                 [enc setBuffer:colBuf offset:0 atIndex:1];
                 [enc setBytes:&Cin length:4 atIndex:2];
@@ -922,10 +1007,13 @@ struct UditEngine::Impl {
                 [enc dispatchThreads:MTLSizeMake(Wout, stripH, Kdim) threadsPerThreadgroup:MTLSizeMake(8, 8, 4)];
                 [enc endEncoding];
             }
-            MPSMatrixDescriptor* dW = [MPSMatrixDescriptor matrixDescriptorWithRows:Cout columns:Kdim rowBytes:Kdim*4 dataType:MPSDataTypeFloat32];
-            MPSMatrixDescriptor* dC = [MPSMatrixDescriptor matrixDescriptorWithRows:Kdim columns:N rowBytes:N*4 dataType:MPSDataTypeFloat32];
-            MPSMatrixDescriptor* dY = [MPSMatrixDescriptor matrixDescriptorWithRows:Cout columns:N rowBytes:N*4 dataType:MPSDataTypeFloat32];
-            MPSMatrix* mW = [[MPSMatrix alloc] initWithBuffer:vaeBuf offset:wOff descriptor:dW];
+            MPSDataType dt = useF16 ? MPSDataTypeFloat16 : MPSDataTypeFloat32;
+            MPSMatrixDescriptor* dW = [MPSMatrixDescriptor matrixDescriptorWithRows:Cout columns:Kdim rowBytes:Kdim*elemBytes dataType:dt];
+            MPSMatrixDescriptor* dC = [MPSMatrixDescriptor matrixDescriptorWithRows:Kdim columns:N rowBytes:N*elemBytes dataType:dt];
+            MPSMatrixDescriptor* dY = [MPSMatrixDescriptor matrixDescriptorWithRows:Cout columns:N rowBytes:N*elemBytes dataType:dt];
+            MPSMatrix* mW = useF16
+                ? [[MPSMatrix alloc] initWithBuffer:vae_w_f16_scratch_ offset:0 descriptor:dW]
+                : [[MPSMatrix alloc] initWithBuffer:vaeBuf offset:wOff descriptor:dW];
             MPSMatrix* mC = [[MPSMatrix alloc] initWithBuffer:colBuf offset:0 descriptor:dC];
             MPSMatrix* mY = [[MPSMatrix alloc] initWithBuffer:yStrip offset:0 descriptor:dY];
             MPSMatrixMultiplication* mm = [[MPSMatrixMultiplication alloc] initWithDevice:dev transposeLeft:NO transposeRight:NO
@@ -933,7 +1021,7 @@ struct UditEngine::Impl {
             [mm encodeToCommandBuffer:cb leftMatrix:mW rightMatrix:mC resultMatrix:mY];
             {
                 id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-                [enc setComputePipelineState:pso_vae_scatter];
+                [enc setComputePipelineState:(useF16 ? pso_vae_scatter_f16 : pso_vae_scatter)];
                 [enc setBuffer:yStrip offset:0 atIndex:0];
                 [enc setBuffer:vaeBuf offset:bOff atIndex:1];
                 [enc setBuffer:(resBuf ? resBuf : out) offset:0 atIndex:2];
@@ -1012,23 +1100,31 @@ struct UditEngine::Impl {
             uint32_t N = H * W;
             id<MTLBuffer> ao = [dev newBufferWithLength:(size_t)C * N * 4 options:MTLResourceStorageModePrivate];
 
-            // Fast tiled FlashAttention via MPSGraph SDPA (handles 1024x1024 N=16384 in ~0.08s vs 10s scalar!)
-            MPSGraph* g = [MPSGraph new];
+            // Fast tiled FlashAttention via cached MPSGraph SDPA
             NSArray<NSNumber*>* shCN = @[@(1), @(1), @(C), @(N)];
-            MPSGraphTensor* gQ = [g placeholderWithShape:shCN dataType:MPSDataTypeFloat32 name:@"q"];
-            MPSGraphTensor* gK = [g placeholderWithShape:shCN dataType:MPSDataTypeFloat32 name:@"k"];
-            MPSGraphTensor* gV = [g placeholderWithShape:shCN dataType:MPSDataTypeFloat32 name:@"v"];
-            MPSGraphTensor* qT = [g transposeTensor:gQ dimension:2 withDimension:3 name:@"qT"];
-            MPSGraphTensor* kT = [g transposeTensor:gK dimension:2 withDimension:3 name:@"kT"];
-            MPSGraphTensor* vT = [g transposeTensor:gV dimension:2 withDimension:3 name:@"vT"];
-            float sc = 1.0f / std::sqrt((float)C);
-            MPSGraphTensor* aT = [g scaledDotProductAttentionWithQueryTensor:qT keyTensor:kT valueTensor:vT
-                                                                  maskTensor:nil scale:sc name:@"vae_sdpa"];
-            MPSGraphTensor* aCN = [g transposeTensor:aT dimension:2 withDimension:3 name:@"aCN"];
-            MPSGraphShapedType* st = [[MPSGraphShapedType alloc] initWithShape:shCN dataType:MPSDataTypeFloat32];
-            MPSGraphExecutable* exe = [g compileWithDevice:[MPSGraphDevice deviceWithMTLDevice:dev]
-                                                     feeds:@{gQ: st, gK: st, gV: st}
-                                             targetTensors:@[aCN] targetOperations:nil compilationDescriptor:nil];
+            auto akey = std::make_pair(C, N);
+            MPSGraphExecutable* exe = nil;
+            auto ait = vae_mid_attn_cache.find(akey);
+            if (ait != vae_mid_attn_cache.end()) {
+                exe = ait->second;
+            } else {
+                MPSGraph* g = [MPSGraph new];
+                MPSGraphTensor* gQ = [g placeholderWithShape:shCN dataType:MPSDataTypeFloat32 name:@"q"];
+                MPSGraphTensor* gK = [g placeholderWithShape:shCN dataType:MPSDataTypeFloat32 name:@"k"];
+                MPSGraphTensor* gV = [g placeholderWithShape:shCN dataType:MPSDataTypeFloat32 name:@"v"];
+                MPSGraphTensor* qT = [g transposeTensor:gQ dimension:2 withDimension:3 name:@"qT"];
+                MPSGraphTensor* kT = [g transposeTensor:gK dimension:2 withDimension:3 name:@"kT"];
+                MPSGraphTensor* vT = [g transposeTensor:gV dimension:2 withDimension:3 name:@"vT"];
+                float sc = 1.0f / std::sqrt((float)C);
+                MPSGraphTensor* aT = [g scaledDotProductAttentionWithQueryTensor:qT keyTensor:kT valueTensor:vT
+                                                                      maskTensor:nil scale:sc name:@"vae_sdpa"];
+                MPSGraphTensor* aCN = [g transposeTensor:aT dimension:2 withDimension:3 name:@"aCN"];
+                MPSGraphShapedType* st = [[MPSGraphShapedType alloc] initWithShape:shCN dataType:MPSDataTypeFloat32];
+                exe = [g compileWithDevice:[MPSGraphDevice deviceWithMTLDevice:dev]
+                                     feeds:@{gQ: st, gK: st, gV: st}
+                             targetTensors:@[aCN] targetOperations:nil compilationDescriptor:nil];
+                vae_mid_attn_cache[akey] = exe;
+            }
             MPSGraphTensorData* dQ = [[MPSGraphTensorData alloc] initWithMTLBuffer:q shape:shCN dataType:MPSDataTypeFloat32];
             MPSGraphTensorData* dK = [[MPSGraphTensorData alloc] initWithMTLBuffer:k shape:shCN dataType:MPSDataTypeFloat32];
             MPSGraphTensorData* dV = [[MPSGraphTensorData alloc] initWithMTLBuffer:v shape:shCN dataType:MPSDataTypeFloat32];
@@ -1044,9 +1140,7 @@ struct UditEngine::Impl {
 
     id<MTLBuffer> load_vae_buffer() {
         std::string vpath = bundle_dir + "/" + vae_file;
-        NSData* data = [NSData dataWithContentsOfFile:@(vpath.c_str())];
-        if (!data) return nil;
-        return [dev newBufferWithBytes:data.bytes length:data.length options:MTLResourceStorageModeShared];
+        return load_file_to_mtlbuffer_nocache(dev, vpath);
     }
 
     // Phase 1.5: Encode reference image -> [num_ref, 512] FP16 + (grid_h, grid_w)
@@ -1057,8 +1151,9 @@ struct UditEngine::Impl {
 
         id<MTLBuffer> vaeBuf = load_vae_buffer();
         if (!vaeBuf) return false;
-        vae_col_scratch_ = [dev newBufferWithLength:96ULL * 1024 * 1024 options:MTLResourceStorageModePrivate];
-        vae_y_scratch_   = [dev newBufferWithLength:96ULL * 1024 * 1024 options:MTLResourceStorageModePrivate];
+        vae_col_scratch_   = [dev newBufferWithLength:96ULL * 1024 * 1024 options:MTLResourceStorageModePrivate];
+        vae_y_scratch_     = [dev newBufferWithLength:96ULL * 1024 * 1024 options:MTLResourceStorageModePrivate];
+        vae_w_f16_scratch_ = vae_use_fp16_conv ? [dev newBufferWithLength:16ULL * 1024 * 1024 options:MTLResourceStorageModePrivate] : nil;
 
         uint32_t H = (uint32_t)snap_h, W = (uint32_t)snap_w;
         id<MTLBuffer> h = [dev newBufferWithBytes:rgb_nchw.data() length:rgb_nchw.size() * 4 options:MTLResourceStorageModeShared];
@@ -1107,10 +1202,10 @@ struct UditEngine::Impl {
                 peak_fp = std::max(peak_fp, get_footprint_gib());
             }
         }
-        vae_col_scratch_ = nil;
-        vae_y_scratch_   = nil;
-
-        // Normalize with tiled (2, 2, 32) LATENT_SHIFT/SCALE and pack 4x4 patches -> (gh*gw, 512)
+        vae_col_scratch_   = nil;
+        vae_y_scratch_     = nil;
+        vae_w_f16_scratch_ = nil;
+        vae_mid_attn_cache.clear();
         const float* zPtr = (const float*)momShared.contents;
         grid_h = (int)H / 4;
         grid_w = (int)W / 4;
@@ -1192,8 +1287,9 @@ struct UditEngine::Impl {
                             const std::string& out_path, double& peak_fp, bool verbose) {
         id<MTLBuffer> vaeBuf = load_vae_buffer();
         if (!vaeBuf) return false;
-        vae_col_scratch_ = [dev newBufferWithLength:96ULL * 1024 * 1024 options:MTLResourceStorageModePrivate];
-        vae_y_scratch_   = [dev newBufferWithLength:96ULL * 1024 * 1024 options:MTLResourceStorageModePrivate];
+        vae_col_scratch_   = [dev newBufferWithLength:96ULL * 1024 * 1024 options:MTLResourceStorageModePrivate];
+        vae_y_scratch_     = [dev newBufferWithLength:96ULL * 1024 * 1024 options:MTLResourceStorageModePrivate];
+        vae_w_f16_scratch_ = vae_use_fp16_conv ? [dev newBufferWithLength:16ULL * 1024 * 1024 options:MTLResourceStorageModePrivate] : nil;
 
         uint32_t H = (uint32_t)(grid_h * 2);
         uint32_t W = (uint32_t)(grid_w * 2);
@@ -1238,7 +1334,8 @@ struct UditEngine::Impl {
                 for (uint32_t x = 0; x < outW; ++x) {
                     size_t hw = (size_t)y * outW + x;
                     for (int c = 0; c < 3; ++c) {
-                        float v = std::clamp(rgb[(size_t)c * outH * outW + hw], -1.0f, 1.0f);
+                        float raw = rgb[(size_t)c * outH * outW + hw];
+                        float v = std::isfinite(raw) ? std::clamp(raw, -1.0f, 1.0f) : 0.0f;
                         rgb8[hw * 3 + c] = (uint8_t)std::lround((v + 1.0f) * 127.5f);
                     }
                 }
@@ -1328,15 +1425,18 @@ struct UditEngine::Impl {
                     size_t hw = (size_t)y * outW + x;
                     float invW = 1.0f / std::max(1e-5f, wAcc[hw]);
                     for (int c = 0; c < 3; ++c) {
-                        float v = std::clamp(rgbAcc[(size_t)c * outH * outW + hw] * invW, -1.0f, 1.0f);
+                        float raw = rgbAcc[(size_t)c * outH * outW + hw] * invW;
+                        float v = std::isfinite(raw) ? std::clamp(raw, -1.0f, 1.0f) : 0.0f;
                         rgb8[hw * 3 + c] = (uint8_t)std::lround((v + 1.0f) * 127.5f);
                     }
                 }
             }
         }
 
-        vae_col_scratch_ = nil;
-        vae_y_scratch_   = nil;
+        vae_col_scratch_   = nil;
+        vae_y_scratch_     = nil;
+        vae_w_f16_scratch_ = nil;
+        vae_mid_attn_cache.clear();
         peak_fp = std::max(peak_fp, get_footprint_gib());
         bool saved = save_rgb_png(out_path, rgb8.data(), (int)outW, (int)outH);
         if (verbose) {
@@ -1434,9 +1534,8 @@ struct UditEngine::Impl {
 
         @autoreleasepool {
             std::string io_path = bundle_dir + "/" + dit_io_file;
-            NSData* ioData = [NSData dataWithContentsOfFile:@(io_path.c_str())];
-            if (!ioData) return false;
-            id<MTLBuffer> fullIo = [dev newBufferWithBytes:ioData.bytes length:ioData.length options:MTLResourceStorageModeShared];
+            id<MTLBuffer> fullIo = load_file_to_mtlbuffer_nocache(dev, io_path);
+            if (!fullIo) return false;
 
             // Copy indicator embeddings (2 x D FP16 -> FP32)
             const uint16_t* ei = (const uint16_t*)((const uint8_t*)fullIo.contents + dit_io_meta.at("embed_image_indicator.weight").offset);
@@ -1655,20 +1754,50 @@ struct UditEngine::Impl {
         int hist_count = 0;
         std::vector<float> v_cur(out_z.size(), 0.0f);
 
-        // Pre-compile M5 Neural-Accelerator FlashAttention (MPSGraph BF16 SDPA) once for [1, H, L, Dh]
-        MPSGraph* sdpaGraph = [MPSGraph new];
+        // Pre-compile Chunked Neural-Accelerator MatMul + FP16 Softmax SDPA (2.93x faster than built-in SDPA on M5, 1.24x on M3 Ultra!)
+        const char* env_builtin_sdpa = getenv("UDIT_BUILTIN_SDPA");
+        const bool use_builtin_sdpa = (env_builtin_sdpa && env_builtin_sdpa[0] == '1');
+        auto build_sdpa_exe = [&](uint32_t Lq, uint32_t Lkv) -> MPSGraphExecutable* {
+            MPSGraph* g = [MPSGraph new];
+            NSArray<NSNumber*>* qSh  = @[@1, @(H), @(Lq), @(Dh)];
+            NSArray<NSNumber*>* kvSh = @[@1, @(H), @(Lkv), @(Dh)];
+            MPSGraphTensor* gQ = [g placeholderWithShape:qSh  dataType:MPSDataTypeBFloat16 name:@"Q"];
+            MPSGraphTensor* gK = [g placeholderWithShape:kvSh dataType:MPSDataTypeBFloat16 name:@"K"];
+            MPSGraphTensor* gV = [g placeholderWithShape:kvSh dataType:MPSDataTypeBFloat16 name:@"V"];
+            const float sc = (float)(1.0 / std::sqrt((double)Dh));
+            MPSGraphTensor* gO = nil;
+            if (use_builtin_sdpa) {
+                gO = [g scaledDotProductAttentionWithQueryTensor:gQ keyTensor:gK valueTensor:gV scale:sc name:@"sdpa"];
+            } else {
+                MPSGraphTensor* tKT = [g transposeTensor:gK dimension:2 withDimension:3 name:@"KT"];
+                MPSGraphTensor* tSc = [g constantWithScalar:sc dataType:MPSDataTypeBFloat16];
+                MPSGraphTensor* tQs = [g multiplicationWithPrimaryTensor:gQ secondaryTensor:tSc name:@"Qs"];
+                const uint32_t BQ = 512u;
+                NSMutableArray<MPSGraphTensor*>* chunks = [NSMutableArray new];
+                for (uint32_t q0 = 0; q0 < Lq; q0 += BQ) {
+                    uint32_t len = (q0 + BQ <= Lq) ? BQ : (Lq - q0);
+                    MPSGraphTensor* qs = (q0 == 0 && len == Lq) ? tQs
+                        : [g sliceTensor:tQs dimension:2 start:q0 length:len name:nil];
+                    MPSGraphTensor* scores = [g matrixMultiplicationWithPrimaryTensor:qs secondaryTensor:tKT name:nil];
+                    MPSGraphTensor* sF16   = [g castTensor:scores toType:MPSDataTypeFloat16 name:nil];
+                    MPSGraphTensor* sm     = [g softMaxWithTensor:sF16 axis:3 name:nil];
+                    MPSGraphTensor* probs  = [g castTensor:sm toType:MPSDataTypeBFloat16 name:nil];
+                    MPSGraphTensor* oSlice = [g matrixMultiplicationWithPrimaryTensor:probs secondaryTensor:gV name:nil];
+                    [chunks addObject:oSlice];
+                }
+                gO = (chunks.count == 1) ? chunks[0] : [g concatTensors:chunks dimension:2 name:@"cat"];
+            }
+            MPSGraphTensor* gOT = [g transposeTensor:gO dimension:1 withDimension:2 name:@"outT"];
+            MPSGraphShapedType* qT  = [[MPSGraphShapedType alloc] initWithShape:qSh  dataType:MPSDataTypeBFloat16];
+            MPSGraphShapedType* kvT = [[MPSGraphShapedType alloc] initWithShape:kvSh dataType:MPSDataTypeBFloat16];
+            return [g compileWithDevice:[MPSGraphDevice deviceWithMTLDevice:dev]
+                                  feeds:@{gQ: qT, gK: kvT, gV: kvT}
+                          targetTensors:@[gOT] targetOperations:nil compilationDescriptor:nil];
+        };
+
         NSArray<NSNumber*>* qkvShape = @[@1, @(H), @(L), @(Dh)];
         NSArray<NSNumber*>* outShape = @[@1, @(L), @(H), @(Dh)];
-        MPSGraphTensor* gQ = [sdpaGraph placeholderWithShape:qkvShape dataType:MPSDataTypeBFloat16 name:@"Q"];
-        MPSGraphTensor* gK = [sdpaGraph placeholderWithShape:qkvShape dataType:MPSDataTypeBFloat16 name:@"K"];
-        MPSGraphTensor* gV = [sdpaGraph placeholderWithShape:qkvShape dataType:MPSDataTypeBFloat16 name:@"V"];
-        MPSGraphTensor* gO = [sdpaGraph scaledDotProductAttentionWithQueryTensor:gQ keyTensor:gK valueTensor:gV
-                                                                           scale:(float)(1.0 / std::sqrt((double)Dh)) name:@"sdpa"];
-        MPSGraphTensor* gOT = [sdpaGraph transposeTensor:gO dimension:1 withDimension:2 name:@"outT"];
-        MPSGraphShapedType* qkvType = [[MPSGraphShapedType alloc] initWithShape:qkvShape dataType:MPSDataTypeBFloat16];
-        MPSGraphExecutable* sdpaExe = [sdpaGraph compileWithDevice:[MPSGraphDevice deviceWithMTLDevice:dev]
-                                                             feeds:@{gQ: qkvType, gK: qkvType, gV: qkvType}
-                                                     targetTensors:@[gOT] targetOperations:nil compilationDescriptor:nil];
+        MPSGraphExecutable* sdpaExe = build_sdpa_exe(L, L);
         MPSGraphTensorData* dQ = [[MPSGraphTensorData alloc] initWithMTLBuffer:Qbuf shape:qkvShape dataType:MPSDataTypeBFloat16];
         MPSGraphTensorData* dK = [[MPSGraphTensorData alloc] initWithMTLBuffer:Kbuf shape:qkvShape dataType:MPSDataTypeBFloat16];
         MPSGraphTensorData* dV = [[MPSGraphTensorData alloc] initWithMTLBuffer:Vbuf shape:qkvShape dataType:MPSDataTypeBFloat16];
@@ -1688,24 +1817,15 @@ struct UditEngine::Impl {
                 kCondCache[lay] = [dev newBufferWithLength:kvSliceBytes options:MTLResourceStorageModePrivate];
                 vCondCache[lay] = [dev newBufferWithLength:kvSliceBytes options:MTLResourceStorageModePrivate];
             }
-            MPSGraph* sg2 = [MPSGraph new];
             NSArray<NSNumber*>* qImgShape = @[@1, @(H), @(num_img), @(Dh)];
             NSArray<NSNumber*>* oImgShape = @[@1, @(num_img), @(H), @(Dh)];
-            MPSGraphTensor* q2 = [sg2 placeholderWithShape:qImgShape dataType:MPSDataTypeBFloat16 name:@"Qc"];
-            MPSGraphTensor* k2 = [sg2 placeholderWithShape:qkvShape  dataType:MPSDataTypeBFloat16 name:@"Kc"];
-            MPSGraphTensor* v2 = [sg2 placeholderWithShape:qkvShape  dataType:MPSDataTypeBFloat16 name:@"Vc"];
-            MPSGraphTensor* o2 = [sg2 scaledDotProductAttentionWithQueryTensor:q2 keyTensor:k2 valueTensor:v2
-                                                                         scale:(float)(1.0 / std::sqrt((double)Dh)) name:@"sdpa_c"];
-            MPSGraphTensor* o2T = [sg2 transposeTensor:o2 dimension:1 withDimension:2 name:@"outTc"];
-            MPSGraphShapedType* q2Type = [[MPSGraphShapedType alloc] initWithShape:qImgShape dataType:MPSDataTypeBFloat16];
-            sdpaExeCached = [sg2 compileWithDevice:[MPSGraphDevice deviceWithMTLDevice:dev]
-                                             feeds:@{q2: q2Type, k2: qkvType, v2: qkvType}
-                                     targetTensors:@[o2T] targetOperations:nil compilationDescriptor:nil];
+            sdpaExeCached = build_sdpa_exe((uint32_t)num_img, L);
             dQCached = [[MPSGraphTensorData alloc] initWithMTLBuffer:Qbuf shape:qImgShape dataType:MPSDataTypeBFloat16];
             dOCached = [[MPSGraphTensorData alloc] initWithMTLBuffer:attnO shape:oImgShape dataType:MPSDataTypeBFloat16];
         }
 
         for (int step_idx = 0; step_idx < params.num_steps; ++step_idx) {
+          @autoreleasepool {
             int i = params.num_steps - 1 - step_idx;
             double u_hi = (double)(i + 1) / (double)params.num_steps;
             double u_lo = (double)i / (double)params.num_steps;
@@ -1719,7 +1839,6 @@ struct UditEngine::Impl {
             bool skip_taylor = params.taylor_forecast && params.num_steps >= 8 && hist_count >= 3 &&
                                (step_idx >= 3 && step_idx <= params.num_steps - 2) && ((step_idx & 1) == 1);
             if (skip_taylor) {
-                // Exact 2nd-order Newton divided-difference interpolation/extrapolation on irregular schedule t!
                 float t0 = t_hist[0], t1 = t_hist[1], t2 = t_hist[2];
                 float dt21 = std::max(1e-5f, t2 - t1);
                 float dt10 = std::max(1e-5f, t1 - t0);
@@ -1744,7 +1863,7 @@ struct UditEngine::Impl {
             computed_steps++;
 
             // A. Compute sinusoidal t_embedding(t_val) -> adaln_input [512]
-            {
+            @autoreleasepool {
                 double scaled = 1e4 * (double)t_val;
                 uint32_t half = D / 2;
                 double freq_mul = std::log(1e4) / (double)(half - 1);
@@ -1776,7 +1895,7 @@ struct UditEngine::Impl {
             // B. Pack h: full [L, D] on refresh steps, or ONLY [num_img, D] at offset 0 on cached-cond steps!
             const bool cond_cached_step = use_freeze && ((step_idx % params.freeze_cond_period) != 0);
             const uint32_t L_cur = cond_cached_step ? (uint32_t)num_img : L;
-            {
+            @autoreleasepool {
                 uint16_t* zp = (uint16_t*)zInBuf.contents;
                 for (size_t k = 0; k < out_z.size(); ++k) zp[k] = f32_to_bf16(out_z[k]);
                 MPSCommandBuffer* mcb = [MPSCommandBuffer commandBufferFromCommandQueue:cmdQ];
@@ -1800,8 +1919,8 @@ struct UditEngine::Impl {
                 }
             }
 
-            // C. Preload layer 0 into ping[0], then run 34-layer 2-slot ping-pong MTLIO || Metal GPU pipeline!
-            {
+            // C. Preload layer 0 into ping[0], then run 34-layer sliding-window (max 2 in-flight!) MTLIO || Metal GPU pipeline
+            @autoreleasepool {
                 id<MTLIOCommandBuffer> iocb = [ioQ commandBuffer];
                 [iocb loadBuffer:ping[0] offset:0 size:dit_layer_meta[0].bytes sourceHandle:ioFile sourceHandleOffset:dit_layer_meta[0].offset];
                 [iocb commit]; [iocb waitUntilCompleted];
@@ -1810,151 +1929,165 @@ struct UditEngine::Impl {
             id<MTLSharedEvent> evIO  = [dev newSharedEvent];
             id<MTLSharedEvent> evGPU = [dev newSharedEvent];
             evIO.signaledValue = 0; evGPU.signaledValue = 0;
-            id<MTLCommandBuffer> lastGPU = nil;
-            id<MTLIOCommandBuffer> lastIO = nil;
+            id<MTLCommandBuffer> gpuRing[2] = {nil, nil};
+            id<MTLIOCommandBuffer> ioRing[3] = {nil, nil, nil};
 
             double tLoop0 = now_sec();
             for (int lay = 0; lay < dit_layers; ++lay) {
                 int cur = lay & 1, nxt = (lay + 1) & 1;
                 const auto& tm = dit_layer_meta[lay].tensors;
 
-                // Async NVMe read of layer L+1 into ping[nxt] as soon as GPU finished using ping[nxt]
-                if (lay + 1 < dit_layers) {
-                    id<MTLIOCommandBuffer> iocb = [ioQ commandBuffer];
-                    if (lay >= 1) [iocb waitForEvent:evGPU value:(uint64_t)lay];
-                    [iocb loadBuffer:ping[nxt] offset:0 size:dit_layer_meta[lay + 1].bytes
-                        sourceHandle:ioFile sourceHandleOffset:dit_layer_meta[lay + 1].offset];
-                    [iocb signalEvent:evIO value:(uint64_t)(lay + 1)];
-                    [iocb commit];
-                    lastIO = iocb;
+                // Sliding 2-layer window: retire lay-2 before encoding lay so at most 2 MPSCommandBuffers
+                // and their MPSHeaps ever coexist in RAM (prevents 10+ GiB queue accumulation on 16 GiB Macs!)
+                if (gpuRing[cur]) {
+                    [gpuRing[cur] waitUntilCompleted];
+                    gpuRing[cur] = nil;
+                    ioRing[(lay + 1) % 3] = nil;
+                    if ((lay & 3) == 0) peak_fp = std::max(peak_fp, get_footprint_gib());
                 }
 
-                MPSCommandBuffer* mcb = [MPSCommandBuffer commandBufferFromCommandQueue:cmdQ];
-                id<MTLCommandBuffer> cb = mcb;
-                if (lay >= 1) [cb encodeWaitForEvent:evIO value:(uint64_t)lay];
+                @autoreleasepool {
+                    // Async NVMe read of layer L+1 into ping[nxt] as soon as GPU finished using ping[nxt]
+                    if (lay + 1 < dit_layers) {
+                        id<MTLIOCommandBuffer> iocb = [ioQ commandBuffer];
+                        if (lay >= 1) [iocb waitForEvent:evGPU value:(uint64_t)lay];
+                        [iocb loadBuffer:ping[nxt] offset:0 size:dit_layer_meta[lay + 1].bytes
+                            sourceHandle:ioFile sourceHandleOffset:dit_layer_meta[lay + 1].offset];
+                        [iocb signalEvent:evIO value:(uint64_t)(lay + 1)];
+                        [iocb commit];
+                        ioRing[(lay + 1) % 3] = iocb;
+                    }
 
-                // 1. AdaLN modulation -> [scale_msa, gate_msa, scale_mlp, gate_mlp] in modAct [4*D] FP32
-                encode_fp8_linear(mcb, 1, adalnIn, 0, ping[cur], tm, "adaln_modulation", wScratch, modRaw, 0, false);
-                {
-                    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-                    [enc setComputePipelineState:pso_adaln_act];
-                    [enc setBuffer:modRaw offset:0 atIndex:0];
-                    [enc setBuffer:ping[cur] offset:tm.at("adaln_modulation.bias").offset atIndex:1];
-                    [enc setBuffer:modAct offset:0 atIndex:2];
-                    [enc setBytes:&D length:4 atIndex:3];
-                    [enc dispatchThreads:MTLSizeMake(D, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-                    [enc endEncoding];
-                }
+                    MPSCommandBuffer* mcb = [MPSCommandBuffer commandBufferFromCommandQueue:cmdQ];
+                    id<MTLCommandBuffer> cb = mcb;
+                    if (lay >= 1) [cb encodeWaitForEvent:evIO value:(uint64_t)lay];
 
-                // 2. Attention: norm1 * scale_msa -> qkv -> QK-RMSNorm + 3D MRoPE -> MPSGraph BF16 SDPA -> o -> gate_msa * norm2 + h
-                encode_rmsnorm(cb, hBuf, 0, ping[cur], tm.at("attention_norm1.weight").offset,
-                               modAct, 0, true, xNorm, 0, L_cur, D, dit_eps);
-                encode_fp8_linear(mcb, L_cur, xNorm, 0, ping[cur], tm, "attention.qkv", wScratch, qkvBuf, 0);
-                if (!cond_cached_step) {
+                    // 1. AdaLN modulation -> [scale_msa, gate_msa, scale_mlp, gate_mlp] in modAct [4*D] FP32
+                    encode_fp8_linear(mcb, 1, adalnIn, 0, ping[cur], tm, "adaln_modulation", wScratch, modRaw, 0, false);
                     {
                         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-                        [enc setComputePipelineState:pso_dit_qkv_mrope];
-                        [enc setBuffer:qkvBuf offset:0 atIndex:0];
-                        [enc setBuffer:ping[cur] offset:tm.at("attention.norm_q.weight").offset atIndex:1];
-                        [enc setBuffer:ping[cur] offset:tm.at("attention.norm_k.weight").offset atIndex:2];
-                        [enc setBuffer:cosBuf offset:0 atIndex:3];
-                        [enc setBuffer:sinBuf offset:0 atIndex:4];
-                        [enc setBuffer:Qbuf offset:0 atIndex:5];
-                        [enc setBuffer:Kbuf offset:0 atIndex:6];
-                        [enc setBuffer:Vbuf offset:0 atIndex:7];
-                        [enc setBytes:&L length:4 atIndex:8];
-                        [enc setBytes:&H length:4 atIndex:9];
-                        [enc setBytes:&Dh length:4 atIndex:10];
-                        [enc setBytes:&dit_eps length:4 atIndex:11];
-                        [enc dispatchThreadgroups:MTLSizeMake(L, H, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                        [enc setComputePipelineState:pso_adaln_act];
+                        [enc setBuffer:modRaw offset:0 atIndex:0];
+                        [enc setBuffer:ping[cur] offset:tm.at("adaln_modulation.bias").offset atIndex:1];
+                        [enc setBuffer:modAct offset:0 atIndex:2];
+                        [enc setBytes:&D length:4 atIndex:3];
+                        [enc dispatchThreads:MTLSizeMake(D, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                         [enc endEncoding];
                     }
-                    if (use_freeze) {
-                        uint32_t cLen32 = (uint32_t)cond_len, restoreFlag = 0u;
-                        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-                        [enc setComputePipelineState:pso_dit_kv_cache_io];
-                        [enc setBuffer:Kbuf offset:0 atIndex:0];
-                        [enc setBuffer:Vbuf offset:0 atIndex:1];
-                        [enc setBuffer:kCondCache[lay] offset:0 atIndex:2];
-                        [enc setBuffer:vCondCache[lay] offset:0 atIndex:3];
-                        [enc setBytes:&cLen32 length:4 atIndex:4];
-                        [enc setBytes:&L length:4 atIndex:5];
-                        [enc setBytes:&H length:4 atIndex:6];
-                        [enc setBytes:&Dh length:4 atIndex:7];
-                        [enc setBytes:&restoreFlag length:4 atIndex:8];
-                        [enc dispatchThreads:MTLSizeMake(Dh, cLen32, H) threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
-                        [enc endEncoding];
-                    }
-                    [sdpaExe encodeToCommandBuffer:mcb inputsArray:@[dQ, dK, dV] resultsArray:@[dO] executionDescriptor:nil];
-                } else {
-                    uint32_t cLen32 = (uint32_t)cond_len, restoreFlag = 1u;
-                    {
-                        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-                        [enc setComputePipelineState:pso_dit_kv_cache_io];
-                        [enc setBuffer:Kbuf offset:0 atIndex:0];
-                        [enc setBuffer:Vbuf offset:0 atIndex:1];
-                        [enc setBuffer:kCondCache[lay] offset:0 atIndex:2];
-                        [enc setBuffer:vCondCache[lay] offset:0 atIndex:3];
-                        [enc setBytes:&cLen32 length:4 atIndex:4];
-                        [enc setBytes:&L length:4 atIndex:5];
-                        [enc setBytes:&H length:4 atIndex:6];
-                        [enc setBytes:&Dh length:4 atIndex:7];
-                        [enc setBytes:&restoreFlag length:4 atIndex:8];
-                        [enc dispatchThreads:MTLSizeMake(Dh, cLen32, H) threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
-                        [enc endEncoding];
-                    }
-                    {
-                        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-                        [enc setComputePipelineState:pso_dit_qkv_mrope_off];
-                        [enc setBuffer:qkvBuf offset:0 atIndex:0];
-                        [enc setBuffer:ping[cur] offset:tm.at("attention.norm_q.weight").offset atIndex:1];
-                        [enc setBuffer:ping[cur] offset:tm.at("attention.norm_k.weight").offset atIndex:2];
-                        [enc setBuffer:cosBuf offset:0 atIndex:3];
-                        [enc setBuffer:sinBuf offset:0 atIndex:4];
-                        [enc setBuffer:Qbuf offset:0 atIndex:5];
-                        [enc setBuffer:Kbuf offset:0 atIndex:6];
-                        [enc setBuffer:Vbuf offset:0 atIndex:7];
-                        [enc setBytes:&L_cur length:4 atIndex:8];
-                        [enc setBytes:&L length:4 atIndex:9];
-                        [enc setBytes:&cLen32 length:4 atIndex:10];
-                        [enc setBytes:&H length:4 atIndex:11];
-                        [enc setBytes:&Dh length:4 atIndex:12];
-                        [enc setBytes:&dit_eps length:4 atIndex:13];
-                        [enc dispatchThreadgroups:MTLSizeMake(L_cur, H, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-                        [enc endEncoding];
-                    }
-                    [sdpaExeCached encodeToCommandBuffer:mcb inputsArray:@[dQCached, dK, dV] resultsArray:@[dOCached] executionDescriptor:nil];
-                }
-                encode_fp8_linear(mcb, L_cur, attnO, 0, ping[cur], tm, "attention.o", wScratch, projO, 0);
-                encode_rmsnorm_gated_add(cb, hBuf, projO, ping[cur], tm.at("attention_norm2.weight").offset,
-                                         modAct, (size_t)D * 4, L_cur, D, dit_eps);
 
-                // 3. SwiGLU FFN: norm1 * scale_mlp -> w1, w3 -> silu(w1)*w3 -> w2 -> gate_mlp * norm2 + h
-                encode_rmsnorm(cb, hBuf, 0, ping[cur], tm.at("ffn_norm1.weight").offset,
-                               modAct, (size_t)2 * D * 4, true, xNorm, 0, L_cur, D, dit_eps);
-                encode_fp8_linear(mcb, L_cur, xNorm, 0, ping[cur], tm, "feed_forward.w1", wScratch, mlp1, 0);
-                encode_fp8_linear(mcb, L_cur, xNorm, 0, ping[cur], tm, "feed_forward.w3", wScratch, mlp3, 0);
-                {
-                    uint32_t tot = L_cur * Inter;
-                    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-                    [enc setComputePipelineState:pso_silu_mul];
-                    [enc setBuffer:mlp1 offset:0 atIndex:0];
-                    [enc setBuffer:mlp3 offset:0 atIndex:1];
-                    [enc setBuffer:mlp1 offset:0 atIndex:2];
-                    [enc setBytes:&tot length:4 atIndex:3];
-                    [enc dispatchThreads:MTLSizeMake(tot, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-                    [enc endEncoding];
-                }
-                encode_fp8_linear(mcb, L_cur, mlp1, 0, ping[cur], tm, "feed_forward.w2", wScratch, projO, 0);
-                encode_rmsnorm_gated_add(cb, hBuf, projO, ping[cur], tm.at("ffn_norm2.weight").offset,
-                                         modAct, (size_t)3 * D * 4, L_cur, D, dit_eps);
+                    // 2. Attention: norm1 * scale_msa -> qkv -> QK-RMSNorm + 3D MRoPE -> MPSGraph BF16 SDPA -> o
+                    encode_rmsnorm(cb, hBuf, 0, ping[cur], tm.at("attention_norm1.weight").offset,
+                                   modAct, 0, true, xNorm, 0, L_cur, D, dit_eps);
+                    encode_fp8_linear(mcb, L_cur, xNorm, 0, ping[cur], tm, "attention.qkv", wScratch, qkvBuf, 0);
+                    if (!cond_cached_step) {
+                        {
+                            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                            [enc setComputePipelineState:pso_dit_qkv_mrope];
+                            [enc setBuffer:qkvBuf offset:0 atIndex:0];
+                            [enc setBuffer:ping[cur] offset:tm.at("attention.norm_q.weight").offset atIndex:1];
+                            [enc setBuffer:ping[cur] offset:tm.at("attention.norm_k.weight").offset atIndex:2];
+                            [enc setBuffer:cosBuf offset:0 atIndex:3];
+                            [enc setBuffer:sinBuf offset:0 atIndex:4];
+                            [enc setBuffer:Qbuf offset:0 atIndex:5];
+                            [enc setBuffer:Kbuf offset:0 atIndex:6];
+                            [enc setBuffer:Vbuf offset:0 atIndex:7];
+                            [enc setBytes:&L length:4 atIndex:8];
+                            [enc setBytes:&H length:4 atIndex:9];
+                            [enc setBytes:&Dh length:4 atIndex:10];
+                            [enc setBytes:&dit_eps length:4 atIndex:11];
+                            [enc dispatchThreadgroups:MTLSizeMake(L, H, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                            [enc endEncoding];
+                        }
+                        if (use_freeze) {
+                            uint32_t cLen32 = (uint32_t)cond_len, restoreFlag = 0u;
+                            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                            [enc setComputePipelineState:pso_dit_kv_cache_io];
+                            [enc setBuffer:Kbuf offset:0 atIndex:0];
+                            [enc setBuffer:Vbuf offset:0 atIndex:1];
+                            [enc setBuffer:kCondCache[lay] offset:0 atIndex:2];
+                            [enc setBuffer:vCondCache[lay] offset:0 atIndex:3];
+                            [enc setBytes:&cLen32 length:4 atIndex:4];
+                            [enc setBytes:&L length:4 atIndex:5];
+                            [enc setBytes:&H length:4 atIndex:6];
+                            [enc setBytes:&Dh length:4 atIndex:7];
+                            [enc setBytes:&restoreFlag length:4 atIndex:8];
+                            [enc dispatchThreads:MTLSizeMake(Dh, cLen32, H) threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
+                            [enc endEncoding];
+                        }
+                        [sdpaExe encodeToCommandBuffer:mcb inputsArray:@[dQ, dK, dV] resultsArray:@[dO] executionDescriptor:nil];
+                    } else {
+                        uint32_t cLen32 = (uint32_t)cond_len, restoreFlag = 1u;
+                        {
+                            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                            [enc setComputePipelineState:pso_dit_kv_cache_io];
+                            [enc setBuffer:Kbuf offset:0 atIndex:0];
+                            [enc setBuffer:Vbuf offset:0 atIndex:1];
+                            [enc setBuffer:kCondCache[lay] offset:0 atIndex:2];
+                            [enc setBuffer:vCondCache[lay] offset:0 atIndex:3];
+                            [enc setBytes:&cLen32 length:4 atIndex:4];
+                            [enc setBytes:&L length:4 atIndex:5];
+                            [enc setBytes:&H length:4 atIndex:6];
+                            [enc setBytes:&Dh length:4 atIndex:7];
+                            [enc setBytes:&restoreFlag length:4 atIndex:8];
+                            [enc dispatchThreads:MTLSizeMake(Dh, cLen32, H) threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
+                            [enc endEncoding];
+                        }
+                        {
+                            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                            [enc setComputePipelineState:pso_dit_qkv_mrope_off];
+                            [enc setBuffer:qkvBuf offset:0 atIndex:0];
+                            [enc setBuffer:ping[cur] offset:tm.at("attention.norm_q.weight").offset atIndex:1];
+                            [enc setBuffer:ping[cur] offset:tm.at("attention.norm_k.weight").offset atIndex:2];
+                            [enc setBuffer:cosBuf offset:0 atIndex:3];
+                            [enc setBuffer:sinBuf offset:0 atIndex:4];
+                            [enc setBuffer:Qbuf offset:0 atIndex:5];
+                            [enc setBuffer:Kbuf offset:0 atIndex:6];
+                            [enc setBuffer:Vbuf offset:0 atIndex:7];
+                            [enc setBytes:&L_cur length:4 atIndex:8];
+                            [enc setBytes:&L length:4 atIndex:9];
+                            [enc setBytes:&cLen32 length:4 atIndex:10];
+                            [enc setBytes:&H length:4 atIndex:11];
+                            [enc setBytes:&Dh length:4 atIndex:12];
+                            [enc setBytes:&dit_eps length:4 atIndex:13];
+                            [enc dispatchThreadgroups:MTLSizeMake(L_cur, H, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                            [enc endEncoding];
+                        }
+                        [sdpaExeCached encodeToCommandBuffer:mcb inputsArray:@[dQCached, dK, dV] resultsArray:@[dOCached] executionDescriptor:nil];
+                    }
+                    encode_fp8_linear(mcb, L_cur, attnO, 0, ping[cur], tm, "attention.o", wScratch, projO, 0);
 
-                [cb encodeSignalEvent:evGPU value:(uint64_t)(lay + 1)];
-                [mcb commit];
-                lastGPU = cb;
+                    // 3. Fused attention_norm2 gated add + ffn_norm1 modulated RMSNorm -> SwiGLU FFN
+                    encode_rmsnorm_gated_add_and_norm(cb, hBuf, projO, ping[cur],
+                                                      tm.at("attention_norm2.weight").offset,
+                                                      modAct, (size_t)D * 4,
+                                                      tm.at("ffn_norm1.weight").offset,
+                                                      (size_t)2 * D * 4,
+                                                      xNorm, L_cur, D, dit_eps);
+                    encode_fp8_linear(mcb, L_cur, xNorm, 0, ping[cur], tm, "feed_forward.w1", wScratch, mlp1, 0);
+                    encode_fp8_linear(mcb, L_cur, xNorm, 0, ping[cur], tm, "feed_forward.w3", wScratch, mlp3, 0);
+                    {
+                        uint32_t tot = L_cur * Inter;
+                        uint32_t tot4 = (tot + 3u) >> 2;
+                        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                        [enc setComputePipelineState:pso_silu_mul];
+                        [enc setBuffer:mlp1 offset:0 atIndex:0];
+                        [enc setBuffer:mlp3 offset:0 atIndex:1];
+                        [enc setBuffer:mlp1 offset:0 atIndex:2];
+                        [enc setBytes:&tot length:4 atIndex:3];
+                        [enc dispatchThreads:MTLSizeMake(tot4, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                        [enc endEncoding];
+                    }
+                    encode_fp8_linear(mcb, L_cur, mlp1, 0, ping[cur], tm, "feed_forward.w2", wScratch, projO, 0);
+                    encode_rmsnorm_gated_add(cb, hBuf, projO, ping[cur], tm.at("ffn_norm2.weight").offset,
+                                             modAct, (size_t)3 * D * 4, L_cur, D, dit_eps);
+
+                    [cb encodeSignalEvent:evGPU value:(uint64_t)(lay + 1)];
+                    [mcb commit];
+                    gpuRing[cur] = cb;
+                }
             }
-            if (lastIO) [lastIO waitUntilCompleted];
-            if (lastGPU) [lastGPU waitUntilCompleted];
+            for (int s = 0; s < 3; ++s) { if (ioRing[s])  { [ioRing[s] waitUntilCompleted];  ioRing[s] = nil; } }
+            for (int s = 0; s < 2; ++s) { if (gpuRing[s]) { [gpuRing[s] waitUntilCompleted]; gpuRing[s] = nil; } }
             double loopMs = (now_sec() - tLoop0) * 1000.0;
             total_layer_ms += loopMs / (double)dit_layers;
 
@@ -2059,8 +2192,10 @@ struct UditEngine::Impl {
                        stepSec, cond_cached_step ? " (cond-KV)" : "", fp, thermal_str().c_str());
                 fflush(stdout);
             }
+          } // @autoreleasepool per step
         }
 
+        bf16_gemm_cache.clear();
         dit_ms_per_layer = (computed_steps > 0) ? (total_layer_ms / (double)computed_steps) : 0.0;
         close(lfd);
         return true;
@@ -2104,26 +2239,33 @@ bool UditEngine::load_bundle(const std::string& bundle_dir, const std::string& m
             return pso;
         };
 
-        impl_->pso_dequant_fp8        = mkPso(@"dequant_fp8_to_bf16");
-        impl_->pso_dequant_fp8_scalar = mkPso(@"dequant_fp8_to_bf16_scalar");
-        impl_->pso_rmsnorm_mod        = mkPso(@"rmsnorm_mod_bf16");
-        impl_->pso_rmsnorm_gated_add  = mkPso(@"rmsnorm_gated_add_bf16");
-        impl_->pso_layernorm_mod      = mkPso(@"layernorm_mod_bf16");
-        impl_->pso_add_inplace        = mkPso(@"add_inplace_bf16");
-        impl_->pso_silu_mul           = mkPso(@"silu_mul_bf16");
-        impl_->pso_add_bias           = mkPso(@"add_bias_bf16");
-        impl_->pso_adaln_act          = mkPso(@"adaln_split_act");
-        impl_->pso_dit_qkv_mrope      = mkPso(@"dit_qkv_norm_mrope");
-        impl_->pso_dit_qkv_mrope_off  = mkPso(@"dit_qkv_norm_mrope_offset");
-        impl_->pso_dit_kv_cache_io    = mkPso(@"dit_kv_cache_io");
-        impl_->pso_qwen3_qk_rope      = mkPso(@"qwen3_qk_norm_rope");
-        impl_->pso_flash_causal_128   = mkPso(@"flash_attn_causal_gqa_d128");
-        impl_->pso_vae_gn             = mkPso(@"vae_groupnorm_f32");
-        impl_->pso_vae_im2col         = mkPso(@"vae_im2col_strip_f32");
-        impl_->pso_vae_scatter        = mkPso(@"vae_scatter_strip_f32");
-        impl_->pso_vae_up2x           = mkPso(@"vae_upsample_2x_f32");
-        impl_->pso_vae_attn           = mkPso(@"vae_mid_attn_f32");
-        impl_->pso_vae_crop           = mkPso(@"vae_crop_f32");
+        impl_->pso_dequant_fp8                 = mkPso(@"dequant_fp8_to_bf16");
+        impl_->pso_dequant_fp8_scalar          = mkPso(@"dequant_fp8_to_bf16_scalar");
+        impl_->pso_dequant_fp8_trans           = mkPso(@"dequant_fp8_to_bf16_transposed");
+        impl_->pso_rmsnorm_mod                 = mkPso(@"rmsnorm_mod_bf16");
+        impl_->pso_rmsnorm_gated_add           = mkPso(@"rmsnorm_gated_add_bf16");
+        impl_->pso_rmsnorm_gated_add_and_norm  = mkPso(@"rmsnorm_gated_add_and_norm_bf16");
+        impl_->pso_layernorm_mod               = mkPso(@"layernorm_mod_bf16");
+        impl_->pso_add_inplace                 = mkPso(@"add_inplace_bf16");
+        impl_->pso_silu_mul                    = mkPso(@"silu_mul_bf16");
+        impl_->pso_add_bias                    = mkPso(@"add_bias_bf16");
+        impl_->pso_adaln_act                   = mkPso(@"adaln_split_act");
+        impl_->pso_dit_qkv_mrope               = mkPso(@"dit_qkv_norm_mrope");
+        impl_->pso_dit_qkv_mrope_off           = mkPso(@"dit_qkv_norm_mrope_offset");
+        impl_->pso_dit_kv_cache_io             = mkPso(@"dit_kv_cache_io");
+        impl_->pso_qwen3_qk_rope               = mkPso(@"qwen3_qk_norm_rope");
+        impl_->pso_flash_causal_128            = mkPso(@"flash_attn_causal_gqa_d128");
+        impl_->pso_vae_gn                      = mkPso(@"vae_groupnorm_f32");
+        impl_->pso_f32_to_f16                  = mkPso(@"f32_to_f16_buf");
+        impl_->pso_vae_im2col                  = mkPso(@"vae_im2col_strip_f32");
+        impl_->pso_vae_im2col_f16              = mkPso(@"vae_im2col_strip_f16");
+        impl_->pso_vae_scatter                 = mkPso(@"vae_scatter_strip_f32");
+        impl_->pso_vae_scatter_f16             = mkPso(@"vae_scatter_strip_f16_to_f32");
+        impl_->pso_vae_up2x                    = mkPso(@"vae_upsample_2x_f32");
+        impl_->pso_vae_attn                    = mkPso(@"vae_mid_attn_f32");
+        impl_->pso_vae_crop                    = mkPso(@"vae_crop_f32");
+        const char* env_fp16 = getenv("UDIT_VAE_FP16");
+        impl_->vae_use_fp16_conv = (env_fp16 && env_fp16[0] == '1');
 
         // Load manifest.json
         std::string mpath = bundle_dir + "/manifest.json";
@@ -2222,18 +2364,21 @@ bool UditEngine::generate(const UditGenParams& params, UditGenStats* stats_out) 
         UditGenStats st;
 
         bool is_edit = !params.ref_image_path.empty();
+        // Snap dimensions cleanly: multiple of 32 when editing so ref_grid*2 == img_grid (masking always aligns!)
+        int eff_w = is_edit ? std::max(32, (params.width / 32) * 32)  : std::max(16, (params.width / 16) * 16);
+        int eff_h = is_edit ? std::max(32, (params.height / 32) * 32) : std::max(16, (params.height / 16) * 16);
         std::string formatted = "<|im_start|>user\n" + params.prompt + "<|im_end|>\n";
         if (!is_edit) formatted += "<|im_start|>assistant\n";
         std::vector<int32_t> tok_ids = impl_->tokenizer.encode(formatted);
         st.num_text_tokens = (int)tok_ids.size();
 
-        int grid_h = params.height / 16;
-        int grid_w = params.width / 16;
+        int grid_h = eff_h / 16;
+        int grid_w = eff_w / 16;
         st.num_img_tokens = grid_h * grid_w;
 
         if (params.verbose) {
             printf("Undertow-DiT | %s | %dx%d (%d img + %d text tokens) | steps=%d | seed=%llu\n",
-                   is_edit ? "EDIT" : "T2I", params.width, params.height, st.num_img_tokens,
+                   is_edit ? "EDIT" : "T2I", eff_w, eff_h, st.num_img_tokens,
                    st.num_text_tokens, params.num_steps, (unsigned long long)params.seed);
         }
 

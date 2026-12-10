@@ -1,6 +1,36 @@
 import AppKit
+import ImageIO
 import SwiftUI
 import UniformTypeIdentifiers
+
+// MARK: - Lightweight Downsampled Thumbnail Cache (keeps GUI RAM tiny even with 100+ 1K renders)
+
+@MainActor
+final class ImageThumbnailCache {
+    static let shared = ImageThumbnailCache()
+    private let cache: NSCache<NSString, NSImage> = {
+        let c = NSCache<NSString, NSImage>()
+        c.countLimit = 128
+        return c
+    }()
+
+    func thumbnail(for path: String, maxPixel: Int = 112) -> NSImage? {
+        let key = "\(path)#\(maxPixel)" as NSString
+        if let hit = cache.object(forKey: key) { return hit }
+        let url = URL(fileURLWithPath: path)
+        guard let src = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
+        let opts: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxPixel,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: true
+        ]
+        guard let cg = CGImageSourceCreateThumbnailAtIndex(src, 0, opts as CFDictionary) else { return nil }
+        let img = NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
+        cache.setObject(img, forKey: key)
+        return img
+    }
+}
 
 // MARK: - Left Sidebar: Variant C Collapsible Project Threads (Matches Chat Mental Model)
 
@@ -173,7 +203,7 @@ struct ImageStudioSidebarView: View {
         let cover = th.latest
 
         return HStack(spacing: 9) {
-            if let img = NSImage(contentsOfFile: cover.imagePath) {
+            if let img = ImageThumbnailCache.shared.thumbnail(for: cover.imagePath, maxPixel: 96) {
                 Image(nsImage: img)
                     .resizable()
                     .scaledToFill()
@@ -1004,7 +1034,7 @@ struct ImageStudioCanvasView: View {
             // Contextual Edit Mode Banner
             if isEditing, let refPath = imgVM.refImagePath {
                 HStack(spacing: 8) {
-                    if let thumb = NSImage(contentsOfFile: refPath) {
+                    if let thumb = ImageThumbnailCache.shared.thumbnail(for: refPath, maxPixel: 72) {
                         Image(nsImage: thumb)
                             .resizable()
                             .scaledToFill()

@@ -266,3 +266,6 @@ nominal thermal) and Studio MLX, keeping every winner generalized and turning of
 - `Turbo bundle` (Lite res + Hotness-Split Hadamard-128, exact routing, `2.85 GiB`): **`18.59 tok/s` EN+Code / `23.81 tok/s` RU / `20.10 tok/s` Code** (+48% at same RAM).
 - `Turbo bundle + Decode-Only Turbo6` (`2.85 GiB`): **`22.82 tok/s` EN+Code (+82%!) / `29.35 tok/s` RU / `19.79 tok/s` Code** (io `11.7-19.4 ms/tok`).
 - Ultra-light `512` slots (`2.44 GiB` RAM, `Turbo bundle + Turbo6`): **`19.43 tok/s`** EN+Code.
+
+Full research notes, external sources (`lxe/inference-optimization`), calibration tables, traps caught, and
+reproduction commands live in `docs/low-ram-and-turbo-playbook.md`.

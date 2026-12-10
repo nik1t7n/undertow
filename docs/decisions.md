@@ -310,4 +310,17 @@ reproduction commands live in `docs/low-ram-and-turbo-playbook.md`.
    - Calibrated a `32 -> 3` Ridge-regression linear RGB projection matrix directly from real `Flux2 KL VAE` latents, projecting clean latent estimates `z + (1 - s) * v` after every DiT step in `~0.4 ms` with `0 MiB` extra RAM (eliminating the `+1.3 GiB` mid-loop VAE spike).
    - Built native SwiftUI **Image Studio** mode (`app/Sources/ImageStudioModel.swift`, `ImageStudioView.swift`, `ContentView.swift`, `build_app.py`) inside `/Applications/Undertow.app`: `Chat | Image` topbar switcher, drag-and-drop reference image editing, interactive Before/After split slider, live step preview + progress bar, and progressive-disclosure `DiT Inspector` with `?` `InfoTip` tooltips. Bundles `undertow_dit` + `udit_kernels.metal` directly inside `Undertow.app/Contents/Resources/`.
 
+## D14. Generalized Remote Compute Node Protocol (`tools/undertowd.py`) & Adaptive SSE Streaming
+
+**Problem:** Users often keep large `.udit` checkpoints on a desktop Mac (e.g. Mac Studio) while working from a laptop over LAN or Tailscale. Spawning ad-hoc `ssh`/`scp` commands from a GUI app is slow, fragile, cannot stream live step previews, and cannot cancel cleanly.
+
+**Decision:** Built a zero-dependency HTTP/1.1 + Server-Sent Events (SSE) compute daemon (`tools/undertowd.py`) and native client inside `Undertow.app` (`ComputeNode` picker + `AddRemoteNodeSheet` with live latency/chip probe):
+- **Live SSE step previews:** Streams `event: step` with inline `~8-17 KB` calibrated true-color preview PNGs after every DiT step.
+- **Two-stage adaptive delivery:** `event: done` embeds a crisp `~100 KB` JPEG (`sips`, `~15 ms` encode) so finished images appear in `~1 s` even over slow Wi-Fi/Tailscale, while `Undertow.app` silently downloads and swaps in the full lossless PNG from `GET /v1/jobs/{id}/image?format=png` in the background.
+- **Compressed ref uploads & instant cancel:** Reference images are resized to target resolution and JPEG-compressed (`~80 KB`) before upload; `POST /v1/jobs/{id}/cancel` terminates `undertow_dit` immediately.
+- **macOS ATS trap fixed (`app/build_app.py`):** Including `NSAllowsLocalNetworking = true` alongside `NSAllowsArbitraryLoads = true` makes Apple ATS ignore `NSAllowsArbitraryLoads` and reject Tailscale `100.64.0.0/10` HTTP traffic (`-1022`). Keeping only `NSAllowsArbitraryLoads = true` enables seamless LAN + Tailscale + WireGuard operation.
+
+Full `Undertow-DiT` silicon probes, ablations, traps, and reproduction commands live in `docs/dit-streaming-playbook.md`.
+
+
 

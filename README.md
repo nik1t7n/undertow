@@ -57,9 +57,9 @@ Tested across Apple Silicon with a **32 GiB MoE (`Qwen4-35B-A3B`)** capped under
 | **Undertow Compact** | **`2.44 GiB`** | **`19.4 tok/s`** | Ultra-low RAM + opt-in decode tail-skip |
 | **Undertow Turbo** | **`2.85 GiB`** | **`22.8 - 29.4 tok/s`** | **+82%** over baseline, `0` swapouts |
 
-> The same Metal 3 + NVMe core also runs **Qwen4-35B-A3B** directly on an **iPhone 17 Pro (`A19 Pro`)** at **`11.4 tok/s`** inside **`2.69 GiB` RAM**.
+> The same Metal 3 + NVMe core also runs **Qwen4-35B-A3B** directly on an **iPhone 17 Pro (`A19 Pro`)** at **`11.4 tok/s`** inside **`2.69 GiB` RAM**, and powers **Undertow-DiT** (`Ideogram-4.6-dev-fp8`, `16.7 GiB` dense Flow-Matching DiT) at **`11.4s` (`512px`, `2.67 GiB` RAM)** and **`33.1s` (`1024px`, `3.36 GiB` RAM)** with built-in Img2Img editing and LAN/Tailscale remote compute nodes (`undertowd`).
 
-Full ablations, perplexity curves, and rejected experiments: [docs/low-ram-and-turbo-playbook.md](docs/low-ram-and-turbo-playbook.md) and [docs/decisions.md](docs/decisions.md).
+Full ablations, perplexity curves, and rejected experiments: [docs/low-ram-and-turbo-playbook.md](docs/low-ram-and-turbo-playbook.md), [docs/dit-streaming-playbook.md](docs/dit-streaming-playbook.md), and [docs/decisions.md](docs/decisions.md).
 
 ## Quick Start
 
@@ -118,6 +118,6 @@ UNDERTOW_RAM_GOVERNOR=1 ./out/undertow_cli ~/undertow-data/model-turbo.q4mob \
 - `app/` - Native SwiftUI + AppKit desktop app, ObjC++ bridge, icon, zero-Xcode builder
 - `tools/` - Packers, KL sensitivity calibrator, Hadamard expert tiering, CLI
 - `stage0/` & `stage1/` - Apple Silicon probes, cache simulator, parity & acceptance harnesses
-- `docs/` - Engineering decision log ([decisions.md](docs/decisions.md)) & [low-ram-and-turbo-playbook.md](docs/low-ram-and-turbo-playbook.md)
+- `docs/` - Engineering decision log ([decisions.md](docs/decisions.md)), [low-ram-and-turbo-playbook.md](docs/low-ram-and-turbo-playbook.md), & [dit-streaming-playbook.md](docs/dit-streaming-playbook.md)
 
 Inspired by [lxe/inference-optimization](https://github.com/lxe/inference-optimization) and built alongside the Apple MLX ecosystem. Released under the [MIT License](LICENSE).

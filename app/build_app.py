@@ -47,8 +47,6 @@ def write_info_plist(dst: Path):
     <dict>
         <key>NSAllowsArbitraryLoads</key>
         <true/>
-        <key>NSAllowsLocalNetworking</key>
-        <true/>
     </dict>
     <key>NSPrincipalClass</key>
     <string>NSApplication</string>

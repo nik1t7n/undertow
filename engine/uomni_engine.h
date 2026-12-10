@@ -8,6 +8,7 @@
 // is resident. Plain C++ interface (no Objective-C types) so the core can build for iOS as well.
 
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -19,7 +20,8 @@ struct Options {
     uint32_t thinker_slots = 1024;  // expert cache slots, 2.53 MiB each
     uint32_t talker_slots = 512;    // expert cache slots, 0.63 MiB each
     uint32_t max_seq = 2048;        // KV capacity of Thinker and Talker (positions)
-    uint32_t c2w_chunk = 50;        // Code2Wav frames per decode call (80 ms each)
+    uint32_t c2w_first = 6;         // Code2Wav frames in the first streamed chunk (80 ms each): time to first audio
+    uint32_t c2w_chunk = 25;        // Code2Wav frames per later streamed chunk
     uint32_t c2w_left_context = 25; // frames of left context re-decoded per call
     // Talker / CodePredictor decoding. Greedy reproduces the MLX reference bit for bit in the text and is used for
     // parity checks, but a greedy Talker loops into silence and never emits codec EOS (measured, D17). Sampling
@@ -32,6 +34,9 @@ struct Options {
     uint32_t talker_top_k = 50;
     float cp_temperature = 1.0f, cp_top_p = 0.8f;
     uint32_t cp_top_k = 50;
+    uint32_t tail_skip = 0;  // decode: drop missed experts of router rank >= this (Thinker top-8 scale; 0 = off), D19
+    bool map_cold = true;  // audio encoder and Talker/CodePredictor slab as file-backed mmap, not private copies (D19)
+    bool cp_q8 = true;  // CodePredictor weights as Q8 (packed at load from BF16); false keeps BF16 (D19)
     bool verbose = true;
 };
 
@@ -39,11 +44,13 @@ struct Stats {
     double mel_ms = 0, aut_ms = 0;
     double thinker_prefill_ms = 0, thinker_decode_ms = 0;
     uint32_t prompt_tokens = 0, gen_tokens = 0;
-    double talker_prefill_ms = 0, talker_ms = 0, cp_ms = 0;
+    double talker_prefill_ms = 0, frame_ms = 0;  // frame_ms: Talker + CodePredictor, one GPU command buffer per frame
+    double first_audio_ms = 0;                    // call start (question received) -> first audio chunk ready
     uint32_t frames = 0;
     double code2wav_ms = 0;
-    uint64_t thinker_hits = 0, thinker_misses = 0, talker_hits = 0, talker_misses = 0;
+    uint64_t thinker_hits = 0, thinker_misses = 0, talker_hits = 0, talker_misses = 0, thinker_skipped = 0;
     double peak_footprint_mib = 0;
+    double mapped_resident_mib = 0;  // file-backed weight pages in RAM at the end of the call (not in the footprint)
 };
 
 struct Reply {
@@ -67,9 +74,15 @@ public:
 
     bool load(const std::string& bundle_dir, const Options& opt, std::string& err);
 
-    // Whole pipeline. speaker: "ethan" | "chelsie" | "aiden". Greedy decoding everywhere (temperature 0).
+    // Whole pipeline, streamed: the Talker starts after the first answer token and runs interleaved with the
+    // Thinker; 24 kHz audio goes to `sink` chunk by chunk as Code2Wav finishes it (and into out.wav).
+    // speaker: "ethan" | "chelsie" | "aiden".
+    // text_sink gets the whole answer text once, as soon as the Thinker finishes (long before the audio ends).
+    using AudioSink = std::function<void(const float* pcm, size_t n)>;
+    using TextSink = std::function<void(const std::string& text)>;
     bool speech_to_speech(const std::vector<float>& wav16k, const std::string& speaker, uint32_t max_tokens,
-                          uint32_t max_frames, Reply& out, std::string& err);
+                          uint32_t max_frames, Reply& out, std::string& err, const AudioSink& sink = {},
+                          const TextSink& text_sink = {});
 
     // ---- Node-level API (used by the parity harness and by streaming front-ends) ----
     std::vector<float> mel(const std::vector<float>& wav16k, uint32_t& T_mel);              // [128, T_mel]
@@ -80,6 +93,8 @@ public:
     // Thinker: reset KV, then one position at a time. logits [vocab] and hidden [2048] are optional outputs.
     void thinker_reset();
     void thinker_step(const float* emb, float* logits, float* accept_hidden);
+    // n positions at once (layer-major prefill); accept_hidden_rows [n, 2048], logits of the last row.
+    void thinker_prefill(const float* emb, uint32_t n, float* logits, float* accept_hidden_rows);
     uint32_t thinker_vocab() const;
     uint32_t talker_vocab() const;
     int32_t audio_token_id() const;
@@ -106,6 +121,9 @@ public:
 private:
     struct Impl;
     Impl* impl_;
+    bool talker_prefix(const std::vector<int32_t>& ids, uint32_t prompt_len, const std::vector<float>& hidden,
+                       const std::vector<float>& embeds, const std::string& speaker, std::vector<float>& talker_in,
+                       uint32_t& asst_start, std::string& err);
 };
 
 double footprint_mib();

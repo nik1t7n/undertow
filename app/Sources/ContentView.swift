@@ -4,6 +4,7 @@ import SwiftUI
 struct ContentView: View {
     @ObservedObject var vm: UndertowViewModel
     @StateObject private var imgVM = ImageStudioViewModel()
+    @StateObject private var voiceVM = VoiceChatViewModel()
     @Environment(\.colorScheme) private var colorScheme
     @StateObject private var tooltips = TooltipController()
 
@@ -33,19 +34,19 @@ struct ContentView: View {
                     if workspaceMode == .chat {
                         sidebarView
                             .transition(.move(edge: .leading).combined(with: .opacity))
-                    } else {
+                    } else if workspaceMode == .image {
                         ImageStudioSidebarView(imgVM: imgVM, sidebarOpen: $vm.sidebarOpen)
                             .transition(.move(edge: .leading).combined(with: .opacity))
                     }
                 }
 
-                if workspaceMode == .chat {
-                    mainCanvas
-                } else {
-                    imageMainCanvas
+                switch workspaceMode {
+                case .chat: mainCanvas
+                case .image: imageMainCanvas
+                case .voice: voiceMainCanvas
                 }
 
-                if vm.inspectorOpen {
+                if vm.inspectorOpen && workspaceMode != .voice {
                     if workspaceMode == .chat {
                         InspectorView(vm: vm)
                             .transition(.move(edge: .trailing).combined(with: .opacity))
@@ -64,6 +65,10 @@ struct ContentView: View {
         .coordinateSpace(name: "windowSpace")
         .environmentObject(tooltips)
         .onKeyPress(.escape) {
+            if workspaceMode == .voice && voiceVM.phase != .idle {
+                voiceVM.interrupt()
+                return .handled
+            }
             if workspaceMode == .image && imgVM.isGenerating {
                 imgVM.stopGeneration()
                 return .handled
@@ -386,9 +391,10 @@ struct ContentView: View {
                         workspaceMode = mode
                     }
                     if mode == .image { imgVM.refreshBundles() }
+                    if mode != .voice { voiceVM.interrupt() }
                 } label: {
                     HStack(spacing: 5) {
-                        Image(systemName: mode == .chat ? "bubble.left.and.bubble.right" : "wand.and.stars")
+                        Image(systemName: mode.symbol)
                             .font(.system(size: 10.5, weight: .semibold))
                         Text(mode.rawValue)
                             .font(.system(size: 11.5, weight: active ? .semibold : .medium))
@@ -408,6 +414,35 @@ struct ContentView: View {
         .padding(2.5)
         .background(Capsule().fill(pal.subtle))
         .overlay(Capsule().stroke(pal.hairline, lineWidth: 0.6))
+    }
+
+    private var voiceMainCanvas: some View {
+        ZStack(alignment: .top) {
+            VoiceStudioView(voiceVM: voiceVM, imgVM: imgVM)
+
+            HStack(spacing: 8) {
+                Spacer().frame(width: 70)  // Voice has no sidebar: always clear the window buttons
+                workspaceModeSwitcher
+                Spacer()
+                MacIconButton(systemName: vm.settings.theme.icon, tooltip: "Theme: \(vm.settings.theme.rawValue.capitalized) (⌘⇧L)") {
+                    vm.settings.theme = vm.settings.theme.next
+                    vm.saveSettings()
+                }
+            }
+            .padding(.horizontal, 14)
+            .frame(height: 52)
+            .background {
+                ZStack {
+                    VisualEffectView(material: .headerView, blendingMode: .withinWindow, isDark: pal.isDark)
+                    pal.headerBg
+                }
+            }
+            .overlay(alignment: .bottom) {
+                Rectangle().fill(pal.hairline).frame(height: 0.5)
+            }
+            .zIndex(15)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
     private var imageMainCanvas: some View {

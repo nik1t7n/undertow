@@ -12,7 +12,13 @@ Usage:
     --host 0.0.0.0 --port 7842 \
     --models-dir ~/undertow-data \
     --bin ./out/undertow_dit \
-    --shader ./engine/udit_kernels.metal
+    --shader ./engine/udit_kernels.metal \
+    --omni-bin ./undertow_omni --omni-bundle /path/bundle.uomni   # optional: voice chat (Qwen3-Omni)
+
+Voice: POST /v1/voice/chat {"wav_b64": question audio (WAV, m4a/AAC, CAF, AIFF, FLAC or MP3), "speaker"?, "max_tokens"?}
+streams SSE events: job, status, text (answer text, as soon as the model has written it), audio (base64 int16 LE
+PCM, 24 kHz mono, played as it arrives), done (timings) or error. The Omni engine runs as one warm `--serve`
+process started on the first voice request and stopped after --omni-idle-sec without requests.
 """
 from __future__ import annotations
 
@@ -93,6 +99,10 @@ class NodeState:
         self.active_procs: dict[str, subprocess.Popen] = {}
         self.completed_jobs: OrderedDict[str, dict] = OrderedDict()
         self.max_kept_jobs = 24
+        self.omni: OmniWorker | None = None
+        if args.omni_bin and args.omni_bundle:
+            self.omni = OmniWorker(Path(args.omni_bin).expanduser().resolve(), Path(args.omni_bundle).expanduser().resolve(),
+                                   args.omni_args.split(), args.omni_idle_sec)
 
     def discover_models(self) -> list[dict]:
         seen: set[str] = set()
@@ -144,6 +154,97 @@ class NodeState:
             proc.terminate()
             return True
         return False
+
+
+def audio_suffix(data: bytes) -> str:
+    """File extension from the container magic, so AVFoundation picks the right parser (the app sends AAC/m4a)."""
+    if data[:4] == b"RIFF":
+        return ".wav"
+    if data[4:8] == b"ftyp":
+        return ".m4a"
+    if data[:4] == b"caff":
+        return ".caf"
+    if data[:4] in (b"FORM",):
+        return ".aiff"
+    if data[:4] == b"fLaC":
+        return ".flac"
+    if data[:3] == b"ID3" or (len(data) > 1 and data[0] == 0xFF and (data[1] & 0xE0) == 0xE0):
+        return ".mp3"
+    return ".wav"
+
+
+class OmniWorker:
+    """One warm `undertow_omni --serve` process: loaded on first use, stopped after idle_sec without requests."""
+
+    def __init__(self, bin_path: Path, bundle: Path, extra: list[str], idle_sec: float):
+        self.bin_path, self.bundle, self.extra, self.idle_sec = bin_path, bundle, extra, idle_sec
+        self.lock = threading.Lock()  # one answer at a time: the engine streams one conversation turn
+        self.proc: subprocess.Popen | None = None
+        self.last_used = time.time()
+        threading.Thread(target=self._reaper, daemon=True).start()
+
+    @property
+    def available(self) -> bool:
+        return self.bin_path.is_file() and (self.bundle / "manifest.json").is_file()
+
+    def _reaper(self):
+        while True:
+            time.sleep(15)
+            if self.lock.acquire(blocking=False):
+                try:
+                    if self.proc and self.proc.poll() is None and time.time() - self.last_used > self.idle_sec:
+                        self.proc.terminate()
+                        self.proc = None
+                finally:
+                    self.lock.release()
+
+    def _start(self) -> str | None:
+        cmd = [str(self.bin_path), str(self.bundle), "--serve", *self.extra]
+        self.proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                     text=True, bufsize=1, cwd=str(self.bin_path.parent))
+        for ev in self._events():
+            if ev.get("t") == "ready":
+                return None
+            if ev.get("t") == "error":
+                return ev.get("message", "engine failed to load")
+        return "engine exited during load"
+
+    def _events(self):
+        assert self.proc and self.proc.stdout
+        for line in self.proc.stdout:
+            if line.startswith("@@UOMNI "):
+                try:
+                    yield json.loads(line[8:])
+                except Exception:
+                    continue
+
+    def ask(self, wav_path: Path, req: dict, on_status):
+        """Yields engine events for one question (caller holds no lock; this method takes it)."""
+        with self.lock:
+            if not self.proc or self.proc.poll() is not None:
+                on_status("loading")
+                err = self._start()
+                if err:
+                    yield {"t": "error", "message": err}
+                    return
+            rid = uuid.uuid4().hex[:12]
+            line = {"id": rid, "wav": str(wav_path)}
+            for k in ("speaker", "max_tokens", "max_frames"):
+                if k in req:
+                    line[k] = req[k]
+            assert self.proc and self.proc.stdin
+            self.proc.stdin.write(json.dumps(line) + "\n")
+            self.proc.stdin.flush()
+            for ev in self._events():
+                if ev.get("id") not in (None, rid):
+                    continue
+                yield ev
+                if ev.get("t") in ("done", "error"):
+                    break
+            else:
+                yield {"t": "error", "message": "engine stopped"}
+                self.proc = None
+            self.last_used = time.time()
 
 
 def make_fast_jpeg(png_path: Path, jpg_path: Path, quality: int = 88) -> bool:
@@ -224,7 +325,9 @@ class UndertowHandler(http.server.BaseHTTPRequestHandler):
                 "ram_gib": self.state.ram_gib,
                 "uptime_sec": round(time.time() - self.state.started_at, 1),
                 "active_jobs": active,
-                "capabilities": {"dit": self.state.bin_path.is_file()},
+                "capabilities": {"dit": self.state.bin_path.is_file(),
+                                 "voice": bool(self.state.omni and self.state.omni.available)},
+                "voice_model": "Qwen3-Omni 30B-A3B" if self.state.omni and self.state.omni.available else "",
             })
             return
 
@@ -276,7 +379,67 @@ class UndertowHandler(http.server.BaseHTTPRequestHandler):
             self._handle_image_generate()
             return
 
+        if path == "/v1/voice/chat":
+            self._handle_voice_chat()
+            return
+
         self._send_json(404, {"error": "Not found"})
+
+    def _handle_voice_chat(self):
+        omni = self.state.omni
+        if not omni or not omni.available:
+            self._send_json(404, {"error": "Voice is not configured on this node"})
+            return
+        req = self._read_json()
+        if not req or not req.get("wav_b64"):
+            self._send_json(400, {"error": "wav_b64 is required"})
+            return
+        job_id = uuid.uuid4().hex[:16]
+        job_dir = self.state.work_root / f"voice-{job_id}"
+        job_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            audio = base64.b64decode(req["wav_b64"])
+            wav_path = job_dir / f"question{audio_suffix(audio)}"
+            wav_path.write_bytes(audio)
+        except Exception:
+            shutil.rmtree(job_dir, ignore_errors=True)
+            self._send_json(400, {"error": "Invalid base64 wav_b64"})
+            return
+        opts = {k: req[k] for k in ("speaker", "max_tokens", "max_frames") if k in req}
+
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Transfer-Encoding", "chunked")
+        self.send_header("X-Accel-Buffering", "no")
+        self.end_headers()
+        client_gone = False
+
+        def send(event: str, data: dict):
+            nonlocal client_gone
+            if client_gone:
+                return
+            try:
+                self._write_sse(event, data)
+            except (BrokenPipeError, ConnectionResetError):
+                client_gone = True  # the engine finishes the answer; its events are dropped
+
+        try:
+            send("job", {"job_id": job_id, "node_name": self.state.node_name, "model_name": "Qwen3-Omni 30B-A3B"})
+            for ev in omni.ask(wav_path, opts, lambda ph: send("status", {"phase": ph})):
+                t = ev.get("t")
+                if t == "text":
+                    send("text", {"text": ev.get("text", "")})
+                elif t == "audio":
+                    send("audio", {"pcm_b64": ev.get("pcm", ""), "sr": ev.get("sr", 24000), "at_ms": ev.get("at_ms", 0)})
+                elif t == "done":
+                    send("done", {k: v for k, v in ev.items() if k not in ("t", "id")})
+                elif t == "error":
+                    send("error", {"message": ev.get("message", "voice engine error")})
+            if not client_gone:
+                self._end_chunked()
+        finally:
+            shutil.rmtree(job_dir, ignore_errors=True)
 
     def _handle_image_generate(self):
         req = self._read_json()
@@ -433,6 +596,10 @@ def main():
     ap.add_argument("--bin", default="./out/undertow_dit", help="Path to undertow_dit binary")
     ap.add_argument("--shader", default="./engine/udit_kernels.metal", help="Path to udit_kernels.metal")
     ap.add_argument("--token", default="", help="Optional Bearer token for authentication")
+    ap.add_argument("--omni-bin", default="", help="Path to undertow_omni (enables /v1/voice/chat)")
+    ap.add_argument("--omni-bundle", default="", help="Path to the .uomni bundle")
+    ap.add_argument("--omni-args", default="", help="Extra undertow_omni options, e.g. '--thinker-slots 6144'")
+    ap.add_argument("--omni-idle-sec", type=float, default=600, help="Stop the voice engine after this idle time")
     args = ap.parse_args()
 
     if not args.models_dir:
@@ -442,6 +609,8 @@ def main():
     models = state.discover_models()
     print(f"undertowd listening on http://{args.host}:{args.port} | node={state.node_name} ({state.chip}, {state.ram_gib:.0f} GiB)", flush=True)
     print(f"  bin={state.bin_path} | models={len(models)}: {[m['id'] for m in models]}", flush=True)
+    if state.omni:
+        print(f"  voice: {state.omni.bundle} ({'ready' if state.omni.available else 'MISSING'})", flush=True)
 
     handler_cls = type("BoundUndertowHandler", (UndertowHandler,), {"state": state})
     server = http.server.ThreadingHTTPServer((args.host, args.port), handler_cls)

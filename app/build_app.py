@@ -48,6 +48,8 @@ def write_info_plist(dst: Path):
         <key>NSAllowsArbitraryLoads</key>
         <true/>
     </dict>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>Undertow listens to your question in Voice mode and sends it to your own Mac for an answer.</string>
     <key>NSPrincipalClass</key>
     <string>NSApplication</string>
 </dict>
@@ -116,6 +118,7 @@ def main():
         "-framework", "SwiftUI",
         "-framework", "Vision",
         "-framework", "CoreImage",
+        "-framework", "AVFoundation",
     ]
     run(cmd)
 

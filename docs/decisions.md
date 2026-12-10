@@ -544,3 +544,77 @@ of 9.9. The Nanbeige/Ouro engine was CLI-only; the app ran only the MoE engine.
 Later list: prefill chunks above 8 (prompt reading is 200 tok/s on the M5, a 3K-token attachment takes ~15 s);
 drop the oldest turns when a chat outgrows the context window (now a clear error); an OpenAI-style endpoint in
 undertowd; a persistent multi-layer kernel for the Ultra.
+
+## D19. Undertow-Omni Stages 2-5: faster than MLX on the Studio, a laptop memory budget, voice mode in Undertow.app
+
+Goal (Nikita, 2026-12-10, plan https://claude.ai/artifact/PYnkb5afhKJfAXK3L1BMGq): Stage 2 remove the stops (decode
+80+ tok/s, audio frame <= 10 ms, prefill <= 2 ms/token, faster than MLX); Stage 3 live stream, first audio <= 0.5 s;
+Stage 4 laptop budget on the Studio (<= 3.5 GiB, Thinker 15+ tok/s, voice faster than realtime); Stage 5 voice mode in
+the app, computed on the Studio through the same node as the images. Everything measured on the Studio M3 Ultra, whose
+GPU is shared with other services (~95% utilisation from them), so every speed figure is the best of `--repeat` runs.
+MLX baseline (`tools/uomni_mlx_bench.py`, mlx-community 4-bit, same questions): EN prefill 1.67 ms/token, decode
+80 tok/s, frame 32.2 ms; long question (14 s) prefill 0.95 ms/token, decode 66 tok/s, frame 39.6 ms.
+
+What changed and why (each measured on EN/RU/long before it stayed):
+- Residency set. Repeated runs slowed prefill from 2.3 to 5.3 ms/token: Metal evicts residency of buffers no recent
+  command buffer named, and the first command buffer that names them pays to restore it. One `MTLResidencySet` holding
+  every weight and pool buffer, attached to every queue, makes it stable at ~1.95 ms/token.
+- Per-stage command queues (Thinker, Talker+CodePredictor, Code2Wav). A wait on one stage no longer includes another
+  stage's work, so the Talker frame runs concurrently with Thinker decode and the timings are attributable.
+- Pipelined frame loop: frame f+1 is encoded on the CPU while frame f runs on the GPU. Before it the frame wall time was
+  GPU time plus ~3 ms of encoding.
+- Decode attention: q/k norm, RoPE, KV write and attention fused into one kernel (`tk_rope_attn`).
+- CodePredictor: fused rmsnorm+qkv / gate+up+silu kernels reading straight from device memory (the first version staged
+  x in threadgroup memory and capped occupancy: 7.9 -> 5.3 ms per frame), then Q8 weights packed at load from BF16
+  (`cp_q8`, default on): teacher-forced c1..c15 agreement 96.11% vs 98.14% for BF16, ASR transcripts unchanged; the
+  sampled pick and the next embedding are fused into `tk_pick_token`.
+- File-backed slabs (`map_cold`, default on): the audio encoder, Talker and Code2Wav weights are mmap'ed and wrapped
+  with `newBufferWithBytesNoCopy`, so they count as reclaimable file cache, not as process footprint. They stay out of
+  the residency set; `mincore` reports how much of them is in RAM.
+- Decode tail skip (`--tail-skip N`, default off): a missed expert of router rank >= N is not read, its weight is set to
+  0 without renormalising (the router weights of the kept experts are unchanged). Only for the laptop budget.
+- Serve mode (`undertow_omni --serve`): the model stays loaded, one JSON request per stdin line, events (`text`, 24 kHz
+  int16 `audio` chunks, `done` with timings) as `@@UOMNI` stdout lines. `speech_to_speech` gained a text sink that gets
+  the answer text as soon as the Thinker finishes.
+- undertowd `POST /v1/voice/chat` (`--omni-bin/--omni-bundle/--omni-args/--omni-idle-sec`): one warm serve process,
+  started on the first voice request and stopped after 10 idle minutes, one answer at a time; SSE events job, status,
+  text, audio, done, error. `/v1/health` reports `capabilities.voice`. The upload's container is detected from its
+  magic bytes (WAV, m4a, CAF, AIFF, FLAC, MP3).
+- Undertow.app Voice mode (`app/Sources/VoiceChat.swift`): a third workspace next to Chat and Image. The mic records
+  16 kHz mono AAC, the answer chunks are scheduled on an `AVAudioPlayerNode` as they arrive, the voice node is the first
+  connected remote Mac whose health reports voice, one kept-alive URLSession. AAC instead of WAV because the laptop
+  reaches the Studio over Tailscale at 141-220 ms RTT: the 130 KB base64 WAV upload alone took several round trips
+  (first sound in the app 1.65 s warm with WAV, 1.31 s with AAC, server-side first audio 0.35-0.65 s of that).
+
+Results, full config (6144 Thinker / 2560 Talker slots):
+
+| metric | ours | MLX | target |
+|---|---|---|---|
+| prefill, EN question | 1.87-1.92 ms/token | 1.67 | <= 2 |
+| prefill, long question | 0.87 ms/token | 0.95 | |
+| Thinker decode | 113-119 tok/s alone, ~97 with frames running, 80.5 on the long answer | 80 / 66 | 80+ |
+| audio frame (critical path) | 5.8-6.4 ms | 32.2 / 39.6 | <= 10 |
+| first audio | 0.32-0.36 s EN/RU, 0.44-0.55 s long | | <= 0.5 |
+| whole answer | 6.8-7.1x realtime (113 s of audio in 18 s) | | |
+
+Quality: free greedy text identical to MLX (107/107 tokens), Code2Wav cos 0.99975, ASR (Qwen3-Omni in MLX) transcribes
+the EN and RU answers word for word as the Thinker text.
+
+Laptop budget on the Studio (512/256 slots, tail skip 6, max-seq 1024): peak footprint 3468 MiB (target 3.5 GiB met)
+plus 1.79 GiB of file-backed weights the OS can drop; frames 32 ms, faster than realtime in steady state. Not met:
+Thinker 7.0 tok/s (target 15) and first audio ~3.9 s, because exact prefill reads nearly every expert (30 ms/token).
+Measured on the way: 768 slots 8.3 tok/s at 4.07 GiB, 640 slots 7.7 tok/s at 3.75 GiB. Physics for the M5 (estimate):
+111 GB/s memory, 6.4-7.0 GB/s SSD, an all-hit ceiling of ~67 tok/s at 1.65 GB read per token; the gap is SSD misses.
+
+Rejected, measured:
+- Fused Q4 multi-matvec for decode (q/k/v in one kernel, router+shared expert in one): slower than separate kernels in
+  every variant of the UOMNI_FUSE ablation; separate kernels keep more threadgroups in flight. Reverted.
+- Replacing MPS GEMM in the audio encoder and Code2Wav with our own kernel to save memory: the +479 MiB after the audio
+  encoder turned out to be the fixed cost of the first GPU dispatch in any process (~320 MiB on the M3 Ultra, isolated
+  test) plus temporaries, not MPS (MPS adds ~350 MiB only when used, and our kernel was slower). Reverted.
+- Splitting each expert read into several smaller IO requests to overlap them: worse than one read per expert. Reverted.
+
+Later list: Thinker 15 tok/s at the laptop budget (prefetch next-layer experts across layers, Hadamard Q2/Q3 cold experts
+for -37% bytes, warm-start hot-expert profile, hotness-aware eviction); first audio on the laptop budget (approximate
+prefill); voice in undertowd on the main port 7842 (the test node runs on 7843); voice on the laptop's own engine in the
+app; conversation memory across voice turns; a push-to-talk hotkey outside the app.

@@ -11,6 +11,7 @@
 #include "uomni_engine.h"
 #include "q4mob_tokenizer.h"
 #include <fcntl.h>
+#include <sys/mman.h>
 #include <unistd.h>
 #include <mach/mach.h>
 #include <algorithm>
@@ -63,6 +64,50 @@ struct Ctx {
     id<MTLDevice> dev = nil;
     id<MTLCommandQueue> q = nil;
     id<MTLLibrary> lib = nil;
+    // Every engine allocation lives in one residency set attached to the queue. Without it, buffers a phase did
+    // not touch for a while (the 16 GiB expert pool during a long Talker run) lose GPU residency and each later
+    // command buffer that names them pays to restore it: measured +5 ms per prefill layer, 2.3 -> 5.3 ms/token (D19).
+    id<MTLResidencySet> rs = nil;
+    bool rs_dirty = false;
+    std::vector<std::pair<void*, size_t>> maps;  // file-backed slabs: their RAM is counted by mincore, not phys_footprint
+    double mapped_resident_mib() const {
+        size_t pg = (size_t)getpagesize(), n = 0;
+        for (auto& [p, len] : maps) {
+            std::vector<char> v(len / pg);
+            if (mincore(p, len, v.data()) == 0)
+                for (char x : v) n += (x & MINCORE_INCORE) ? 1 : 0;
+        }
+        return n * (double)pg / (1024.0 * 1024.0);
+    }
+    // One queue per stage (Thinker, Talker + CodePredictor, Code2Wav): their command buffers run concurrently on the
+    // GPU and a wait on one stage never includes another stage's work (D19).
+    std::vector<id<MTLCommandQueue>> queues;
+    id<MTLCommandQueue> queue() {
+        id<MTLCommandQueue> nq = [dev newCommandQueue];
+        if (rs) [nq addResidencySet:rs];
+        queues.push_back(nq);
+        return nq;
+    }
+    id<MTLBuffer> buf(size_t n, MTLResourceOptions o) {
+        id<MTLBuffer> b = [dev newBufferWithLength:std::max<size_t>(n, 16) options:o];
+        if (!b) return nil;
+        if (!rs) {
+            MTLResidencySetDescriptor* d = [MTLResidencySetDescriptor new];
+            d.label = @"uomni";
+            NSError* e = nil;
+            rs = [dev newResidencySetWithDescriptor:d error:&e];
+            if (rs) {
+                [q addResidencySet:rs];
+                for (id<MTLCommandQueue> x : queues) [x addResidencySet:rs];
+            }
+        }
+        if (rs) { [rs addAllocation:b]; rs_dirty = true; }
+        return b;
+    }
+    void drop(id<MTLBuffer> b) { if (rs && b) { [rs removeAllocation:b]; rs_dirty = true; } }
+    void sync_residency() {
+        if (rs && rs_dirty) { [rs commit]; [rs requestResidency]; rs_dirty = false; }
+    }
     id<MTLComputePipelineState> pso(const char* fn) {
         id<MTLFunction> f = [lib newFunctionWithName:@(fn)];
         if (!f) { fprintf(stderr, "uomni: missing kernel %s\n", fn); exit(1); }
@@ -73,7 +118,11 @@ struct Ctx {
     }
 };
 
-bool load_slab(Ctx& c, const std::string& dir, NSDictionary* slabs, const char* name, Slab& out, std::string& err) {
+// mapped: the file is mmap'd and wrapped zero-copy, its pages stay file-backed and clean, so the OS keeps them while
+// RAM is free and drops them under pressure (re-read from SSD on next use) instead of the engine holding a private
+// copy. Used for weights that run rarely (the audio encoder once per question) or are only read at load (D19).
+bool load_slab(Ctx& c, const std::string& dir, NSDictionary* slabs, const char* name, Slab& out, std::string& err,
+               bool mapped = false) {
     NSDictionary* s = slabs[@(name)];
     if (!s) { err = std::string("manifest has no slab ") + name; return false; }
     for (NSString* k in s[@"tensors"]) {
@@ -89,7 +138,18 @@ bool load_slab(Ctx& c, const std::string& dir, NSDictionary* slabs, const char* 
     int fd = open(path.c_str(), O_RDONLY);
     if (fd < 0) { err = "cannot open " + path; return false; }
     off_t size = lseek(fd, 0, SEEK_END);
-    out.buf = [c.dev newBufferWithLength:(size_t)size options:MTLResourceStorageModeShared];
+    if (mapped) {
+        size_t pg = (size_t)getpagesize(), len = ((size_t)size + pg - 1) / pg * pg;
+        void* p = mmap(nullptr, len, PROT_READ, MAP_SHARED, fd, 0);
+        close(fd);
+        if (p == MAP_FAILED) { err = "mmap failed " + path; return false; }
+        c.maps.push_back({p, len});
+        out.buf = [c.dev newBufferWithBytesNoCopy:p length:len options:MTLResourceStorageModeShared
+                                      deallocator:^(void* q, NSUInteger n) { munmap(q, n); }];
+        if (!out.buf) { err = "cannot wrap " + path; return false; }
+        return true;
+    }
+    out.buf = c.buf((size_t)size, MTLResourceStorageModeShared);
     size_t done = 0;
     while (done < (size_t)size) {
         ssize_t r = pread(fd, (char*)out.buf.contents + done, std::min<size_t>(64u << 20, size - done), (off_t)done);
@@ -110,29 +170,6 @@ void dequant_q4_row(const uint32_t* w, const uint16_t* s, const uint16_t* b, uin
             for (uint32_t j = 0; j < 8; ++j) out[g * 64 + c * 8 + j] = float((u >> (4 * j)) & 0xFu) * sc + bi;
         }
     }
-}
-
-// HF logits-processor order: repetition penalty and suppression are applied by the caller, then temperature,
-// top-k, top-p (smallest set reaching p), renormalize, draw.
-int32_t sample(const float* logits, size_t n, float temperature, uint32_t top_k, float top_p, std::mt19937_64& rng) {
-    std::vector<std::pair<float, int32_t>> v;
-    v.reserve(n);
-    for (size_t i = 0; i < n; ++i)
-        if (std::isfinite(logits[i])) v.push_back({logits[i] / temperature, (int32_t)i});
-    size_t k = top_k ? std::min<size_t>(top_k, v.size()) : v.size();
-    std::partial_sort(v.begin(), v.begin() + k, v.end(), [](auto& a, auto& b) { return a.first > b.first; });
-    v.resize(k);
-    double mx = v[0].first, z = 0;
-    std::vector<double> p(k);
-    for (size_t i = 0; i < k; ++i) z += p[i] = std::exp(v[i].first - mx);
-    double cum = 0;
-    size_t keep = k;
-    for (size_t i = 0; i < k; ++i) {
-        cum += p[i] / z;
-        if (cum >= top_p) { keep = i + 1; break; }
-    }
-    std::discrete_distribution<size_t> d(p.begin(), p.begin() + keep);
-    return v[d(rng)].second;
 }
 
 int32_t argmax(const float* x, size_t n) {
@@ -565,13 +602,43 @@ struct AuTEngine {
 };
 
 
+// Mirrors GemmP in uomni_kernels.metal
+struct GemmParams {
+    uint32_t M, K, N, grouped, x_div;
+    uint64_t stride;
+    uint32_t wo, so, bo;
+};
+// Mirrors PickP in uomni_kernels.metal
+struct PickParams {
+    uint32_t V, N;
+    int32_t eos;
+    uint32_t suppress_from, greedy;
+    float temp;
+    uint32_t top_k;
+    float top_p, rep;
+    uint32_t use_counts, seed, counter, out_index;
+};
+
 struct CodePredictorEngine {
     id<MTLDevice> dev = nil;
     id<MTLCommandQueue> cmdQ = nil;
     id<MTLBuffer> slab = nil;
     std::unordered_map<std::string, Tensor> tensors;
 
-    id<MTLComputePipelineState> pRMS, pMatvec, pQKRopeKV, pAttn, pAdd, pSiluMul, pArgmax, pEmbedAcc;
+    id<MTLComputePipelineState> pRMS, pMatvec, pQKRopeKV, pAttn, pAdd, pSiluMul, pArgmax, pEmbedAcc, pRmsQKV, pRmsGateUp, pMV,
+        pAttnRows;
+    struct LW { size_t in_norm, post_norm, q_norm, k_norm, q, k, v, o, gate, up, down; };
+    LW lw[5];
+    size_t head[15], emb[15], final_norm = 0;
+    // Q8 copies (D19): qkv stacked [4096,1024], o, gate|up stacked [6144,1024], down, 15 heads. {weights, scales}.
+    bool q8 = false;
+    id<MTLBuffer> bQ8 = nil;
+    id<MTLComputePipelineState> pMVq8, pGateUpQ8, pRopeAttn;
+    struct Q8M { size_t w, s; };
+    struct Q8L { Q8M qkv, o, gu, down; };
+    Q8L ql[5];
+    Q8M qhead[15];
+    id<MTLBuffer> bQKV = nil;  // q | k | v outputs of the stacked Q8 projection
 
     // Tiny reusable scratch & 16-pos KV cache (all < 2 MiB total!)
     id<MTLBuffer> bX, bNorm, bQ, bK, bV, bO, bGate, bUp, bLogits, bOutCodes, bSumEmb;
@@ -583,7 +650,63 @@ struct CodePredictorEngine {
         return it->second;
     }
 
-    bool init(Ctx& c, const Slab& s) {
+    // BF16 [rows, K] matrices (stacked in order) -> int8 + half scale per 32 inputs, symmetric round-to-nearest.
+    Q8M pack_q8(std::vector<size_t> offs, std::vector<uint32_t> rows, uint32_t K, uint8_t* base, size_t& at) {
+        uint32_t M = 0;
+        for (auto r : rows) M += r;
+        Q8M m;
+        m.w = at;
+        at = (at + (size_t)M * K + 255) & ~(size_t)255;
+        m.s = at;
+        at = (at + (size_t)M * (K / 32) * 2 + 255) & ~(size_t)255;
+        if (!base) return m;
+        std::vector<std::pair<const uint16_t*, uint32_t>> src;  // per output row: BF16 row pointer
+        const uint8_t* sb = (const uint8_t*)slab.contents;
+        int8_t* W = (int8_t*)(base + m.w);
+        __fp16* S = (__fp16*)(base + m.s);
+        std::vector<const uint16_t*> rowp;
+        rowp.reserve(M);
+        for (size_t j = 0; j < offs.size(); ++j)
+            for (uint32_t r = 0; r < rows[j]; ++r) rowp.push_back((const uint16_t*)(sb + offs[j]) + (size_t)r * K);
+        dispatch_apply(M, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t r) {
+            const uint16_t* in = rowp[r];
+            for (uint32_t g = 0; g < K / 32; ++g) {
+                float v[32], mx = 0;
+                for (int i = 0; i < 32; ++i) {
+                    uint32_t u = (uint32_t)in[g * 32 + i] << 16;
+                    memcpy(&v[i], &u, 4);
+                    mx = std::max(mx, std::fabs(v[i]));
+                }
+                __fp16 sc = (__fp16)(mx / 127.0f);
+                float scf = (float)sc;
+                float inv = scf > 0 ? 1.0f / scf : 0.0f;
+                S[r * (K / 32) + g] = sc;
+                for (int i = 0; i < 32; ++i)
+                    W[r * K + g * 32 + i] = (int8_t)std::max(-127.0f, std::min(127.0f, std::nearbyint(v[i] * inv)));
+            }
+        });
+        return m;
+    }
+
+    void build_q8(Ctx& c) {
+        for (int pass = 0; pass < 2; ++pass) {
+            uint8_t* base = pass ? (uint8_t*)bQ8.contents : nullptr;
+            size_t at = 0;
+            for (int l = 0; l < 5; ++l) {
+                const LW& w = lw[l];
+                ql[l].qkv = pack_q8({w.q, w.k, w.v}, {2048, 1024, 1024}, 1024, base, at);
+                ql[l].o = pack_q8({w.o}, {1024}, 2048, base, at);
+                ql[l].gu = pack_q8({w.gate, w.up}, {3072, 3072}, 1024, base, at);
+                ql[l].down = pack_q8({w.down}, {1024}, 3072, base, at);
+            }
+            for (int i = 0; i < 15; ++i) qhead[i] = pack_q8({head[i]}, {2048}, 1024, base, at);
+            if (!pass) bQ8 = c.buf(at, MTLResourceStorageModeShared);
+        }
+        bQKV = c.buf(4096 * 4, MTLResourceStorageModePrivate);
+        c.sync_residency();
+    }
+
+    bool init(Ctx& c, const Slab& s, bool use_q8) {
         dev = c.dev; cmdQ = c.q; slab = s.buf; tensors = s.tensors;
         pRMS      = c.pso("cp_rmsnorm_f32");
         pMatvec   = c.pso("cp_bf16_matvec_f32");
@@ -593,6 +716,31 @@ struct CodePredictorEngine {
         pSiluMul  = c.pso("cp_silu_mul_f32");
         pArgmax   = c.pso("cp_argmax_f32");
         pEmbedAcc = c.pso("cp_embed_and_accum_bf16");
+        pRmsQKV   = c.pso("cp_rms_qkv_bf16");
+        pRmsGateUp = c.pso("cp_rms_gate_up_bf16");
+        pMV       = c.pso("cp_matvec_bf16");
+        pAttnRows = c.pso("tk_attn_rows_f32");
+        pRopeAttn = c.pso("tk_rope_attn");
+        for (int l = 0; l < 5; ++l) {
+            std::string lp = "code_predictor.model.layers." + std::to_string(l);
+            lw[l] = {get(lp + ".input_layernorm.weight").offset, get(lp + ".post_attention_layernorm.weight").offset,
+                     get(lp + ".self_attn.q_norm.weight").offset, get(lp + ".self_attn.k_norm.weight").offset,
+                     get(lp + ".self_attn.q_proj.weight").offset, get(lp + ".self_attn.k_proj.weight").offset,
+                     get(lp + ".self_attn.v_proj.weight").offset, get(lp + ".self_attn.o_proj.weight").offset,
+                     get(lp + ".mlp.gate_proj.weight").offset, get(lp + ".mlp.up_proj.weight").offset,
+                     get(lp + ".mlp.down_proj.weight").offset};
+        }
+        for (int i = 0; i < 15; ++i) {
+            head[i] = get("code_predictor.lm_head." + std::to_string(i) + ".weight").offset;
+            emb[i] = get("code_predictor.model.codec_embedding." + std::to_string(i) + ".weight").offset;
+        }
+        final_norm = get("code_predictor.model.norm.weight").offset;
+        q8 = use_q8;
+        if (q8) {
+            pMVq8 = c.pso("cp_matvec_q8");
+            pGateUpQ8 = c.pso("cp_rms_gate_up_q8");
+            build_q8(c);
+        }
         bX        = [dev newBufferWithLength:1024 * 4 options:MTLResourceStorageModeShared];
         bNorm     = [dev newBufferWithLength:1024 * 4 options:MTLResourceStorageModePrivate];
         bQ        = [dev newBufferWithLength:2048 * 4 options:MTLResourceStorageModePrivate];
@@ -621,144 +769,193 @@ struct CodePredictorEngine {
         [enc dispatchThreadgroups:MTLSizeMake((M + 7) / 8, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
     }
 
-    // Run 1 token through all 5 transformer layers at position `pos`, updating KV cache
+    // Run 1 token through all 5 transformer layers at position `pos`, updating KV cache. Six dispatches per layer:
+    // rmsnorm+qkv, qk-norm+rope, attention, o_proj+residual, rmsnorm+gate/up/silu, down+residual (D19).
     void enc_step_5layers(id<MTLComputeCommandEncoder> enc, uint32_t pos) {
-        uint32_t D = 1024, F = 3072, seqLen = pos + 1;
+        uint32_t D = 1024, F = 3072, Q = 2048, one = 1, zero = 0, nQ = 16, nKV = 8;
         float eps = 1e-6f;
+        uint32_t dims[4] = {2048, 1024, 1024, 1024};
+        if (q8) { enc_step_q8(enc, pos); return; }
         for (int l = 0; l < 5; ++l) {
-            std::string lp = "code_predictor.model.layers." + std::to_string(l);
-            // Input RMSNorm
-            [enc setComputePipelineState:pRMS];
+            const LW& w = lw[l];
+            [enc setComputePipelineState:pRmsQKV];
             [enc setBuffer:bX offset:0 atIndex:0];
-            [enc setBuffer:slab offset:get(lp + ".input_layernorm.weight").offset atIndex:1];
-            [enc setBuffer:bNorm offset:0 atIndex:2];
-            [enc setBytes:&D length:4 atIndex:3];
-            [enc setBytes:&eps length:4 atIndex:4];
-            [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            [enc setBuffer:slab offset:w.in_norm atIndex:1];
+            [enc setBuffer:slab offset:w.q atIndex:2];
+            [enc setBuffer:slab offset:w.k atIndex:3];
+            [enc setBuffer:slab offset:w.v atIndex:4];
+            [enc setBuffer:bQ offset:0 atIndex:5];
+            [enc setBuffer:bK offset:0 atIndex:6];
+            [enc setBuffer:bV offset:0 atIndex:7];
+            [enc setBytes:dims length:16 atIndex:8];
+            [enc setBytes:&eps length:4 atIndex:9];
+            [enc dispatchThreadgroups:MTLSizeMake(4096 / 32, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
-            // Q, K, V
-            enc_matvec(enc, lp + ".self_attn.q_proj.weight", bNorm, bQ, 2048, 1024);
-            enc_matvec(enc, lp + ".self_attn.k_proj.weight", bNorm, bK, 1024, 1024);
-            enc_matvec(enc, lp + ".self_attn.v_proj.weight", bNorm, bV, 1024, 1024);
-
-            // QK-RMSNorm + RoPE + KV Cache write
-            [enc setComputePipelineState:pQKRopeKV];
+            [enc setComputePipelineState:pRopeAttn];
             [enc setBuffer:bQ offset:0 atIndex:0];
             [enc setBuffer:bK offset:0 atIndex:1];
             [enc setBuffer:bV offset:0 atIndex:2];
-            [enc setBuffer:slab offset:get(lp + ".self_attn.q_norm.weight").offset atIndex:3];
-            [enc setBuffer:slab offset:get(lp + ".self_attn.k_norm.weight").offset atIndex:4];
+            [enc setBuffer:slab offset:w.q_norm atIndex:3];
+            [enc setBuffer:slab offset:w.k_norm atIndex:4];
             [enc setBuffer:kCache[l] offset:0 atIndex:5];
             [enc setBuffer:vCache[l] offset:0 atIndex:6];
-            [enc setBytes:&pos length:4 atIndex:7];
-            [enc setBytes:&eps length:4 atIndex:8];
-            [enc dispatchThreadgroups:MTLSizeMake(24, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-
-            // GQA Attention
-            [enc setComputePipelineState:pAttn];
-            [enc setBuffer:bQ offset:0 atIndex:0];
-            [enc setBuffer:kCache[l] offset:0 atIndex:1];
-            [enc setBuffer:vCache[l] offset:0 atIndex:2];
-            [enc setBuffer:bO offset:0 atIndex:3];
-            [enc setBytes:&seqLen length:4 atIndex:4];
+            [enc setBuffer:bO offset:0 atIndex:7];
+            [enc setBytes:&pos length:4 atIndex:8];
+            [enc setBytes:&eps length:4 atIndex:9];
+            [enc setBytes:&nQ length:4 atIndex:10];
+            [enc setBytes:&nKV length:4 atIndex:11];
             [enc dispatchThreadgroups:MTLSizeMake(16, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
-            // O proj -> bNorm, residual add to bX
-            enc_matvec(enc, lp + ".self_attn.o_proj.weight", bO, bNorm, 1024, 2048);
-            [enc setComputePipelineState:pAdd];
-            [enc setBuffer:bX offset:0 atIndex:0];
-            [enc setBuffer:bNorm offset:0 atIndex:1];
-            [enc setBytes:&D length:4 atIndex:2];
-            [enc dispatchThreads:MTLSizeMake(D, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            enc_mv(enc, bO, w.o, bX, D, Q, one);
 
-            // Post-attention RMSNorm
-            [enc setComputePipelineState:pRMS];
+            [enc setComputePipelineState:pRmsGateUp];
             [enc setBuffer:bX offset:0 atIndex:0];
-            [enc setBuffer:slab offset:get(lp + ".post_attention_layernorm.weight").offset atIndex:1];
-            [enc setBuffer:bNorm offset:0 atIndex:2];
-            [enc setBytes:&D length:4 atIndex:3];
-            [enc setBytes:&eps length:4 atIndex:4];
-            [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            [enc setBuffer:slab offset:w.post_norm atIndex:1];
+            [enc setBuffer:slab offset:w.gate atIndex:2];
+            [enc setBuffer:slab offset:w.up atIndex:3];
+            [enc setBuffer:bGate offset:0 atIndex:4];
+            [enc setBytes:&F length:4 atIndex:5];
+            [enc setBytes:&D length:4 atIndex:6];
+            [enc setBytes:&eps length:4 atIndex:7];
+            [enc dispatchThreadgroups:MTLSizeMake(F / 32, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
-            // SwiGLU MLP
-            enc_matvec(enc, lp + ".mlp.gate_proj.weight", bNorm, bGate, 3072, 1024);
-            enc_matvec(enc, lp + ".mlp.up_proj.weight",   bNorm, bUp,   3072, 1024);
-            [enc setComputePipelineState:pSiluMul];
-            [enc setBuffer:bGate offset:0 atIndex:0];
-            [enc setBuffer:bUp offset:0 atIndex:1];
-            [enc setBytes:&F length:4 atIndex:2];
-            [enc dispatchThreads:MTLSizeMake(F, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-
-            enc_matvec(enc, lp + ".mlp.down_proj.weight", bGate, bNorm, 1024, 3072);
-            [enc setComputePipelineState:pAdd];
-            [enc setBuffer:bX offset:0 atIndex:0];
-            [enc setBuffer:bNorm offset:0 atIndex:1];
-            [enc setBytes:&D length:4 atIndex:2];
-            [enc dispatchThreads:MTLSizeMake(D, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            enc_mv(enc, bGate, w.down, bX, D, F, one);
+            (void)zero;
         }
     }
 
-    // Predict ALL 15 residual codebooks c_1..c_15 in ONE SINGLE MTLCommandBuffer!
-    // Same 15 steps, but each codebook is drawn on the CPU by `pick` (top-k / top-p sampling); one sync per step.
-    template <typename Pick>
-    void predict_frame_sampled(const float* past_hidden_1024, const float* c0_emb_1024, int c0_id, int out_codes_16[16],
-                               float* out_sum_1024, Pick&& pick) {
-        id<MTLBuffer> bC0 = [dev newBufferWithBytes:c0_emb_1024 length:1024 * 4 options:MTLResourceStorageModeShared];
-        memcpy(bX.contents, past_hidden_1024, 1024 * 4);
-        memcpy(bSumEmb.contents, c0_emb_1024, 1024 * 4);
-        ((int*)bOutCodes.contents)[0] = c0_id;
+    void enc_mv_q8(id<MTLComputeCommandEncoder> enc, id<MTLBuffer> x, Q8M w, id<MTLBuffer> y, size_t y_off, uint32_t M,
+                   uint32_t K, uint32_t accumulate, size_t norm_w = 0, bool norm = false) {
+        uint32_t nrm = norm ? 1 : 0;
+        float eps = 1e-6f;
+        [enc setComputePipelineState:pMVq8];
+        [enc setBuffer:x offset:0 atIndex:0];
+        [enc setBuffer:bQ8 offset:w.w atIndex:1];
+        [enc setBuffer:bQ8 offset:w.s atIndex:2];
+        [enc setBuffer:y offset:y_off atIndex:3];
+        [enc setBytes:&M length:4 atIndex:4];
+        [enc setBytes:&K length:4 atIndex:5];
+        [enc setBytes:&accumulate length:4 atIndex:6];
+        [enc setBuffer:slab offset:norm ? norm_w : final_norm atIndex:7];
+        [enc setBytes:&nrm length:4 atIndex:8];
+        [enc setBytes:&eps length:4 atIndex:9];
+        [enc dispatchThreadgroups:MTLSizeMake((M + 7) / 8, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    }
+
+    void enc_step_q8(id<MTLComputeCommandEncoder> enc, uint32_t pos) {
+        uint32_t D = 1024, F = 3072, Q = 2048, nQ = 16, nKV = 8;
+        float eps = 1e-6f;
+        for (int l = 0; l < 5; ++l) {
+            const LW& w = lw[l];
+            const Q8L& q = ql[l];
+            enc_mv_q8(enc, bX, q.qkv, bQKV, 0, 4096, D, 0, w.in_norm, true);
+
+            [enc setComputePipelineState:pRopeAttn];
+            [enc setBuffer:bQKV offset:0 atIndex:0];
+            [enc setBuffer:bQKV offset:2048 * 4 atIndex:1];
+            [enc setBuffer:bQKV offset:3072 * 4 atIndex:2];
+            [enc setBuffer:slab offset:w.q_norm atIndex:3];
+            [enc setBuffer:slab offset:w.k_norm atIndex:4];
+            [enc setBuffer:kCache[l] offset:0 atIndex:5];
+            [enc setBuffer:vCache[l] offset:0 atIndex:6];
+            [enc setBuffer:bO offset:0 atIndex:7];
+            [enc setBytes:&pos length:4 atIndex:8];
+            [enc setBytes:&eps length:4 atIndex:9];
+            [enc setBytes:&nQ length:4 atIndex:10];
+            [enc setBytes:&nKV length:4 atIndex:11];
+            [enc dispatchThreadgroups:MTLSizeMake(16, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+            enc_mv_q8(enc, bO, q.o, bX, 0, D, Q, 1);
+
+            [enc setComputePipelineState:pGateUpQ8];
+            [enc setBuffer:bX offset:0 atIndex:0];
+            [enc setBuffer:slab offset:w.post_norm atIndex:1];
+            [enc setBuffer:bQ8 offset:q.gu.w atIndex:2];
+            [enc setBuffer:bQ8 offset:q.gu.s atIndex:3];
+            [enc setBuffer:bQ8 offset:q.gu.w + (size_t)F * D atIndex:4];
+            [enc setBuffer:bQ8 offset:q.gu.s + (size_t)F * (D / 32) * 2 atIndex:5];
+            [enc setBuffer:bGate offset:0 atIndex:6];
+            [enc setBytes:&F length:4 atIndex:7];
+            [enc setBytes:&D length:4 atIndex:8];
+            [enc setBytes:&eps length:4 atIndex:9];
+            [enc dispatchThreadgroups:MTLSizeMake(F / 8, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+            enc_mv_q8(enc, bGate, q.down, bX, 0, D, F, 1);
+        }
+    }
+
+    // y (+)= W x; with norm_w, x is rmsnormed first (final norm fused into lm_head)
+    void enc_mv(id<MTLComputeCommandEncoder> enc, id<MTLBuffer> x, size_t w, id<MTLBuffer> y, uint32_t M, uint32_t K,
+                uint32_t accumulate, size_t norm_w = 0, bool norm = false) {
+        uint32_t nrm = norm ? 1 : 0;
+        float eps = 1e-6f;
+        [enc setComputePipelineState:pMV];
+        [enc setBuffer:x offset:0 atIndex:0];
+        [enc setBuffer:slab offset:w atIndex:1];
+        [enc setBuffer:y offset:0 atIndex:2];
+        [enc setBytes:&M length:4 atIndex:3];
+        [enc setBytes:&K length:4 atIndex:4];
+        [enc setBytes:&accumulate length:4 atIndex:5];
+        [enc setBuffer:slab offset:norm ? norm_w : w atIndex:6];
+        [enc setBytes:&nrm length:4 atIndex:7];
+        [enc setBytes:&eps length:4 atIndex:8];
+        [enc dispatchThreadgroups:MTLSizeMake((M + 31) / 32, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    }
+    // final norm + lm_head[step] -> bLogits
+    void enc_head(id<MTLComputeCommandEncoder> enc, uint32_t step) {
+        if (q8) { enc_mv_q8(enc, bX, qhead[step], bLogits, 0, 2048, 1024, 0, final_norm, true); return; }
+        enc_mv(enc, bX, head[step], bLogits, 2048, 1024, 0, final_norm, true);
+    }
+
+    // GPU frame: the caller has put the Talker hidden in bX and the c0 embedding in bC0 and bSumEmb. Codebooks
+    // 1..15 are drawn on the GPU (tk_pick_token, or argmax when greedy) into codes[codes_off/4 + 1..15]; bSumEmb
+    // ends as the sum of all 16 codebook embeddings. Encoded into the caller's encoder: no CPU round trip.
+    void encode_frame(id<MTLComputeCommandEncoder> enc, id<MTLBuffer> bC0, id<MTLBuffer> codes, size_t codes_off,
+                      id<MTLComputePipelineState> pPick, id<MTLComputePipelineState> pCopy, PickParams pk) {
         uint32_t D = 1024, V = 2048;
         float eps = 1e-6f;
-        id<MTLCommandBuffer> cb = [cmdQ commandBuffer];
-        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
         enc_step_5layers(enc, 0);
-        [enc endEncoding];
-        id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
-        [blit copyFromBuffer:bC0 sourceOffset:0 toBuffer:bX destinationOffset:0 size:1024 * 4];
-        [blit endEncoding];
-        for (uint32_t step = 0; step < 15; ++step) {
-            enc = [cb computeCommandEncoder];
-            if (step > 0) {  // embed the code drawn for the previous step
-                uint32_t prev = step;
-                [enc setComputePipelineState:pEmbedAcc];
-                [enc setBuffer:slab offset:get("code_predictor.model.codec_embedding." + std::to_string(step - 1) + ".weight").offset atIndex:0];
-                [enc setBuffer:bOutCodes offset:0 atIndex:1];
-                [enc setBuffer:bX offset:0 atIndex:2];
-                [enc setBuffer:bSumEmb offset:0 atIndex:3];
-                [enc setBytes:&prev length:4 atIndex:4];
-                [enc setBytes:&D length:4 atIndex:5];
-                [enc dispatchThreads:MTLSizeMake(D, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-            }
-            enc_step_5layers(enc, step + 1);
-            [enc setComputePipelineState:pRMS];
-            [enc setBuffer:bX offset:0 atIndex:0];
-            [enc setBuffer:slab offset:get("code_predictor.model.norm.weight").offset atIndex:1];
-            [enc setBuffer:bNorm offset:0 atIndex:2];
-            [enc setBytes:&D length:4 atIndex:3];
-            [enc setBytes:&eps length:4 atIndex:4];
-            [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-            enc_matvec(enc, "code_predictor.lm_head." + std::to_string(step) + ".weight", bNorm, bLogits, V, D);
-            [enc endEncoding];
-            [cb commit];
-            [cb waitUntilCompleted];
-            ((int*)bOutCodes.contents)[step + 1] = pick((const float*)bLogits.contents, (int)V);
-            cb = [cmdQ commandBuffer];
-        }
-        enc = [cb computeCommandEncoder];
-        uint32_t last = 15;
-        [enc setComputePipelineState:pEmbedAcc];
-        [enc setBuffer:slab offset:get("code_predictor.model.codec_embedding.14.weight").offset atIndex:0];
-        [enc setBuffer:bOutCodes offset:0 atIndex:1];
-        [enc setBuffer:bX offset:0 atIndex:2];
-        [enc setBuffer:bSumEmb offset:0 atIndex:3];
-        [enc setBytes:&last length:4 atIndex:4];
-        [enc setBytes:&D length:4 atIndex:5];
+        [enc setComputePipelineState:pCopy];
+        [enc setBuffer:bX offset:0 atIndex:0];
+        [enc setBuffer:bC0 offset:0 atIndex:1];
+        [enc setBytes:&D length:4 atIndex:2];
         [enc dispatchThreads:MTLSizeMake(D, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-        [enc endEncoding];
-        [cb commit];
-        [cb waitUntilCompleted];
-        memcpy(out_codes_16, bOutCodes.contents, 16 * sizeof(int));
-        if (out_sum_1024) memcpy(out_sum_1024, bSumEmb.contents, 1024 * sizeof(float));
+        for (uint32_t step = 0; step < 15; ++step) {
+            enc_step_5layers(enc, step + 1);
+            enc_head(enc, step);
+            uint32_t slot = step + 1;
+            if (pk.greedy) {
+                [enc setComputePipelineState:pArgmax];
+                [enc setBuffer:bLogits offset:0 atIndex:0];
+                [enc setBuffer:codes offset:codes_off atIndex:1];
+                [enc setBytes:&V length:4 atIndex:2];
+                [enc setBytes:&slot length:4 atIndex:3];
+                [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            } else {
+                pk.out_index = slot;
+                [enc setComputePipelineState:pPick];
+                [enc setBuffer:bLogits offset:0 atIndex:0];
+                [enc setBuffer:bLogits offset:0 atIndex:1];  // no repetition counts for the CodePredictor
+                [enc setBuffer:codes offset:codes_off atIndex:2];
+                [enc setBytes:&pk length:sizeof(pk) atIndex:3];
+                [enc setBytes:&slot length:4 atIndex:4];
+                uint32_t embp[2] = {1, D};
+                [enc setBytes:embp length:8 atIndex:5];
+                [enc setBuffer:slab offset:emb[step] atIndex:6];
+                [enc setBuffer:bX offset:0 atIndex:7];
+                [enc setBuffer:bSumEmb offset:0 atIndex:8];
+                [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1024, 1, 1)];
+                continue;  // the pick also looked up the embedding
+            }
+            [enc setComputePipelineState:pEmbedAcc];
+            [enc setBuffer:slab offset:emb[step] atIndex:0];
+            [enc setBuffer:codes offset:codes_off atIndex:1];
+            [enc setBuffer:bX offset:0 atIndex:2];
+            [enc setBuffer:bSumEmb offset:0 atIndex:3];
+            [enc setBytes:&slot length:4 atIndex:4];
+            [enc setBytes:&D length:4 atIndex:5];
+            [enc dispatchThreads:MTLSizeMake(D, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        }
     }
 
     void predict_frame(const float* past_hidden_1024, const float* c0_emb_1024, int c0_id, int out_codes_16[16], float* out_sum_1024 = nullptr) {
@@ -789,17 +986,7 @@ struct CodePredictorEngine {
         // Positions 1..15 (steps 0..14): ZERO CPU SYNCS!
         for (uint32_t step = 0; step < 15; ++step) {
             enc_step_5layers(enc, step + 1);
-            // Final RMSNorm -> bNorm
-            [enc setComputePipelineState:pRMS];
-            [enc setBuffer:bX offset:0 atIndex:0];
-            [enc setBuffer:slab offset:get("code_predictor.model.norm.weight").offset atIndex:1];
-            [enc setBuffer:bNorm offset:0 atIndex:2];
-            [enc setBytes:&D length:4 atIndex:3];
-            [enc setBytes:&eps length:4 atIndex:4];
-            [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-
-            // lm_head[step] -> bLogits
-            enc_matvec(enc, "code_predictor.lm_head." + std::to_string(step) + ".weight", bNorm, bLogits, V, D);
+            enc_head(enc, step);
 
             // Argmax -> out_codes[step + 1]
             uint32_t slot = step + 1;
@@ -812,7 +999,7 @@ struct CodePredictorEngine {
 
             // Lookup codec_embedding[step][out_codes[step+1]] -> bX AND accumulate into bSumEmb!
             [enc setComputePipelineState:pEmbedAcc];
-            [enc setBuffer:slab offset:get("code_predictor.model.codec_embedding." + std::to_string(step) + ".weight").offset atIndex:0];
+            [enc setBuffer:slab offset:emb[step] atIndex:0];
             [enc setBuffer:bOutCodes offset:0 atIndex:1];
             [enc setBuffer:bX offset:0 atIndex:2];
             [enc setBuffer:bSumEmb offset:0 atIndex:3];
@@ -1348,9 +1535,27 @@ struct MoECfg {
 };
 
 struct ExpertPart { size_t w = 0, s = 0, b = 0; };
+struct Q4W { size_t w = 0, s = 0, b = 0; };
+struct LayerW {
+    size_t in_norm = 0, post_norm = 0, q_norm = 0, k_norm = 0;
+    Q4W q, k, v, o, router, sh_gate, sh_up, sh_down, sh_sgate;
+};
+// Mirrors MoEP in uomni_kernels.metal
+struct MoEParams {
+    uint32_t D, inter, topK, layer_base;
+    uint64_t stride;
+    uint32_t gw, gs, gb, uw, us, ub, dw, ds, db;
+};
 
+// One MoE decoder (Thinker or Talker). A token is encoded as one command stream: the router runs on the GPU and
+// the expert kernels find their weights through a GPU slot table, so when every expert is resident a whole token
+// (or a whole Talker frame) is one command buffer. When the pool is smaller than the model, the CPU reads the
+// router ids once per layer, streams the misses with MTLIO and updates the slot table (D3/D17).
 struct MoEDecoder {
     Ctx* c = nullptr;
+    id<MTLCommandQueue> q = nil;  // this decoder's own queue
+    uint32_t tail_skip = 0;       // decode: drop missed experts of router rank >= this (0 = off)
+    uint64_t skipped = 0;
     MoECfg cfg;
     Slab res;
     int fd = -1;
@@ -1358,27 +1563,41 @@ struct MoEDecoder {
     id<MTLIOFileHandle> fh = nil;
     size_t stride = 0;
     ExpertPart gate, up, down;
+    std::vector<LayerW> lw;
+    size_t final_norm = 0;
+    Q4W head;
 
-    // LRU expert pool
     uint32_t cap = 0;
-    id<MTLBuffer> pool = nil;
+    bool resident = false;  // every expert of the model lives in the pool: no per-layer CPU round trip
+    id<MTLBuffer> pool = nil, bSlotOf = nil;
     std::list<uint32_t> order;  // front = most recent, key = layer * nE + expert
     std::unordered_map<uint32_t, std::pair<uint32_t, std::list<uint32_t>::iterator>> map;
     uint32_t next_free = 0;
     uint64_t hits = 0, misses = 0;
 
-    id<MTLComputePipelineState> pRMS, pQ4, pQKRope, pAttn, pRouter, pSilu, pAdd, pAddScaled, pAddSig, pBiasAct;
-    id<MTLBuffer> bX, bNorm, bQ, bK, bV, bO, bShGate, bShUp, bShLogit, bExpGate, bExpUp, bExpOut, bRLogits, bRIds,
-        bRWts, bLogits, bPIn, bPMid, bPOut;
+    id<MTLComputePipelineState> pRopeAttn;
+    id<MTLComputePipelineState> pRMS, pQ4, pGemm, pQKRope, pAttn, pRouter, pSilu, pAdd, pAddSig, pBiasAct, pGU, pDown,
+        pComb, pCopy;
+    static constexpr uint32_t TMAX = 256;  // rows per prefill block
+    id<MTLBuffer> bX, bNorm, bQ, bK, bV, bO, bRLogits, bRIds, bRWts, bH, bHu, bYp, bShGate, bShUp, bShOut, bShLogit, bUSlot,
+        bUStart, bPairs, bFinal, bLogits, bCap, bPIn, bPMid, bPOut;
     std::vector<id<MTLBuffer>> kc, vc;
     uint32_t max_seq = 0, pos = 0;
+    MoEParams mp{};
+    bool prof = getenv("UOMNI_PROFILE") != nullptr;  // per-layer sync accounting (prefill, streaming)
+    double prof_wait = 0, prof_gpu = 0, prof_moe = 0, prof_moe_wall = 0, prof_cpu = 0;
+
+    Q4W q4w(const std::string& p) const {
+        return {res.get(p + ".weight").offset, res.get(p + ".scales").offset, res.get(p + ".biases").offset};
+    }
 
     bool init(Ctx& ctx, const std::string& dir, NSDictionary* slabs, const MoECfg& cf, uint32_t slots, uint32_t seq,
-              std::string& err) {
+              std::string& err, bool mapped = false) {
         c = &ctx;
+        q = ctx.queue();
         cfg = cf;
         max_seq = seq;
-        if (!load_slab(ctx, dir, slabs, (cfg.name + "_resident").c_str(), res, err)) return false;
+        if (!load_slab(ctx, dir, slabs, (cfg.name + "_resident").c_str(), res, err, mapped)) return false;
         NSDictionary* ex = slabs[@((cfg.name + "_experts").c_str())];
         stride = [ex[@"blob_stride"] unsignedLongLongValue];
         NSDictionary* lay = ex[@"layout"];
@@ -1392,6 +1611,30 @@ struct MoEDecoder {
         gate = part("gate_proj");
         up = part("up_proj");
         down = part("down_proj");
+        for (uint32_t l = 0; l < cfg.L; ++l) {
+            std::string lp = "model.layers." + std::to_string(l);
+            LayerW w;
+            w.in_norm = res.get(lp + ".input_layernorm.weight").offset;
+            w.post_norm = res.get(lp + ".post_attention_layernorm.weight").offset;
+            w.q_norm = res.get(lp + ".self_attn.q_norm.weight").offset;
+            w.k_norm = res.get(lp + ".self_attn.k_norm.weight").offset;
+            w.q = q4w(lp + ".self_attn.q_proj");
+            w.k = q4w(lp + ".self_attn.k_proj");
+            w.v = q4w(lp + ".self_attn.v_proj");
+            w.o = q4w(lp + ".self_attn.o_proj");
+            w.router = q4w(lp + ".mlp.gate");
+            if (cfg.shared) {
+                w.sh_gate = q4w(lp + ".mlp.shared_expert.gate_proj");
+                w.sh_up = q4w(lp + ".mlp.shared_expert.up_proj");
+                w.sh_down = q4w(lp + ".mlp.shared_expert.down_proj");
+                w.sh_sgate = q4w(lp + ".mlp.shared_expert_gate");
+            }
+            lw.push_back(w);
+        }
+        final_norm = res.get("model.norm.weight").offset;
+        head = q4w(cfg.head);
+        mp = {cfg.D, cfg.inter, cfg.topK, 0, (uint64_t)stride, (uint32_t)gate.w, (uint32_t)gate.s, (uint32_t)gate.b,
+              (uint32_t)up.w, (uint32_t)up.s, (uint32_t)up.b, (uint32_t)down.w, (uint32_t)down.s, (uint32_t)down.b};
 
         std::string path = dir + "/" + [ex[@"file"] UTF8String];
         fd = open(path.c_str(), O_RDONLY);
@@ -1405,42 +1648,66 @@ struct MoEDecoder {
         fh = [ctx.dev newIOFileHandleWithURL:[NSURL fileURLWithPath:@(path.c_str())] error:&e];
         if (!ioQ || !fh) { err = "MTLIO init failed for " + path; return false; }
 
-        cap = std::max<uint32_t>(slots, cfg.topK + 1);
-        pool = [ctx.dev newBufferWithLength:(size_t)cap * stride options:MTLResourceStorageModePrivate];
+        const uint32_t total = cfg.L * cfg.nE;
+        cap = std::min(std::max<uint32_t>(slots, cfg.nE), total);  // a prefill block may touch every expert of a layer
+        resident = cap == total;
+        pool = ctx.buf((size_t)cap * stride, MTLResourceStorageModePrivate);
         if (!pool) { err = "cannot allocate expert pool"; return false; }
+        bSlotOf = ctx.buf((size_t)total * 4, MTLResourceStorageModeShared);
+        int* so = (int*)bSlotOf.contents;
+        for (uint32_t i = 0; i < total; ++i) so[i] = resident ? (int)i : -1;
+        if (resident) {  // whole model in RAM: one streamed load at startup, then no expert traffic at all
+            id<MTLIOCommandBuffer> io = [ioQ commandBuffer];
+            for (uint32_t k = 0; k < total; ++k)
+                [io loadBuffer:pool offset:(size_t)k * stride size:stride sourceHandle:fh sourceHandleOffset:(size_t)k * stride];
+            [io commit];
+            [io waitUntilCompleted];
+            if (io.status != MTLIOStatusComplete) { err = "expert preload failed"; return false; }
+        }
 
         pRMS = ctx.pso("tk_rmsnorm_f32");
         pQ4 = ctx.pso("tk_q4_matvec_f32");
+        pRopeAttn = ctx.pso("tk_rope_attn");
+        pGemm = ctx.pso("tk_q4_gemm_f32");
         pQKRope = ctx.pso("tk_qknorm_rope_kv");
-        pAttn = ctx.pso("tk_gqa_attn_f32");
+        pAttn = ctx.pso("tk_attn_rows_f32");
         pRouter = ctx.pso("tk_router_topk_f32");
         pSilu = ctx.pso("tk_silu_mul_f32");
         pAdd = ctx.pso("tk_add_inplace_f32");
-        pAddScaled = ctx.pso("tk_add_scaled_f32");
         pAddSig = ctx.pso("tk_add_sigmoid_gated_f32");
         pBiasAct = ctx.pso("tk_add_bias_act_f32");
+        pGU = ctx.pso("tk_moe_gu_f32");
+        pDown = ctx.pso("tk_moe_down_f32");
+        pComb = ctx.pso("tk_moe_combine_f32");
+        pCopy = ctx.pso("tk_copy_f32");
 
-        auto sh = [&](size_t n) { return [ctx.dev newBufferWithLength:n * 4 options:MTLResourceStorageModeShared]; };
-        auto pv = [&](size_t n) { return [ctx.dev newBufferWithLength:std::max<size_t>(n, 1) * 4 options:MTLResourceStorageModePrivate]; };
-        bX = sh(cfg.D);
-        bNorm = pv(cfg.D);
-        bQ = pv(cfg.nQ * 128);
-        bK = pv(cfg.nKV * 128);
-        bV = pv(cfg.nKV * 128);
-        bO = pv(cfg.nQ * 128);
-        bShGate = pv(cfg.shared);
-        bShUp = pv(cfg.shared);
-        bShLogit = pv(1);
-        bExpGate = pv(cfg.inter);
-        bExpUp = pv(cfg.inter);
-        bExpOut = pv(cfg.D);
-        bRLogits = pv(cfg.nE);
-        bRIds = sh(cfg.topK);
-        bRWts = sh(cfg.topK);
+        auto sh = [&](size_t n) { return ctx.buf(std::max<size_t>(n, 1) * 4, MTLResourceStorageModeShared); };
+        auto pv = [&](size_t n) { return ctx.buf(std::max<size_t>(n, 1) * 4, MTLResourceStorageModePrivate); };
+        const size_t T = TMAX, D = cfg.D, KH = cfg.topK;
+        bX = sh(T * D);
+        bNorm = pv(T * D);
+        bQ = pv(T * cfg.nQ * 128);
+        bK = pv(T * cfg.nKV * 128);
+        bV = pv(T * cfg.nKV * 128);
+        bO = pv(T * cfg.nQ * 128);
+        bRLogits = pv(T * cfg.nE);
+        bRIds = sh(T * KH);
+        bRWts = sh(T * KH);
+        bH = pv(T * KH * cfg.inter);
+        bHu = pv(T * KH * cfg.inter);
+        bYp = pv(T * KH * D);
+        bShGate = pv(T * cfg.shared);
+        bShUp = pv(T * cfg.shared);
+        bShOut = pv(T * D);
+        bShLogit = pv(T);
+        bUSlot = sh(cfg.nE);
+        bUStart = sh(cfg.nE + 1);
+        bPairs = sh(T * KH);
+        bFinal = sh(D);
         bLogits = sh(cfg.vocab);
-        bPIn = sh(4096);
-        bPMid = pv(4096);
-        bPOut = sh(4096);
+        bPIn = sh(T * 4096);
+        bPMid = pv(T * 4096);
+        bPOut = sh(T * 4096);
         for (uint32_t l = 0; l < cfg.L; ++l) {
             kc.push_back(pv((size_t)max_seq * cfg.nKV * 128));
             vc.push_back(pv((size_t)max_seq * cfg.nKV * 128));
@@ -1450,50 +1717,65 @@ struct MoEDecoder {
 
     ~MoEDecoder() { if (fd >= 0) close(fd); }
 
-    void q4(id<MTLComputeCommandEncoder> enc, const std::string& pfx, id<MTLBuffer> x, id<MTLBuffer> y, uint32_t M,
-            uint32_t K) {
+    // Q4 linear over T rows: matvec for one row, tiled simdgroup GEMM for a block.
+    void lin(id<MTLComputeCommandEncoder> enc, const Q4W& w, id<MTLBuffer> x, size_t xo, id<MTLBuffer> y, size_t yo,
+             uint32_t M, uint32_t K, uint32_t T) {
+        if (T > 1) {
+            GemmParams g{M, K, T, 0, 1, 0, (uint32_t)w.w, (uint32_t)w.s, (uint32_t)w.b};
+            gemm(enc, res.buf, x, xo, y, yo, g, 1, T);
+            return;
+        }
         [enc setComputePipelineState:pQ4];
-        [enc setBuffer:res.buf offset:res.get(pfx + ".weight").offset atIndex:0];
-        [enc setBuffer:res.buf offset:res.get(pfx + ".scales").offset atIndex:1];
-        [enc setBuffer:res.buf offset:res.get(pfx + ".biases").offset atIndex:2];
-        [enc setBuffer:x offset:0 atIndex:3];
-        [enc setBuffer:y offset:0 atIndex:4];
+        [enc setBuffer:res.buf offset:w.w atIndex:0];
+        [enc setBuffer:res.buf offset:w.s atIndex:1];
+        [enc setBuffer:res.buf offset:w.b atIndex:2];
+        [enc setBuffer:x offset:xo atIndex:3];
+        [enc setBuffer:y offset:yo atIndex:4];
         [enc setBytes:&M length:4 atIndex:5];
         [enc setBytes:&K length:4 atIndex:6];
         [enc dispatchThreadgroups:MTLSizeMake((M + 7) / 8, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
     }
-    void q4_pool(id<MTLComputeCommandEncoder> enc, size_t base, const ExpertPart& p, id<MTLBuffer> x,
-                 id<MTLBuffer> y, uint32_t M, uint32_t K) {
-        [enc setComputePipelineState:pQ4];
-        [enc setBuffer:pool offset:base + p.w atIndex:0];
-        [enc setBuffer:pool offset:base + p.s atIndex:1];
-        [enc setBuffer:pool offset:base + p.b atIndex:2];
-        [enc setBuffer:x offset:0 atIndex:3];
-        [enc setBuffer:y offset:0 atIndex:4];
-        [enc setBytes:&M length:4 atIndex:5];
-        [enc setBytes:&K length:4 atIndex:6];
-        [enc dispatchThreadgroups:MTLSizeMake((M + 7) / 8, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    void gemm(id<MTLComputeCommandEncoder> enc, id<MTLBuffer> base, id<MTLBuffer> x, size_t xo, id<MTLBuffer> y, size_t yo,
+              const GemmParams& g, uint32_t groups, uint32_t max_rows) {
+        [enc setComputePipelineState:pGemm];
+        [enc setBuffer:base offset:0 atIndex:0];
+        [enc setBuffer:x offset:xo atIndex:1];
+        [enc setBuffer:y offset:yo atIndex:2];
+        [enc setBytes:&g length:sizeof(g) atIndex:3];
+        [enc setBuffer:bUSlot offset:0 atIndex:4];
+        [enc setBuffer:bUStart offset:0 atIndex:5];
+        [enc setBuffer:bPairs offset:0 atIndex:6];
+        [enc dispatchThreadgroups:MTLSizeMake((g.M + 31) / 32, (max_rows + 31) / 32, groups)
+            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
     }
-    void rms(id<MTLComputeCommandEncoder> enc, id<MTLBuffer> x, const std::string& w, id<MTLBuffer> y) {
+    void rms(id<MTLComputeCommandEncoder> enc, id<MTLBuffer> x, size_t xo, size_t w, id<MTLBuffer> y, size_t yo, uint32_t rows) {
         uint32_t D = cfg.D;
         [enc setComputePipelineState:pRMS];
-        [enc setBuffer:x offset:0 atIndex:0];
-        [enc setBuffer:res.buf offset:res.get(w).offset atIndex:1];
-        [enc setBuffer:y offset:0 atIndex:2];
+        [enc setBuffer:x offset:xo atIndex:0];
+        [enc setBuffer:res.buf offset:w atIndex:1];
+        [enc setBuffer:y offset:yo atIndex:2];
         [enc setBytes:&D length:4 atIndex:3];
         [enc setBytes:&cfg.eps length:4 atIndex:4];
-        [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        [enc dispatchThreadgroups:MTLSizeMake(rows, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     }
-    void ew(id<MTLComputeCommandEncoder> enc, id<MTLComputePipelineState> p, id<MTLBuffer> a, id<MTLBuffer> b,
-            uint32_t N) {
+    void ew(id<MTLComputeCommandEncoder> enc, id<MTLComputePipelineState> p, id<MTLBuffer> a, id<MTLBuffer> b, uint32_t N) {
         [enc setComputePipelineState:p];
         [enc setBuffer:a offset:0 atIndex:0];
         [enc setBuffer:b offset:0 atIndex:1];
         [enc setBytes:&N length:4 atIndex:2];
         [enc dispatchThreads:MTLSizeMake(N, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     }
+    void copy(id<MTLComputeCommandEncoder> enc, id<MTLBuffer> dst, size_t dofs, id<MTLBuffer> src, size_t sofs, uint32_t N) {
+        [enc setComputePipelineState:pCopy];
+        [enc setBuffer:dst offset:dofs atIndex:0];
+        [enc setBuffer:src offset:sofs atIndex:1];
+        [enc setBytes:&N length:4 atIndex:2];
+        [enc dispatchThreads:MTLSizeMake(N, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    }
 
+    // LRU slot for an expert key; keeps the GPU slot table in step. Returns {slot, hit}.
     std::pair<uint32_t, bool> lookup(uint32_t key) {
+        int* so = (int*)bSlotOf.contents;
         auto it = map.find(key);
         if (it != map.end()) {
             ++hits;
@@ -1509,168 +1791,337 @@ struct MoEDecoder {
             order.pop_back();
             slot = map[victim].first;
             map.erase(victim);
+            so[victim] = -1;
         }
         order.push_front(key);
         map[key] = {slot, order.begin()};
+        so[key] = (int)slot;
         return {slot, false};
     }
 
     void reset() { pos = 0; }
 
-    // One position through all layers. capture_layer >= 0 copies the hidden after that layer (pre-norm).
-    // hidden_out gets the final-norm hidden; logits_out the head output.
-    void step(const float* in, float* logits_out, float* hidden_out, int capture_layer, float* capture_out) {
-        @autoreleasepool {
-            if (pos >= max_seq) { fprintf(stderr, "uomni: %s KV full (%u)\n", cfg.name.c_str(), max_seq); exit(1); }
-            memcpy(bX.contents, in, cfg.D * 4);
-            uint32_t seqLen = pos + 1, nQK = cfg.nQ + cfg.nKV;
-            for (uint32_t l = 0; l < cfg.L; ++l) {
-                std::string lp = "model.layers." + std::to_string(l);
-                {   // attention + router; wait to read the expert ids
-                    id<MTLCommandBuffer> cb = [c->q commandBuffer];
-                    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-                    rms(enc, bX, lp + ".input_layernorm.weight", bNorm);
-                    q4(enc, lp + ".self_attn.q_proj", bNorm, bQ, cfg.nQ * 128, cfg.D);
-                    q4(enc, lp + ".self_attn.k_proj", bNorm, bK, cfg.nKV * 128, cfg.D);
-                    q4(enc, lp + ".self_attn.v_proj", bNorm, bV, cfg.nKV * 128, cfg.D);
-                    [enc setComputePipelineState:pQKRope];
-                    [enc setBuffer:bQ offset:0 atIndex:0];
-                    [enc setBuffer:bK offset:0 atIndex:1];
-                    [enc setBuffer:bV offset:0 atIndex:2];
-                    [enc setBuffer:res.buf offset:res.get(lp + ".self_attn.q_norm.weight").offset atIndex:3];
-                    [enc setBuffer:res.buf offset:res.get(lp + ".self_attn.k_norm.weight").offset atIndex:4];
-                    [enc setBuffer:kc[l] offset:0 atIndex:5];
-                    [enc setBuffer:vc[l] offset:0 atIndex:6];
-                    [enc setBytes:&pos length:4 atIndex:7];
-                    [enc setBytes:&cfg.eps length:4 atIndex:8];
-                    [enc setBytes:&cfg.nQ length:4 atIndex:9];
-                    [enc setBytes:&cfg.nKV length:4 atIndex:10];
-                    [enc dispatchThreadgroups:MTLSizeMake(nQK, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-                    [enc setComputePipelineState:pAttn];
-                    [enc setBuffer:bQ offset:0 atIndex:0];
-                    [enc setBuffer:kc[l] offset:0 atIndex:1];
-                    [enc setBuffer:vc[l] offset:0 atIndex:2];
-                    [enc setBuffer:bO offset:0 atIndex:3];
-                    [enc setBytes:&seqLen length:4 atIndex:4];
-                    [enc setBytes:&cfg.nQ length:4 atIndex:5];
-                    [enc setBytes:&cfg.nKV length:4 atIndex:6];
-                    [enc dispatchThreadgroups:MTLSizeMake(cfg.nQ, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-                    q4(enc, lp + ".self_attn.o_proj", bO, bNorm, cfg.D, cfg.nQ * 128);
-                    ew(enc, pAdd, bX, bNorm, cfg.D);
-                    rms(enc, bX, lp + ".post_attention_layernorm.weight", bNorm);
-                    q4(enc, lp + ".mlp.gate", bNorm, bRLogits, cfg.nE, cfg.D);
-                    [enc setComputePipelineState:pRouter];
-                    [enc setBuffer:bRLogits offset:0 atIndex:0];
-                    [enc setBuffer:bRIds offset:0 atIndex:1];
-                    [enc setBuffer:bRWts offset:0 atIndex:2];
-                    [enc setBytes:&cfg.nE length:4 atIndex:3];
-                    [enc setBytes:&cfg.topK length:4 atIndex:4];
-                    [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(cfg.nE, 1, 1)];
-                    [enc endEncoding];
-                    [cb commit];
-                    [cb waitUntilCompleted];
-                }
-                // cache lookup, stream the misses
+    // Shared expert (Talker) over T rows of bNorm, added to bX with its sigmoid gate.
+    void rope_attn(id<MTLComputeCommandEncoder> enc, const LayerW& w, uint32_t l) {
+        [enc setComputePipelineState:pRopeAttn];
+        [enc setBuffer:bQ offset:0 atIndex:0];
+        [enc setBuffer:bK offset:0 atIndex:1];
+        [enc setBuffer:bV offset:0 atIndex:2];
+        [enc setBuffer:res.buf offset:w.q_norm atIndex:3];
+        [enc setBuffer:res.buf offset:w.k_norm atIndex:4];
+        [enc setBuffer:kc[l] offset:0 atIndex:5];
+        [enc setBuffer:vc[l] offset:0 atIndex:6];
+        [enc setBuffer:bO offset:0 atIndex:7];
+        [enc setBytes:&pos length:4 atIndex:8];
+        [enc setBytes:&cfg.eps length:4 atIndex:9];
+        [enc setBytes:&cfg.nQ length:4 atIndex:10];
+        [enc setBytes:&cfg.nKV length:4 atIndex:11];
+        [enc dispatchThreadgroups:MTLSizeMake(cfg.nQ, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    }
+    void shared_expert(id<MTLComputeCommandEncoder> enc, const LayerW& w, uint32_t T) {
+        uint32_t D = cfg.D, S = cfg.shared, N = T * D;
+        lin(enc, w.sh_gate, bNorm, 0, bShGate, 0, S, D, T);
+        lin(enc, w.sh_up, bNorm, 0, bShUp, 0, S, D, T);
+        ew(enc, pSilu, bShGate, bShUp, T * S);
+        lin(enc, w.sh_down, bShGate, 0, bShOut, 0, D, S, T);
+        lin(enc, w.sh_sgate, bNorm, 0, bShLogit, 0, 1, D, T);
+        [enc setComputePipelineState:pAddSig];
+        [enc setBuffer:bX offset:0 atIndex:0];
+        [enc setBuffer:bShOut offset:0 atIndex:1];
+        [enc setBuffer:bShLogit offset:0 atIndex:2];
+        [enc setBytes:&N length:4 atIndex:3];
+        [enc setBytes:&D length:4 atIndex:4];
+        [enc dispatchThreads:MTLSizeMake(N, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    }
+
+    // T rows of bX (positions pos..pos+T-1) through every layer, encoded into cb. cb may be replaced when the
+    // CPU has to read router ids (expert streaming, or grouping a prefill block); the caller commits the final cb.
+    // Leaves the final-norm hidden of the last row in bFinal, its logits in bLogits (want_logits), and the
+    // pre-norm hidden after capture_layer for every row in bCap at rows pos..pos+T-1.
+    void forward(uint32_t T, bool want_logits, int capture_layer, __strong id<MTLCommandBuffer>& cb) {
+        if (pos + T > max_seq) { fprintf(stderr, "uomni: %s KV full (%u)\n", cfg.name.c_str(), max_seq); exit(1); }
+        if (capture_layer >= 0 && !bCap) {
+            bCap = c->buf((size_t)max_seq * cfg.D * 4, MTLResourceStorageModeShared);
+            c->sync_residency();
+        }
+        const uint32_t D = cfg.D, nQK = cfg.nQ + cfg.nKV, KH = cfg.topK;
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        for (uint32_t l = 0; l < cfg.L; ++l) {
+            const LayerW& w = lw[l];
+            if (T == 1) {  // decode: q/k norm, RoPE, KV write and attention fused (tk_rope_attn, D19)
+                rms(enc, bX, 0, w.in_norm, bNorm, 0, 1);
+                lin(enc, w.q, bNorm, 0, bQ, 0, cfg.nQ * 128, D, 1);
+                lin(enc, w.k, bNorm, 0, bK, 0, cfg.nKV * 128, D, 1);
+                lin(enc, w.v, bNorm, 0, bV, 0, cfg.nKV * 128, D, 1);
+                rope_attn(enc, w, l);
+                lin(enc, w.o, bO, 0, bNorm, 0, D, cfg.nQ * 128, 1);
+                ew(enc, pAdd, bX, bNorm, D);
+                rms(enc, bX, 0, w.post_norm, bNorm, 0, 1);
+                lin(enc, w.router, bNorm, 0, bRLogits, 0, cfg.nE, D, 1);
+            } else {
+            rms(enc, bX, 0, w.in_norm, bNorm, 0, T);
+            lin(enc, w.q, bNorm, 0, bQ, 0, cfg.nQ * 128, D, T);
+            lin(enc, w.k, bNorm, 0, bK, 0, cfg.nKV * 128, D, T);
+            lin(enc, w.v, bNorm, 0, bV, 0, cfg.nKV * 128, D, T);
+            [enc setComputePipelineState:pQKRope];
+            [enc setBuffer:bQ offset:0 atIndex:0];
+            [enc setBuffer:bK offset:0 atIndex:1];
+            [enc setBuffer:bV offset:0 atIndex:2];
+            [enc setBuffer:res.buf offset:w.q_norm atIndex:3];
+            [enc setBuffer:res.buf offset:w.k_norm atIndex:4];
+            [enc setBuffer:kc[l] offset:0 atIndex:5];
+            [enc setBuffer:vc[l] offset:0 atIndex:6];
+            [enc setBytes:&pos length:4 atIndex:7];
+            [enc setBytes:&cfg.eps length:4 atIndex:8];
+            [enc setBytes:&cfg.nQ length:4 atIndex:9];
+            [enc setBytes:&cfg.nKV length:4 atIndex:10];
+            [enc dispatchThreadgroups:MTLSizeMake(nQK, T, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            [enc setComputePipelineState:pAttn];
+            [enc setBuffer:bQ offset:0 atIndex:0];
+            [enc setBuffer:kc[l] offset:0 atIndex:1];
+            [enc setBuffer:vc[l] offset:0 atIndex:2];
+            [enc setBuffer:bO offset:0 atIndex:3];
+            [enc setBytes:&pos length:4 atIndex:4];
+            [enc setBytes:&cfg.nQ length:4 atIndex:5];
+            [enc setBytes:&cfg.nKV length:4 atIndex:6];
+            [enc dispatchThreadgroups:MTLSizeMake(cfg.nQ, T, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            lin(enc, w.o, bO, 0, bNorm, 0, D, cfg.nQ * 128, T);
+            ew(enc, pAdd, bX, bNorm, T * D);
+            rms(enc, bX, 0, w.post_norm, bNorm, 0, T);
+            lin(enc, w.router, bNorm, 0, bRLogits, 0, cfg.nE, D, T);
+            }
+            [enc setComputePipelineState:pRouter];
+            [enc setBuffer:bRLogits offset:0 atIndex:0];
+            [enc setBuffer:bRIds offset:0 atIndex:1];
+            [enc setBuffer:bRWts offset:0 atIndex:2];
+            [enc setBytes:&cfg.nE length:4 atIndex:3];
+            [enc setBytes:&cfg.topK length:4 atIndex:4];
+            [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(cfg.nE, 1, 1)];
+            MoEParams p = mp;
+            p.layer_base = l * cfg.nE;
+
+            if (T == 1 && resident) {
+                hits += KH;
+                if (cfg.shared) shared_expert(enc, w, 1);
+                [enc setComputePipelineState:pGU];
+                [enc setBuffer:pool offset:0 atIndex:0];
+                [enc setBuffer:bSlotOf offset:0 atIndex:1];
+                [enc setBuffer:bRIds offset:0 atIndex:2];
+                [enc setBuffer:bNorm offset:0 atIndex:3];
+                [enc setBuffer:bH offset:0 atIndex:4];
+                [enc setBytes:&p length:sizeof(p) atIndex:5];
+                [enc dispatchThreadgroups:MTLSizeMake((cfg.inter + 7) / 8, KH, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                [enc setComputePipelineState:pDown];
+                [enc setBuffer:pool offset:0 atIndex:0];
+                [enc setBuffer:bSlotOf offset:0 atIndex:1];
+                [enc setBuffer:bRIds offset:0 atIndex:2];
+                [enc setBuffer:bRWts offset:0 atIndex:3];
+                [enc setBuffer:bH offset:0 atIndex:4];
+                [enc setBuffer:bX offset:0 atIndex:5];
+                [enc setBytes:&p length:sizeof(p) atIndex:6];
+                [enc dispatchThreadgroups:MTLSizeMake((D + 7) / 8, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            } else {
+                // the CPU needs the router ids: finish this command buffer, read them, stream misses, continue
+                [enc endEncoding];
+                double tw = now_ms();
+                [cb commit];
+                [cb waitUntilCompleted];
+                if (prof) { prof_wait += now_ms() - tw; prof_gpu += (cb.GPUEndTime - cb.GPUStartTime) * 1000.0; }
+                cb = [q commandBuffer];
+                double tcpu = now_ms();
                 const int* ids = (const int*)bRIds.contents;
-                const float* wts = (const float*)bRWts.contents;
-                std::vector<uint32_t> slots(cfg.topK);
-                std::vector<float> w(wts, wts + cfg.topK);
                 id<MTLIOCommandBuffer> iocb = nil;
-                for (uint32_t k = 0; k < cfg.topK; ++k) {
-                    uint32_t key = l * cfg.nE + (uint32_t)ids[k];
+                auto touch = [&](uint32_t e) {
+                    uint32_t key = l * cfg.nE + e;
+                    if (resident) { ++hits; return key; }
                     auto [slot, hit] = lookup(key);
-                    slots[k] = slot;
                     if (!hit) {
                         if (!iocb) iocb = [ioQ commandBuffer];
                         [iocb loadBuffer:pool offset:(size_t)slot * stride size:stride sourceHandle:fh
                             sourceHandleOffset:(size_t)key * stride];
                     }
+                    return slot;
+                };
+                uint32_t nU = 0, maxn = 0;
+                if (T == 1) {
+                    // Decode tail skip (D19, after q4mob D11): a router pick of rank >= tail_skip whose expert is not in
+                    // RAM is dropped instead of read from SSD; weights are not renormalised. The slot points at the
+                    // rank-0 expert with weight 0, so the kernels stay branch-free and read valid numbers.
+                    int* idw = (int*)bRIds.contents;
+                    float* ww = (float*)bRWts.contents;
+                    for (uint32_t k = 0; k < KH; ++k) {
+                        if (tail_skip && k >= tail_skip && !resident && !map.count(l * cfg.nE + (uint32_t)idw[k])) {
+                            idw[k] = idw[0];
+                            ww[k] = 0.0f;
+                            ++skipped;
+                            continue;
+                        }
+                        touch((uint32_t)idw[k]);
+                    }
+                } else {  // group the block's (token, k) pairs by expert
+                    std::vector<std::vector<int>> by(cfg.nE);
+                    for (uint32_t i = 0; i < T * KH; ++i) by[ids[i]].push_back((int)i);
+                    int* us = (int*)bUSlot.contents;
+                    int* st = (int*)bUStart.contents;
+                    int* pr = (int*)bPairs.contents;
+                    int n = 0;
+                    for (uint32_t e = 0; e < cfg.nE; ++e) {
+                        if (by[e].empty()) continue;
+                        us[nU] = (int)touch(e);
+                        st[nU++] = n;
+                        maxn = std::max<uint32_t>(maxn, (uint32_t)by[e].size());
+                        for (int x : by[e]) pr[n++] = x;
+                    }
+                    st[nU] = n;
                 }
+                if (prof) prof_cpu += now_ms() - tcpu;
                 id<MTLSharedEvent> ev = nil;
                 if (iocb) {
                     ev = [c->dev newSharedEvent];
                     [iocb signalEvent:ev value:1];
                     [iocb commit];
                 }
-                bool last = (l + 1 == cfg.L), capture = ((int)l == capture_layer);
-                id<MTLCommandBuffer> cb = [c->q commandBuffer];
                 if (cfg.shared) {  // shared expert overlaps the expert reads
-                    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-                    q4(enc, lp + ".mlp.shared_expert.gate_proj", bNorm, bShGate, cfg.shared, cfg.D);
-                    q4(enc, lp + ".mlp.shared_expert.up_proj", bNorm, bShUp, cfg.shared, cfg.D);
-                    ew(enc, pSilu, bShGate, bShUp, cfg.shared);
-                    q4(enc, lp + ".mlp.shared_expert.down_proj", bShGate, bExpOut, cfg.D, cfg.shared);
-                    q4(enc, lp + ".mlp.shared_expert_gate", bNorm, bShLogit, 1, cfg.D);
-                    [enc setComputePipelineState:pAddSig];
-                    [enc setBuffer:bX offset:0 atIndex:0];
-                    [enc setBuffer:bExpOut offset:0 atIndex:1];
-                    [enc setBuffer:bShLogit offset:0 atIndex:2];
-                    [enc setBytes:&cfg.D length:4 atIndex:3];
-                    [enc dispatchThreads:MTLSizeMake(cfg.D, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    enc = [cb computeCommandEncoder];
+                    shared_expert(enc, w, T);
                     [enc endEncoding];
                 }
                 if (ev) [cb encodeWaitForEvent:ev value:1];
-                {
-                    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-                    for (uint32_t k = 0; k < cfg.topK; ++k) {
-                        size_t base = (size_t)slots[k] * stride;
-                        q4_pool(enc, base, gate, bNorm, bExpGate, cfg.inter, cfg.D);
-                        q4_pool(enc, base, up, bNorm, bExpUp, cfg.inter, cfg.D);
-                        ew(enc, pSilu, bExpGate, bExpUp, cfg.inter);
-                        q4_pool(enc, base, down, bExpGate, bExpOut, cfg.D, cfg.inter);
-                        float wk = w[k];
-                        [enc setComputePipelineState:pAddScaled];
-                        [enc setBuffer:bX offset:0 atIndex:0];
-                        [enc setBuffer:bExpOut offset:0 atIndex:1];
-                        [enc setBytes:&wk length:4 atIndex:2];
-                        [enc setBytes:&cfg.D length:4 atIndex:3];
-                        [enc dispatchThreads:MTLSizeMake(cfg.D, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-                    }
-                    if (last) {
-                        rms(enc, bX, "model.norm.weight", bX);
-                        if (logits_out) q4(enc, cfg.head, bX, bLogits, cfg.vocab, cfg.D);
-                    }
-                    [enc endEncoding];
-                }
-                [cb commit];
-                if (capture || last) {
-                    [cb waitUntilCompleted];
-                    if (capture && capture_out) memcpy(capture_out, bX.contents, cfg.D * 4);
+                enc = [cb computeCommandEncoder];
+                if (T == 1) {
+                    [enc setComputePipelineState:pGU];
+                    [enc setBuffer:pool offset:0 atIndex:0];
+                    [enc setBuffer:bSlotOf offset:0 atIndex:1];
+                    [enc setBuffer:bRIds offset:0 atIndex:2];
+                    [enc setBuffer:bNorm offset:0 atIndex:3];
+                    [enc setBuffer:bH offset:0 atIndex:4];
+                    [enc setBytes:&p length:sizeof(p) atIndex:5];
+                    [enc dispatchThreadgroups:MTLSizeMake((cfg.inter + 7) / 8, KH, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    [enc setComputePipelineState:pDown];
+                    [enc setBuffer:pool offset:0 atIndex:0];
+                    [enc setBuffer:bSlotOf offset:0 atIndex:1];
+                    [enc setBuffer:bRIds offset:0 atIndex:2];
+                    [enc setBuffer:bRWts offset:0 atIndex:3];
+                    [enc setBuffer:bH offset:0 atIndex:4];
+                    [enc setBuffer:bX offset:0 atIndex:5];
+                    [enc setBytes:&p length:sizeof(p) atIndex:6];
+                    [enc dispatchThreadgroups:MTLSizeMake((D + 7) / 8, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                } else {
+                    GemmParams gg{cfg.inter, D, 0, 1, KH, (uint64_t)stride, (uint32_t)gate.w, (uint32_t)gate.s, (uint32_t)gate.b};
+                    gemm(enc, pool, bNorm, 0, bH, 0, gg, nU, maxn);
+                    GemmParams gu{cfg.inter, D, 0, 1, KH, (uint64_t)stride, (uint32_t)up.w, (uint32_t)up.s, (uint32_t)up.b};
+                    gemm(enc, pool, bNorm, 0, bHu, 0, gu, nU, maxn);
+                    ew(enc, pSilu, bH, bHu, T * KH * cfg.inter);
+                    GemmParams gd{D, cfg.inter, 0, 1, 1, (uint64_t)stride, (uint32_t)down.w, (uint32_t)down.s, (uint32_t)down.b};
+                    gemm(enc, pool, bH, 0, bYp, 0, gd, nU, maxn);
+                    uint32_t N = T * D;
+                    [enc setComputePipelineState:pComb];
+                    [enc setBuffer:bX offset:0 atIndex:0];
+                    [enc setBuffer:bYp offset:0 atIndex:1];
+                    [enc setBuffer:bRWts offset:0 atIndex:2];
+                    [enc setBytes:&D length:4 atIndex:3];
+                    [enc setBytes:&KH length:4 atIndex:4];
+                    [enc setBytes:&N length:4 atIndex:5];
+                    [enc dispatchThreads:MTLSizeMake(N, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                 }
             }
-            if (hidden_out) memcpy(hidden_out, bX.contents, cfg.D * 4);
+            if (prof && T > 1) {  // split the MoE half into its own buffer to time it
+                [enc endEncoding];
+                double tm = now_ms();
+                [cb commit];
+                [cb waitUntilCompleted];
+                prof_moe += (cb.GPUEndTime - cb.GPUStartTime) * 1000.0;
+                prof_moe_wall += now_ms() - tm;
+                cb = [q commandBuffer];
+                enc = [cb computeCommandEncoder];
+            }
+            if ((int)l == capture_layer) copy(enc, bCap, (size_t)pos * D * 4, bX, 0, T * D);
+        }
+        rms(enc, bX, (size_t)(T - 1) * D * 4, final_norm, bFinal, 0, 1);
+        if (want_logits) lin(enc, head, bFinal, 0, bLogits, 0, cfg.vocab, D, 1);
+        [enc endEncoding];
+        pos += T;
+    }
+
+    // One position, CPU in/out (parity harness and Thinker decode).
+    void step(const float* in, float* logits_out, float* hidden_out, int capture_layer, float* capture_out) {
+        @autoreleasepool {
+            memcpy(bX.contents, in, cfg.D * 4);
+            id<MTLCommandBuffer> cb = [q commandBuffer];
+            forward(1, logits_out != nullptr, capture_layer, cb);
+            [cb commit];
+            [cb waitUntilCompleted];
+            if (capture_out) memcpy(capture_out, (const float*)bCap.contents + (size_t)(pos - 1) * cfg.D, cfg.D * 4);
+            if (hidden_out) memcpy(hidden_out, bFinal.contents, cfg.D * 4);
             if (logits_out) memcpy(logits_out, bLogits.contents, (size_t)cfg.vocab * 4);
-            ++pos;
         }
     }
 
-    // Talker resize MLP: y = fc2(silu(fc1(x) + b1)) + b2, x [2048] -> y [1024]
-    void resize_mlp(const std::string& pfx, const float* x, float* y) {
-        @autoreleasepool {
-            const auto& w1 = res.get(pfx + ".linear_fc1.weight");
-            const auto& w2 = res.get(pfx + ".linear_fc2.weight");
-            uint32_t in = w1.shape[1] * 8, mid = w1.shape[0], out = w2.shape[0], act1 = 1, act0 = 0;
-            memcpy(bPIn.contents, x, in * 4);
-            id<MTLCommandBuffer> cb = [c->q commandBuffer];
-            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-            q4(enc, pfx + ".linear_fc1", bPIn, bPMid, mid, in);
-            [enc setComputePipelineState:pBiasAct];
-            [enc setBuffer:bPMid offset:0 atIndex:0];
-            [enc setBuffer:res.buf offset:res.get(pfx + ".linear_fc1.bias").offset atIndex:1];
-            [enc setBytes:&mid length:4 atIndex:2];
-            [enc setBytes:&act1 length:4 atIndex:3];
-            [enc dispatchThreads:MTLSizeMake(mid, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-            q4(enc, pfx + ".linear_fc2", bPMid, bPOut, out, mid);
-            [enc setComputePipelineState:pBiasAct];
-            [enc setBuffer:bPOut offset:0 atIndex:0];
-            [enc setBuffer:res.buf offset:res.get(pfx + ".linear_fc2.bias").offset atIndex:1];
-            [enc setBytes:&out length:4 atIndex:2];
-            [enc setBytes:&act0 length:4 atIndex:3];
-            [enc dispatchThreads:MTLSizeMake(out, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-            [enc endEncoding];
-            [cb commit];
-            [cb waitUntilCompleted];
-            memcpy(y, bPOut.contents, out * 4);
+    // N positions in blocks of TMAX (layer-major: each expert's weights cross memory once per block).
+    // capture_rows gets [N, D] hidden after capture_layer; logits/hidden for the last row.
+    void prefill(const float* in, uint32_t N, float* logits_out, float* hidden_out, int capture_layer, float* capture_rows) {
+        for (uint32_t s = 0; s < N; s += TMAX) {
+            @autoreleasepool {
+                uint32_t T = std::min(TMAX, N - s);
+                bool last = s + T == N;
+                double tf = now_ms();
+                memcpy(bX.contents, in + (size_t)s * cfg.D, (size_t)T * cfg.D * 4);
+                id<MTLCommandBuffer> cb = [q commandBuffer];
+                forward(T, last && logits_out, capture_layer, cb);
+                if (prof) fprintf(stderr, "[prof] %s forward() wall %.1f ms\n", cfg.name.c_str(), now_ms() - tf);
+                double tw = now_ms();
+                [cb commit];
+                [cb waitUntilCompleted];
+                if (prof) {
+                    prof_wait += now_ms() - tw;
+                    prof_gpu += (cb.GPUEndTime - cb.GPUStartTime) * 1000.0;
+                    fprintf(stderr, "[prof] %s prefill T=%u: wall in syncs %.1f ms, attn+router GPU %.1f ms, MoE GPU %.1f ms (wall %.1f), tail GPU %.1f ms, CPU grouping %.1f ms\n",
+                            cfg.name.c_str(), T, prof_wait, prof_gpu, prof_moe, prof_moe_wall, (cb.GPUEndTime - cb.GPUStartTime) * 1000.0, prof_cpu);
+                    prof_wait = prof_gpu = prof_moe = prof_moe_wall = prof_cpu = 0;
+                }
+                if (capture_rows)
+                    memcpy(capture_rows + (size_t)s * cfg.D, (const float*)bCap.contents + (size_t)(pos - T) * cfg.D,
+                           (size_t)T * cfg.D * 4);
+                if (last && hidden_out) memcpy(hidden_out, bFinal.contents, cfg.D * 4);
+                if (last && logits_out) memcpy(logits_out, bLogits.contents, (size_t)cfg.vocab * 4);
+            }
+        }
+    }
+
+    // Talker resize MLP over N rows: y = fc2(silu(fc1(x) + b1)) + b2, x [N, in] -> y [N, out]
+    void resize_mlp(const std::string& pfx, const float* x, uint32_t N, float* y) {
+        const auto& w1 = res.get(pfx + ".linear_fc1.weight");
+        const auto& w2 = res.get(pfx + ".linear_fc2.weight");
+        uint32_t in = w1.shape[1] * 8, mid = w1.shape[0], out = w2.shape[0], act1 = 1, act0 = 0;
+        Q4W f1 = q4w(pfx + ".linear_fc1"), f2 = q4w(pfx + ".linear_fc2");
+        size_t b1 = res.get(pfx + ".linear_fc1.bias").offset, b2 = res.get(pfx + ".linear_fc2.bias").offset;
+        for (uint32_t s = 0; s < N; s += TMAX) {
+            @autoreleasepool {
+                uint32_t T = std::min(TMAX, N - s), n1 = T * mid, n2 = T * out;
+                memcpy(bPIn.contents, x + (size_t)s * in, (size_t)T * in * 4);
+                id<MTLCommandBuffer> cb = [q commandBuffer];
+                id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                lin(enc, f1, bPIn, 0, bPMid, 0, mid, in, T);
+                [enc setComputePipelineState:pBiasAct];
+                [enc setBuffer:bPMid offset:0 atIndex:0];
+                [enc setBuffer:res.buf offset:b1 atIndex:1];
+                [enc setBytes:&mid length:4 atIndex:2];
+                [enc setBytes:&act1 length:4 atIndex:3];
+                [enc setBytes:&n1 length:4 atIndex:4];
+                [enc dispatchThreads:MTLSizeMake(n1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                lin(enc, f2, bPMid, 0, bPOut, 0, out, mid, T);
+                [enc setComputePipelineState:pBiasAct];
+                [enc setBuffer:bPOut offset:0 atIndex:0];
+                [enc setBuffer:res.buf offset:b2 atIndex:1];
+                [enc setBytes:&out length:4 atIndex:2];
+                [enc setBytes:&act0 length:4 atIndex:3];
+                [enc setBytes:&n2 length:4 atIndex:4];
+                [enc dispatchThreads:MTLSizeMake(n2, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                [enc endEncoding];
+                [cb commit];
+                [cb waitUntilCompleted];
+                memcpy(y + (size_t)s * out, bPOut.contents, (size_t)T * out * 4);
+            }
         }
     }
 
@@ -1704,10 +2155,22 @@ struct Engine::Impl {
     uint32_t accept_layer = 0;
     Stats st;
     std::string dir;
-    std::mt19937_64 rng;
+    uint64_t runs = 0;
+    // GPU Talker frame: picks, codec embedding, input assembly
+    id<MTLComputePipelineState> pPick = nil, pEmbedQ4 = nil, pAdd2 = nil, pCopy = nil;
+    id<MTLBuffer> bC0 = nil, bCounts = nil, bCodes = nil, bTrail = nil, bTtsPad = nil;
+    uint32_t codes_cap = 0, trail_cap = 0;
+    double prof_cp = 0, prof_tk = 0;
+    std::vector<float> tts_bos, tts_eos, tts_pad;  // text_projection of the TTS control tokens (constant)
 
     ~Impl() { if (embed_fd >= 0) close(embed_fd); }
-    void mark() { st.peak_footprint_mib = std::max(st.peak_footprint_mib, footprint_mib()); }
+    void mark(const char* at = nullptr) {
+        double f = footprint_mib();
+        st.peak_footprint_mib = std::max(st.peak_footprint_mib, f);
+        static const bool show = getenv("UOMNI_MEM") != nullptr;
+        if (show && at) fprintf(stderr, "[mem] %-14s %.0f MiB (Metal allocated %.0f MiB)\n", at, f,
+                                [ctx.dev currentAllocatedSize] / 1048576.0);
+    }
     int32_t cfg_int(NSDictionary* d, const char* k) { return [d[@(k)] intValue]; }
 };
 
@@ -1760,11 +2223,15 @@ bool Engine::load(const std::string& bundle_dir, const Options& opt, std::string
         tk.vocab = m.cfg_int(kt, "vocab_size"); tk.head = "codec_head"; tk.eps = [kt[@"rms_norm_eps"] floatValue];
 
         if (!m.thinker.init(m.ctx, bundle_dir, slabs, th, opt.thinker_slots, opt.max_seq, err)) return false;
-        if (!m.talker.init(m.ctx, bundle_dir, slabs, tk, opt.talker_slots, opt.max_seq, err)) return false;
-        m.cp.init(m.ctx, m.talker.res);
-        if (!load_slab(m.ctx, bundle_dir, slabs, "code2wav", m.c2w_slab, err)) return false;
+        if (!m.talker.init(m.ctx, bundle_dir, slabs, tk, opt.talker_slots, opt.max_seq, err, opt.map_cold)) return false;
+        m.cp.init(m.ctx, m.talker.res, opt.cp_q8);
+        m.thinker.tail_skip = opt.tail_skip;
+        m.talker.tail_skip = opt.tail_skip ? std::max(opt.tail_skip * m.talker.cfg.topK / m.thinker.cfg.topK, 4u) : 0;
+        m.cp.cmdQ = m.talker.q;  // the CodePredictor runs inside the Talker's frame command buffers
+        if (!load_slab(m.ctx, bundle_dir, slabs, "code2wav", m.c2w_slab, err, opt.map_cold)) return false;
         m.c2w.init(m.ctx, m.c2w_slab);
-        if (!load_slab(m.ctx, bundle_dir, slabs, "aut", m.aut_slab, err)) return false;
+        m.c2w.cmdQ = m.ctx.queue();
+        if (!load_slab(m.ctx, bundle_dir, slabs, "aut", m.aut_slab, err, opt.map_cold)) return false;
         m.aut.init(m.ctx, m.aut_slab);
         m.aut_loaded = true;
 
@@ -1785,8 +2252,15 @@ bool Engine::load(const std::string& bundle_dir, const Options& opt, std::string
             if (g[@"talker_top_p"]) m.opt.talker_top_p = [g[@"talker_top_p"] floatValue];
             if (g[@"talker_repetition_penalty"]) m.opt.talker_repetition_penalty = [g[@"talker_repetition_penalty"] floatValue];
         }
-        m.rng.seed(opt.seed);
-        m.mark();
+        m.pPick = m.ctx.pso("tk_pick_token");
+        m.pEmbedQ4 = m.ctx.pso("tk_q4_embed_f32");
+        m.pAdd2 = m.ctx.pso("tk_add2_f32");
+        m.pCopy = m.ctx.pso("tk_copy_f32");
+        m.bC0 = m.ctx.buf(m.talker.cfg.D * 4, MTLResourceStorageModePrivate);
+        m.bCounts = m.ctx.buf(m.talker.cfg.vocab * 4, MTLResourceStorageModeShared);
+        m.bTtsPad = m.ctx.buf(m.talker.cfg.D * 4, MTLResourceStorageModeShared);
+        m.ctx.sync_residency();
+        m.mark("after load");
         if (opt.verbose)
             fprintf(stderr, "[uomni] loaded %s | thinker %u slots, talker %u slots | footprint %.0f MiB\n",
                     bundle_dir.c_str(), m.thinker.cap, m.talker.cap, footprint_mib());
@@ -1795,6 +2269,8 @@ bool Engine::load(const std::string& bundle_dir, const Options& opt, std::string
 }
 
 void Engine::release_aut() {
+    impl_->ctx.drop(impl_->aut_slab.buf);
+    impl_->ctx.sync_residency();
     impl_->aut.slab = nil;
     impl_->aut.scratchW = nil;
     impl_->aut_slab.buf = nil;
@@ -1812,6 +2288,7 @@ std::vector<float> Engine::encode_audio(const std::vector<float>& mel, uint32_t 
     double t0 = now_ms();
     auto out = impl_->aut.encode_mel(mel, T_mel, n_audio);
     impl_->st.aut_ms = now_ms() - t0;
+    impl_->mark("after AuT");
     impl_->mark();
     return out;
 }
@@ -1880,19 +2357,24 @@ void Engine::codes_embed_sum(const int32_t codes[16], float* sum_emb) {
     }
 }
 
-std::vector<float> Engine::code2wav(const std::vector<int32_t>& codes, uint32_t chunk, uint32_t left) {
+// Code2Wav over frames [start, end) of codes [F, 16], re-decoding up to `left` frames of left context.
+static std::vector<float> c2w_range(Code2WavEngine& c2w, const int32_t* codes, uint32_t start, uint32_t end, uint32_t left) {
     const uint32_t up = 1920;  // 8*5*4*3 (upsample_rates) * 2*2 (upsampling_ratios)
+    uint32_t ctx0 = start > left ? start - left : 0, T = end - ctx0;
+    std::vector<int32_t> qt((size_t)16 * T);  // [16, T] codebook-major
+    for (uint32_t t = 0; t < T; ++t)
+        for (uint32_t q = 0; q < 16; ++q) qt[(size_t)q * T + t] = codes[(size_t)(ctx0 + t) * 16 + q];
+    auto w = c2w.decode_chunk(qt.data(), T, nullptr);
+    size_t from = (size_t)(start - ctx0) * up, n = (size_t)(end - start) * up;
+    return std::vector<float>(w.begin() + std::min(w.size(), from), w.begin() + std::min(w.size(), from + n));
+}
+
+std::vector<float> Engine::code2wav(const std::vector<int32_t>& codes, uint32_t chunk, uint32_t left) {
     uint32_t F = (uint32_t)(codes.size() / 16);
     std::vector<float> wav;
-    wav.reserve((size_t)F * up);
     for (uint32_t start = 0; start < F; start += chunk) {
-        uint32_t end = std::min(F, start + chunk), ctx0 = start > left ? start - left : 0, T = end - ctx0;
-        std::vector<int32_t> qt((size_t)16 * T);  // [16, T] codebook-major
-        for (uint32_t t = 0; t < T; ++t)
-            for (uint32_t q = 0; q < 16; ++q) qt[(size_t)q * T + t] = codes[(size_t)(ctx0 + t) * 16 + q];
-        auto w = impl_->c2w.decode_chunk(qt.data(), T, nullptr);
-        size_t from = (size_t)(start - ctx0) * up, n = (size_t)(end - start) * up;
-        wav.insert(wav.end(), w.begin() + from, w.begin() + std::min(w.size(), from + n));
+        auto w = c2w_range(impl_->c2w, codes.data(), start, std::min(F, start + chunk), left);
+        wav.insert(wav.end(), w.begin(), w.end());
         impl_->mark();
     }
     return wav;
@@ -1900,10 +2382,28 @@ std::vector<float> Engine::code2wav(const std::vector<int32_t>& codes, uint32_t 
 
 std::string Engine::decode_text(const std::vector<int32_t>& ids) const { return impl_->tok.decode(ids); }
 
-bool Engine::talker_inputs(const std::vector<int32_t>& ids, uint32_t prompt_len, const std::vector<float>& hidden,
+void Engine::thinker_prefill(const float* emb, uint32_t n, float* logits, float* accept_hidden_rows) {
+    impl_->thinker.prefill(emb, n, logits, nullptr, accept_hidden_rows ? (int)impl_->accept_layer : -1, accept_hidden_rows);
+}
+
+namespace {
+// Talker projections of N rows (text_projection of Thinker embeddings, hidden_projection of layer-24 hiddens).
+std::vector<float> project_rows(MoEDecoder& talker, const char* name, const std::vector<const float*>& rows, uint32_t in) {
+    std::vector<float> x(rows.size() * in), y(rows.size() * talker.cfg.D);
+    for (size_t i = 0; i < rows.size(); ++i) memcpy(&x[i * in], rows[i], in * 4);
+    if (!rows.empty()) talker.resize_mlp(name, x.data(), (uint32_t)rows.size(), y.data());
+    return y;
+}
+}  // namespace
+
+// Talker prefill rows: user turn (audio rows through hidden_projection of the layer-24 hidden, text rows through
+// text_projection) + the 9-row assistant prefix (text track over codec track). Needs the first 4 assistant tokens
+// (im_start, assistant, newline, first answer token). Sets asst_start to the assistant segment start.
+bool Engine::talker_prefix(const std::vector<int32_t>& ids, uint32_t prompt_len, const std::vector<float>& hidden,
                            const std::vector<float>& embeds, const std::string& speaker, std::vector<float>& talker_in,
-                           std::vector<float>& trailing, std::vector<float>& tts_pad, std::string& err) {
+                           uint32_t& asst_start, std::string& err) {
     Impl& m = *impl_;
+    Engine& eng = *this;
     NSDictionary* cfg = m.config;
     NSDictionary* kc = cfg[@"talker_config"];
     const uint32_t Dt = m.thinker.cfg.D, Dk = m.talker.cfg.D;
@@ -1912,69 +2412,96 @@ bool Engine::talker_inputs(const std::vector<int32_t>& ids, uint32_t prompt_len,
             audio = m.cfg_int(cfg[@"thinker_config"], "audio_token_id");
     NSNumber* spk = kc[@"speaker_id"][[@(speaker.c_str()) lowercaseString]];
     if (!spk) { err = "unknown speaker " + speaker; return false; }
-
-    auto text_proj = [&](const float* x) { std::vector<float> y(Dk); m.talker.resize_mlp("text_projection", x, y.data()); return y; };
-    auto hidden_proj = [&](const float* x) { std::vector<float> y(Dk); m.talker.resize_mlp("hidden_projection", x, y.data()); return y; };
-    auto special = [&](const char* key) { auto e = thinker_embed(m.cfg_int(cfg, key)); return text_proj(e.data()); };
-    std::vector<float> tts_bos = special("tts_bos_token_id"), tts_eos = special("tts_eos_token_id");
-    tts_pad = special("tts_pad_token_id");
-
+    if (m.tts_pad.empty()) {
+        std::vector<std::vector<float>> e = {eng.thinker_embed(m.cfg_int(cfg, "tts_bos_token_id")),
+                                             eng.thinker_embed(m.cfg_int(cfg, "tts_eos_token_id")),
+                                             eng.thinker_embed(m.cfg_int(cfg, "tts_pad_token_id"))};
+        auto y = project_rows(m.talker, "text_projection", {e[0].data(), e[1].data(), e[2].data()}, Dt);
+        m.tts_bos.assign(y.begin(), y.begin() + Dk);
+        m.tts_eos.assign(y.begin() + Dk, y.begin() + 2 * Dk);
+        m.tts_pad.assign(y.begin() + 2 * Dk, y.end());
+        memcpy(m.bTtsPad.contents, m.tts_pad.data(), Dk * 4);
+    }
     std::vector<uint32_t> starts;
     for (uint32_t i = 0; i < prompt_len; ++i) if (ids[i] == im_start) starts.push_back(i);
     starts.push_back((uint32_t)ids.size());
     talker_in.clear();
-    trailing.clear();
-    auto push = [&](std::vector<float>& dst, const std::vector<float>& v) { dst.insert(dst.end(), v.begin(), v.end()); };
+    bool have_asst = false;
     for (size_t s = 0; s + 1 < starts.size(); ++s) {
         uint32_t a = starts[s], b = starts[s + 1];
         int32_t role = ids[a + 1];
         if (role == sys) continue;
         if (role == user) {
-            for (uint32_t p = a; p < b; ++p)
-                push(talker_in, ids[p] == audio ? hidden_proj(&hidden[(size_t)p * Dt]) : text_proj(&embeds[(size_t)p * Dt]));
+            std::vector<const float*> hr, tr;
+            for (uint32_t p = a; p < b; ++p) (ids[p] == audio ? hr : tr).push_back(ids[p] == audio ? &hidden[(size_t)p * Dt] : &embeds[(size_t)p * Dt]);
+            auto hy = project_rows(m.talker, "hidden_projection", hr, Dt), ty = project_rows(m.talker, "text_projection", tr, Dt);
+            size_t hi = 0, ti = 0;
+            for (uint32_t p = a; p < b; ++p) {
+                const float* r = ids[p] == audio ? &hy[hi++ * Dk] : &ty[ti++ * Dk];
+                talker_in.insert(talker_in.end(), r, r + Dk);
+            }
         } else if (role == asst && s + 2 == starts.size()) {
-            std::vector<std::vector<float>> ah;
-            for (uint32_t p = a; p < b; ++p) ah.push_back(text_proj(&embeds[(size_t)p * Dt]));
-            if (ah.size() < 5) { err = "assistant segment shorter than 5 tokens"; return false; }
+            if (b - a < 4) { err = "assistant segment shorter than 4 tokens"; return false; }
+            auto ah = project_rows(m.talker, "text_projection", {&embeds[(size_t)a * Dt], &embeds[(size_t)(a + 1) * Dt],
+                                                                 &embeds[(size_t)(a + 2) * Dt], &embeds[(size_t)(a + 3) * Dt]}, Dt);
             // text track: im_start assistant \n, 4 x tts_pad, tts_bos, first answer token
-            std::vector<std::vector<float>> text = {ah[0], ah[1], ah[2], tts_pad, tts_pad, tts_pad, tts_pad, tts_bos, ah[3]};
+            const float* text[9] = {&ah[0], &ah[Dk], &ah[2 * Dk], m.tts_pad.data(), m.tts_pad.data(), m.tts_pad.data(),
+                                    m.tts_pad.data(), m.tts_bos.data(), &ah[3 * Dk]};
             // codec track: 3 x zero, nothink, think_bos, think_eos, speaker, codec_pad, codec_bos
             int32_t codec[6] = {m.cfg_int(kc, "codec_nothink_id"), m.cfg_int(kc, "codec_think_bos_id"),
                                 m.cfg_int(kc, "codec_think_eos_id"), spk.intValue, m.cfg_int(kc, "codec_pad_id"),
                                 m.cfg_int(kc, "codec_bos_id")};
             for (int i = 0; i < 9; ++i) {
-                std::vector<float> row = text[i];
+                std::vector<float> row(text[i], text[i] + Dk);
                 if (i >= 3) {
-                    auto ce = codec_embed(codec[i - 3]);
+                    auto ce = eng.codec_embed(codec[i - 3]);
                     for (uint32_t d = 0; d < Dk; ++d) row[d] += ce[d];
                 }
-                push(talker_in, row);
+                talker_in.insert(talker_in.end(), row.begin(), row.end());
             }
-            for (size_t i = 4; i < ah.size(); ++i) push(trailing, ah[i]);
-            push(trailing, tts_eos);
+            asst_start = a;
+            have_asst = true;
         }
     }
-    if (trailing.empty()) { err = "no assistant turn after the prompt"; return false; }
+    if (!have_asst) { err = "no assistant turn after the prompt"; return false; }
+    return true;
+}
+
+bool Engine::talker_inputs(const std::vector<int32_t>& ids, uint32_t prompt_len, const std::vector<float>& hidden,
+                           const std::vector<float>& embeds, const std::string& speaker, std::vector<float>& talker_in,
+                           std::vector<float>& trailing, std::vector<float>& tts_pad, std::string& err) {
+    Impl& m = *impl_;
+    uint32_t a = 0;
+    if (!talker_prefix(ids, prompt_len, hidden, embeds, speaker, talker_in, a, err)) return false;
+    std::vector<const float*> rows;
+    for (size_t p = a + 4; p < ids.size(); ++p) rows.push_back(&embeds[p * m.thinker.cfg.D]);
+    trailing = project_rows(m.talker, "text_projection", rows, m.thinker.cfg.D);
+    trailing.insert(trailing.end(), m.tts_eos.begin(), m.tts_eos.end());
+    tts_pad = m.tts_pad;
     return true;
 }
 
 bool Engine::speech_to_speech(const std::vector<float>& wav16k, const std::string& speaker, uint32_t max_tokens,
-                              uint32_t max_frames, Reply& out, std::string& err) {
+                              uint32_t max_frames, Reply& out, std::string& err, const AudioSink& sink,
+                              const TextSink& text_sink) {
     Impl& m = *impl_;
     if (!m.aut_loaded) { err = "audio encoder released"; return false; }
-    const uint32_t Dt = m.thinker.cfg.D, Dk = m.talker.cfg.D, V = m.thinker.cfg.vocab;
+    const double t_start = now_ms();
+    const uint32_t Dt = m.thinker.cfg.D, Dk = m.talker.cfg.D, V = m.thinker.cfg.vocab, KV = m.talker.cfg.vocab;
     const int32_t eos = m.cfg_int(m.config, "im_end_token_id");
     const int32_t audio_id = m.cfg_int(m.config[@"thinker_config"], "audio_token_id");
     const int32_t codec_eos = m.cfg_int(m.config[@"talker_config"], "codec_eos_token_id");
+    m.st = Stats{};
+    m.thinker.hits = m.thinker.misses = m.talker.hits = m.talker.misses = m.thinker.skipped = m.talker.skipped = 0;
 
     uint32_t T_mel = 0, n_audio = 0;
     auto mel = this->mel(wav16k, T_mel);
     auto audio = encode_audio(mel, T_mel, n_audio);
+    out = Reply{};
     out.ids = build_prompt(n_audio);
     out.prompt_len = (uint32_t)out.ids.size();
-    uint32_t P = out.prompt_len, ai = 0;
-
-    // Thinker prefill
+    const uint32_t P = out.prompt_len;
+    uint32_t ai = 0;
     out.thinker_embeds.assign((size_t)P * Dt, 0.f);
     out.thinker_hidden.assign((size_t)P * Dt, 0.f);
     for (uint32_t p = 0; p < P; ++p) {
@@ -1987,87 +2514,202 @@ bool Engine::speech_to_speech(const std::vector<float>& wav16k, const std::strin
             memcpy(dst, e.data(), Dt * 4);
         }
     }
+
+    // Thinker prefill: the whole prompt layer by layer
     std::vector<float> logits(V);
     double t0 = now_ms();
     m.thinker.reset();
-    for (uint32_t p = 0; p < P; ++p)
-        thinker_step(&out.thinker_embeds[(size_t)p * Dt], p + 1 == P ? logits.data() : nullptr, &out.thinker_hidden[(size_t)p * Dt]);
+    thinker_prefill(out.thinker_embeds.data(), P, logits.data(), out.thinker_hidden.data());
     m.st.thinker_prefill_ms = now_ms() - t0;
     m.st.prompt_tokens = P;
-    m.mark();
+    m.mark("after prefill");
 
-    // Thinker greedy decode; the EOS token is embedded and run too (Talker reads its embedding)
-    t0 = now_ms();
+    // Thinker decode, one token at a time on demand; the EOS token is embedded and run too (the Talker reads it)
     int32_t tok = argmax(logits.data(), V);
-    for (uint32_t i = 0; i < max_tokens; ++i) {
+    bool think_done = false;
+    auto think_one = [&]() {
+        double t = now_ms();
         out.ids.push_back(tok);
         auto e = thinker_embed(tok);
         out.thinker_embeds.insert(out.thinker_embeds.end(), e.begin(), e.end());
         out.thinker_hidden.resize(out.thinker_hidden.size() + Dt);
-        thinker_step(e.data(), tok == eos ? nullptr : logits.data(), &out.thinker_hidden[out.thinker_hidden.size() - Dt]);
-        if (tok == eos) break;
-        tok = argmax(logits.data(), V);
+        bool last = tok == eos || out.ids.size() - P >= max_tokens;
+        thinker_step(e.data(), last ? nullptr : logits.data(), &out.thinker_hidden[out.thinker_hidden.size() - Dt]);
+        if (!last) tok = argmax(logits.data(), V);
+        think_done = last;
+        if (last && text_sink) text_sink(decode_text(std::vector<int32_t>(out.ids.begin() + P, out.ids.end())));
+        m.st.thinker_decode_ms += now_ms() - t;
+    };
+    think_one();
+
+    // Talker prefill as soon as the first answer token exists
+    uint32_t a = 0;
+    t0 = now_ms();
+    if (!talker_prefix(out.ids, P, out.thinker_hidden, out.thinker_embeds, speaker, out.talker_in, a, err)) return false;
+    const uint32_t L = (uint32_t)(out.talker_in.size() / Dk);
+    std::vector<float> clog(KV);
+    m.talker.reset();
+    m.talker.prefill(out.talker_in.data(), L, clog.data(), nullptr, -1, nullptr);
+    m.st.talker_prefill_ms = now_ms() - t0;
+    m.mark("after talker pf");
+
+    // GPU frame state
+    if (m.codes_cap < max_frames + 1) {
+        m.codes_cap = max_frames + 1;
+        m.ctx.drop(m.bCodes);
+        m.bCodes = m.ctx.buf((size_t)m.codes_cap * 16 * 4, MTLResourceStorageModeShared);
     }
-    m.st.thinker_decode_ms = now_ms() - t0;
+    if (m.trail_cap < max_tokens + 2) {
+        m.trail_cap = max_tokens + 2;
+        m.ctx.drop(m.bTrail);
+        m.bTrail = m.ctx.buf((size_t)m.trail_cap * Dk * 4, MTLResourceStorageModeShared);
+    }
+    m.ctx.sync_residency();
+    memset(m.bCounts.contents, 0, (size_t)KV * 4);
+    const Options& o = m.opt;
+    const uint32_t seed = (uint32_t)(o.seed * 0x9E3779B97F4A7C15ull >> 32) ^ (uint32_t)(m.runs++ * 0x632BE5ABu);
+    PickParams pc0{KV, 1u << (32 - __builtin_clz(KV - 1)), codec_eos, o.greedy ? KV : (KV > 1024 ? KV - 1024 : 0),
+                   o.greedy ? 1u : 0u, o.talker_temperature, o.talker_top_k, o.talker_top_p, o.talker_repetition_penalty,
+                   o.greedy ? 0u : 1u, seed, 0, 0};
+    PickParams pcp{2048, 2048, -1, 2048, o.greedy ? 1u : 0u, o.cp_temperature, o.cp_top_k, o.cp_top_p, 1.0f, 0,
+                   seed ^ 0xA5A5A5A5u, 0, 0};
+    const auto& ce = m.talker.res;
+    const size_t cew = ce.get("model.codec_embedding.weight").offset, ces = ce.get("model.codec_embedding.scales").offset,
+                 ceb = ce.get("model.codec_embedding.biases").offset;
+
+    // trailing text rows: answer tokens 1.. through text_projection, then tts_eos once the Thinker is done
+    uint32_t rows = 0;
+    bool eos_row = false;
+    auto fill_trailing = [&]() {
+        uint32_t G = (uint32_t)out.ids.size() - P;  // generated tokens so far
+        std::vector<const float*> pend;
+        for (uint32_t g = rows + 1; g < G; ++g) pend.push_back(&out.thinker_embeds[(size_t)(P + g) * Dt]);
+        if (!pend.empty()) {
+            auto y = project_rows(m.talker, "text_projection", pend, Dt);
+            memcpy((float*)m.bTrail.contents + (size_t)rows * Dk, y.data(), y.size() * 4);
+            out.trailing.insert(out.trailing.end(), y.begin(), y.end());
+            rows += (uint32_t)pend.size();
+        }
+        if (think_done && !eos_row) {
+            memcpy((float*)m.bTrail.contents + (size_t)rows * Dk, m.tts_eos.data(), Dk * 4);
+            out.trailing.insert(out.trailing.end(), m.tts_eos.begin(), m.tts_eos.end());
+            ++rows;
+            eos_row = true;
+        }
+    };
+
+    // Code2Wav streaming: a short first chunk for time-to-first-audio, then larger chunks
+    uint32_t emitted = 0;
+    auto emit = [&](uint32_t upto) {
+        if (upto <= emitted) return;
+        double t = now_ms();
+        auto w = c2w_range(m.c2w, out.codes.data(), emitted, upto, o.c2w_left_context);
+        m.st.code2wav_ms += now_ms() - t;
+        if (emitted == 0) m.st.first_audio_ms = now_ms() - t_start;
+        out.wav.insert(out.wav.end(), w.begin(), w.end());
+        if (sink) sink(w.data(), w.size());
+        emitted = upto;
+        m.mark("after c2w chunk");
+    };
+
+    // Frames are pipelined (D19): frame f is encoded on the CPU while frame f - 1 runs on the GPU; the CPU only needs
+    // a frame's c0 to stop at codec EOS, so the frame after EOS is computed and dropped.
+    auto encode = [&](uint32_t f) -> id<MTLCommandBuffer> {
+        id<MTLCommandBuffer> cb = [m.talker.q commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        PickParams p = pc0;
+        p.out_index = f * 16;
+        p.counter = f * 16;
+        uint32_t zero = 0, idx = 0;
+        [enc setComputePipelineState:m.pPick];
+        [enc setBuffer:m.talker.bLogits offset:0 atIndex:0];
+        [enc setBuffer:m.bCounts offset:0 atIndex:1];
+        [enc setBuffer:m.bCodes offset:0 atIndex:2];
+        [enc setBytes:&p length:sizeof(p) atIndex:3];
+        [enc setBytes:&zero length:4 atIndex:4];
+        uint32_t no_emb[2] = {0, 0};
+        [enc setBytes:no_emb length:8 atIndex:5];
+        [enc setBuffer:m.bCounts offset:0 atIndex:6];
+        [enc setBuffer:m.bCounts offset:0 atIndex:7];
+        [enc setBuffer:m.bCounts offset:0 atIndex:8];
+        [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1024, 1, 1)];
+        [enc setComputePipelineState:m.pEmbedQ4];
+        [enc setBuffer:ce.buf offset:cew atIndex:0];
+        [enc setBuffer:ce.buf offset:ces atIndex:1];
+        [enc setBuffer:ce.buf offset:ceb atIndex:2];
+        [enc setBuffer:m.bCodes offset:(size_t)f * 64 atIndex:3];
+        [enc setBytes:&idx length:4 atIndex:4];
+        [enc setBuffer:m.bC0 offset:0 atIndex:5];
+        [enc setBuffer:m.cp.bSumEmb offset:0 atIndex:6];
+        [enc setBytes:&Dk length:4 atIndex:7];
+        [enc dispatchThreads:MTLSizeMake(Dk, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        m.talker.copy(enc, m.cp.bX, 0, m.talker.bFinal, 0, Dk);
+        PickParams q = pcp;
+        q.counter = f * 16;
+        m.cp.encode_frame(enc, m.bC0, m.bCodes, (size_t)f * 64, m.pPick, m.pCopy, q);
+        [enc setComputePipelineState:m.pAdd2];
+        [enc setBuffer:m.talker.bX offset:0 atIndex:0];
+        [enc setBuffer:m.cp.bSumEmb offset:0 atIndex:1];
+        if (f < rows) [enc setBuffer:m.bTrail offset:(size_t)f * Dk * 4 atIndex:2];
+        else [enc setBuffer:m.bTtsPad offset:0 atIndex:2];
+        [enc setBytes:&Dk length:4 atIndex:3];
+        [enc dispatchThreads:MTLSizeMake(Dk, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        [enc endEncoding];
+        if (m.talker.prof) {  // time the CodePredictor half and the Talker half separately
+            [cb commit];
+            [cb waitUntilCompleted];
+            m.prof_cp += (cb.GPUEndTime - cb.GPUStartTime) * 1000.0;
+            cb = [m.talker.q commandBuffer];
+        }
+        m.talker.forward(1, true, -1, cb);
+        [cb commit];
+        return cb;
+    };
+    id<MTLCommandBuffer> prev = nil;
+    auto finish = [&](uint32_t f, id<MTLCommandBuffer> cb) -> bool {  // false at codec EOS
+        double t = now_ms();
+        [cb waitUntilCompleted];
+        m.st.frame_ms += now_ms() - t;
+        if (m.talker.prof) m.prof_tk += (cb.GPUEndTime - cb.GPUStartTime) * 1000.0;
+        const int32_t* fc = (const int32_t*)m.bCodes.contents + (size_t)f * 16;
+        if (fc[0] == codec_eos) return false;
+        out.codes.insert(out.codes.end(), fc, fc + 16);
+        uint32_t F = f + 1;
+        if (emitted == 0 ? F >= o.c2w_first : F - emitted >= o.c2w_chunk) emit(F);
+        return true;
+    };
+    for (uint32_t f = 0; f < max_frames; ++f) {
+        while (!think_done && out.ids.size() - P < f + 2) think_one();  // frame f reads answer token f + 1
+        fill_trailing();
+        id<MTLCommandBuffer> cb;
+        @autoreleasepool {
+            double t = now_ms();
+            cb = encode(f);
+            m.st.frame_ms += now_ms() - t;
+        }
+        bool more = !prev || finish(f - 1, prev);
+        prev = cb;
+        if (!more) { [cb waitUntilCompleted]; prev = nil; break; }
+    }
+    if (prev) finish((uint32_t)(out.codes.size() / 16), prev);
+    while (!think_done) think_one();
+    emit((uint32_t)(out.codes.size() / 16));
+    if (m.talker.prof && !out.codes.empty()) {
+        double F = (double)(out.codes.size() / 16);
+        fprintf(stderr, "[prof] frame GPU: picks+CodePredictor %.2f ms, Talker %.2f ms\n", m.prof_cp / F, m.prof_tk / F);
+        m.prof_cp = m.prof_tk = 0;
+    }
+
     m.st.gen_tokens = (uint32_t)out.ids.size() - P;
+    m.st.frames = (uint32_t)(out.codes.size() / 16);
     m.st.thinker_hits = m.thinker.hits;
     m.st.thinker_misses = m.thinker.misses;
-    out.text = decode_text(std::vector<int32_t>(out.ids.begin() + P, out.ids.end()));
-    if (m.opt.verbose) fprintf(stderr, "[uomni] thinker: %s\n", out.text.c_str());
-
-    // Talker + CodePredictor, greedy
-    std::vector<float> tts_pad;
-    if (!talker_inputs(out.ids, P, out.thinker_hidden, out.thinker_embeds, speaker, out.talker_in, out.trailing, tts_pad, err))
-        return false;
-    uint32_t L = (uint32_t)(out.talker_in.size() / Dk), R = (uint32_t)(out.trailing.size() / Dk);
-    std::vector<float> clog(m.talker.cfg.vocab), hid(Dk), sum(Dk), emb(Dk);
-    t0 = now_ms();
-    m.talker.reset();
-    for (uint32_t p = 0; p < L; ++p)
-        talker_step(&out.talker_in[(size_t)p * Dk], p + 1 == L ? clog.data() : nullptr, p + 1 == L ? hid.data() : nullptr);
-    m.st.talker_prefill_ms = now_ms() - t0;
-    const Options& o = m.opt;
-    const size_t KV = clog.size();
-    std::vector<int32_t> history;
-    auto pick_c0 = [&]() -> int32_t {
-        if (o.greedy) return argmax(clog.data(), KV);
-        for (size_t i = KV > 1024 ? KV - 1024 : 0; i < KV; ++i)
-            if ((int32_t)i != codec_eos) clog[i] = -INFINITY;  // control codes are never sampled
-        std::vector<int32_t> seen = history;
-        std::sort(seen.begin(), seen.end());
-        seen.erase(std::unique(seen.begin(), seen.end()), seen.end());
-        for (int32_t t : seen) clog[t] = clog[t] < 0 ? clog[t] * o.talker_repetition_penalty : clog[t] / o.talker_repetition_penalty;
-        return sample(clog.data(), KV, o.talker_temperature, o.talker_top_k, o.talker_top_p, m.rng);
-    };
-    auto pick_cp = [&](const float* l, int n) { return (int)sample(l, (size_t)n, o.cp_temperature, o.cp_top_k, o.cp_top_p, m.rng); };
-    int32_t c0 = pick_c0();
-    out.codes.clear();
-    double cp_ms = 0;
-    t0 = now_ms();
-    for (uint32_t step = 0; step < max_frames && c0 != codec_eos; ++step) {
-        int32_t codes[16];
-        double tc = now_ms();
-        auto ce = codec_embed(c0);
-        if (o.greedy) m.cp.predict_frame(hid.data(), ce.data(), c0, codes, sum.data());
-        else m.cp.predict_frame_sampled(hid.data(), ce.data(), c0, codes, sum.data(), pick_cp);
-        cp_ms += now_ms() - tc;
-        history.push_back(c0);
-        const float* text = step < R ? &out.trailing[(size_t)step * Dk] : tts_pad.data();
-        for (uint32_t d = 0; d < Dk; ++d) emb[d] = sum[d] + text[d];
-        talker_step(emb.data(), clog.data(), hid.data());
-        out.codes.insert(out.codes.end(), codes, codes + 16);
-        c0 = pick_c0();
-    }
-    m.st.talker_ms = now_ms() - t0 - cp_ms;
-    m.st.cp_ms = cp_ms;
-    m.st.frames = (uint32_t)(out.codes.size() / 16);
+    m.st.thinker_skipped = m.thinker.skipped;
+    m.st.mapped_resident_mib = m.ctx.mapped_resident_mib();
     m.st.talker_hits = m.talker.hits;
     m.st.talker_misses = m.talker.misses;
-    m.mark();
-
-    t0 = now_ms();
-    out.wav = code2wav(out.codes, m.opt.c2w_chunk, m.opt.c2w_left_context);
-    m.st.code2wav_ms = now_ms() - t0;
+    out.text = decode_text(std::vector<int32_t>(out.ids.begin() + P, out.ids.end()));
+    if (m.opt.verbose) fprintf(stderr, "[uomni] thinker: %s\n", out.text.c_str());
     m.mark();
     return true;
 }

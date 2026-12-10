@@ -2,7 +2,7 @@
 //
 //   undertow_omni BUNDLE --in question.wav --out answer.wav [--speaker ethan|chelsie|aiden]
 //                 [--max-tokens 200] [--max-frames 600] [--thinker-slots N] [--talker-slots N]
-//                 [--c2w-chunk 50] [--kernels engine/uomni_kernels.metal] [--greedy] [--seed N]
+//                 [--c2w-first 6] [--c2w-chunk 25] [--kernels engine/uomni_kernels.metal] [--greedy] [--seed N]
 //                 [--ref DIR] [--json OUT]
 //
 // --ref DIR (from tools/uomni_ref_dump.py) adds a node-by-node parity report against MLX: mel, AuT, prompt,
@@ -156,6 +156,14 @@ static void parity(Engine& eng, const std::string& ref, const std::vector<float>
     snprintf(buf, sizeof buf, "| next-token %d/%d agree (%d of the misses at margin < 0.25) | %.0f ms", agree, total,
              near_tie, tf_ms);
     line("Thinker hidden L24", compare(hid.data(), rhid.data(), hid.size(), Dt), buf);
+    {   // the same sequence as one layer-major prefill (what speech_to_speech runs on the prompt)
+        std::vector<float> hb(N * Dt), lb(eng.thinker_vocab());
+        eng.thinker_reset();
+        double tp = now_ms();
+        eng.thinker_prefill(emb.data(), (uint32_t)N, lb.data(), hb.data());
+        snprintf(buf, sizeof buf, "| %zu rows in %.0f ms (%.2f ms/row)", N, now_ms() - tp, (now_ms() - tp) / N);
+        line("Thinker prefill L24", compare(hb.data(), rhid.data(), hb.size(), Dt), buf);
+    }
     // 5. Talker inputs from the reference Thinker outputs
     std::vector<float> tin, trail, pad;
     std::string err;
@@ -215,12 +223,68 @@ static void parity(Engine& eng, const std::string& ref, const std::vector<float>
     line("Code2Wav chunk 50/25", compare(w_chunk.data(), rwav.data(), std::min(w_chunk.size(), rwav.size())));
 }
 
+// ---- Serve mode (D19): the model stays loaded; one JSON request per stdin line, events as stdout lines ----
+// in:  {"id": "...", "wav": "/path/question.wav", "max_tokens": 400, "max_frames": 1500, "speaker": "ethan"}
+// out: @@UOMNI {"t":"ready"} once, then per request {"t":"text"}, {"t":"audio","pcm":base64 int16 LE 24 kHz} chunks,
+//      and {"t":"done", stats} or {"t":"error"}. undertowd turns these into the /v1/voice/chat SSE stream.
+static void emit_event(NSDictionary* d) {
+    NSData* j = [NSJSONSerialization dataWithJSONObject:d options:0 error:nil];
+    printf("@@UOMNI %.*s\n", (int)j.length, (const char*)j.bytes);
+    fflush(stdout);
+}
+
+static int serve(Engine& eng, const std::string& default_speaker, uint32_t def_tokens, uint32_t def_frames) {
+    emit_event(@{@"t": @"ready"});
+    std::string line;
+    char buf[1 << 16];
+    while (fgets(buf, sizeof buf, stdin)) {
+        @autoreleasepool {
+            line = buf;
+            NSData* raw = [NSData dataWithBytes:line.data() length:line.size()];
+            NSDictionary* req = [NSJSONSerialization JSONObjectWithData:raw options:0 error:nil];
+            if (![req isKindOfClass:[NSDictionary class]]) continue;
+            NSString* rid = req[@"id"] ?: @"";
+            std::string path = [req[@"wav"] ?: @"" UTF8String];
+            std::string speaker = req[@"speaker"] ? [req[@"speaker"] UTF8String] : default_speaker;
+            uint32_t mt = req[@"max_tokens"] ? [req[@"max_tokens"] unsignedIntValue] : def_tokens;
+            uint32_t mf = req[@"max_frames"] ? [req[@"max_frames"] unsignedIntValue] : def_frames;
+            std::string err;
+            std::vector<float> wav;
+            if (!read_audio_16k(path, wav, err)) { emit_event(@{@"t": @"error", @"id": rid, @"message": @(err.c_str())}); continue; }
+            double t0 = now_ms();
+            Reply r;
+            auto audio = [&](const float* pcm, size_t n) {
+                std::vector<int16_t> q(n);
+                for (size_t i = 0; i < n; ++i) q[i] = (int16_t)std::lrint(std::max(-1.0f, std::min(1.0f, pcm[i])) * 32767.0f);
+                NSData* d = [NSData dataWithBytes:q.data() length:n * 2];
+                emit_event(@{@"t": @"audio", @"id": rid, @"sr": @24000, @"pcm": [d base64EncodedStringWithOptions:0],
+                             @"at_ms": @((int)(now_ms() - t0))});
+            };
+            auto text = [&](const std::string& s) { emit_event(@{@"t": @"text", @"id": rid, @"text": @(s.c_str())}); };
+            if (!eng.speech_to_speech(wav, speaker, mt, mf, r, err, audio, text)) {
+                emit_event(@{@"t": @"error", @"id": rid, @"message": @(err.c_str())});
+                continue;
+            }
+            const Stats& s = eng.stats();
+            double wall = now_ms() - t0, audio_s = r.wav.size() / 24000.0;
+            emit_event(@{@"t": @"done", @"id": rid, @"text": @(r.text.c_str()), @"question_s": @(wav.size() / 16000.0),
+                         @"audio_s": @(audio_s), @"wall_ms": @(wall), @"first_audio_ms": @(s.first_audio_ms),
+                         @"prefill_ms_per_tok": @(s.thinker_prefill_ms / std::max(1u, s.prompt_tokens)),
+                         @"decode_tok_s": @(1000.0 * s.gen_tokens / std::max(1.0, s.thinker_decode_ms)),
+                         @"frame_ms": @(s.frame_ms / std::max(1u, s.frames)), @"realtime_x": @(audio_s * 1000.0 / std::max(1.0, wall)),
+                         @"peak_fp_gib": @(s.peak_footprint_mib / 1024.0)});
+        }
+    }
+    return 0;
+}
+
 int main(int argc, char** argv) {
     @autoreleasepool {
         setvbuf(stdout, nullptr, _IOLBF, 0);
         if (argc < 2) { fprintf(stderr, "usage: undertow_omni BUNDLE --in Q.wav --out A.wav [options]\n"); return 2; }
         std::string bundle = argv[1], in, outp, ref, json, speaker = "ethan";
-        uint32_t max_tokens = 200, max_frames = 600;
+        uint32_t max_tokens = 200, max_frames = 600, repeat = 1;
+        bool serve_mode = false;
         Options opt;
         for (int i = 2; i < argc; ++i) {
             std::string a = argv[i];
@@ -233,15 +297,28 @@ int main(int argc, char** argv) {
             else if (a == "--thinker-slots") opt.thinker_slots = (uint32_t)std::stoul(next());
             else if (a == "--talker-slots") opt.talker_slots = (uint32_t)std::stoul(next());
             else if (a == "--c2w-chunk") opt.c2w_chunk = (uint32_t)std::stoul(next());
+            else if (a == "--repeat") repeat = (uint32_t)std::stoul(next());
+            else if (a == "--c2w-first") opt.c2w_first = (uint32_t)std::stoul(next());
             else if (a == "--kernels") opt.kernels = next();
             else if (a == "--ref") ref = next();
             else if (a == "--greedy") opt.greedy = true;
+            else if (a == "--cp-bf16") opt.cp_q8 = false;
+            else if (a == "--no-map") opt.map_cold = false;
+            else if (a == "--tail-skip") opt.tail_skip = (uint32_t)std::stoul(next());
+            else if (a == "--max-seq") opt.max_seq = (uint32_t)std::stoul(next());
             else if (a == "--seed") opt.seed = std::stoull(next());
             else if (a == "--json") json = next();
+            else if (a == "--serve") serve_mode = true;
             else { fprintf(stderr, "unknown option %s\n", a.c_str()); return 2; }
         }
         std::string err;
         std::vector<float> wav;
+        if (serve_mode) {
+            opt.verbose = false;
+            Engine eng;
+            if (!eng.load(bundle, opt, err)) { emit_event(@{@"t": @"error", @"message": @(err.c_str())}); return 1; }
+            return serve(eng, speaker, max_tokens, max_frames);
+        }
         if (in.empty() || !read_audio_16k(in, wav, err)) { fprintf(stderr, "input: %s\n", err.c_str()); return 1; }
         Engine eng;
         double t0 = now_ms();
@@ -251,9 +328,27 @@ int main(int argc, char** argv) {
         if (!ref.empty()) parity(eng, ref, wav);
 
         Reply r;
-        t0 = now_ms();
-        if (!eng.speech_to_speech(wav, speaker, max_tokens, max_frames, r, err)) { fprintf(stderr, "run: %s\n", err.c_str()); return 1; }
-        double wall = now_ms() - t0;
+        double wall = 0;
+        double b_pre = 1e9, b_dec = 0, b_frame = 1e9, b_first = 1e9, b_rt = 0;
+        for (uint32_t rep = 0; rep < repeat; ++rep) {  // the model stays loaded: later runs show warm steady state
+            t0 = now_ms();
+            if (!eng.speech_to_speech(wav, speaker, max_tokens, max_frames, r, err)) { fprintf(stderr, "run: %s\n", err.c_str()); return 1; }
+            wall = now_ms() - t0;
+            const Stats& s = eng.stats();
+            if (repeat > 1)
+                printf("RUN %u: prefill %.2f ms/tok | decode %.1f tok/s | frame %.1f ms | first audio %.0f ms | code2wav %.0f ms | answer %.2fs in %.0f ms (%.1fx realtime)\n",
+                       rep, s.thinker_prefill_ms / std::max(1u, s.prompt_tokens),
+                       1000.0 * s.gen_tokens / std::max(1.0, s.thinker_decode_ms), s.frame_ms / std::max(1u, s.frames),
+                       s.first_audio_ms, s.code2wav_ms, r.wav.size() / 24000.0, wall, r.wav.size() / 24.0 / wall);
+            b_rt = std::max(b_rt, r.wav.size() / 24.0 / wall);
+            b_pre = std::min(b_pre, s.thinker_prefill_ms / std::max(1u, s.prompt_tokens));
+            b_dec = std::max(b_dec, 1000.0 * s.gen_tokens / std::max(1.0, s.thinker_decode_ms));
+            b_frame = std::min(b_frame, s.frame_ms / std::max(1u, s.frames));
+            b_first = std::min(b_first, s.first_audio_ms);
+        }
+        if (repeat > 1)  // the GPU may be shared: the best run is the closest to the machine's own speed
+            printf("BEST of %u: prefill %.2f ms/tok | decode %.1f tok/s | frame %.1f ms | first audio %.0f ms | %.1fx realtime\n",
+                   repeat, b_pre, b_dec, b_frame, b_first, b_rt);
         if (!outp.empty()) write_wav_24k(outp, r.wav);
         const Stats& s = eng.stats();
         double audio_s = r.wav.size() / 24000.0, q_s = wav.size() / 16000.0;
@@ -264,11 +359,12 @@ int main(int argc, char** argv) {
                s.prompt_tokens, s.thinker_prefill_ms, s.thinker_prefill_ms / std::max(1u, s.prompt_tokens), s.gen_tokens,
                s.thinker_decode_ms, 1000.0 * s.gen_tokens / std::max(1.0, s.thinker_decode_ms),
                100.0 * s.thinker_hits / std::max<uint64_t>(1, s.thinker_hits + s.thinker_misses));
-        printf("  talker prefill %.0f ms | %u frames: talker %.1f ms/fr + CP %.1f ms/fr | code2wav %.0f ms | %.2fx realtime after text | hit %.1f%%\n",
-               s.talker_prefill_ms, s.frames, s.talker_ms / std::max(1u, s.frames), s.cp_ms / std::max(1u, s.frames),
-               s.code2wav_ms, audio_s * 1000.0 / std::max(1.0, s.talker_ms + s.cp_ms + s.code2wav_ms),
+        if (s.thinker_skipped) printf("  tail skip: %llu missed experts not read\n", (unsigned long long)s.thinker_skipped);
+        printf("  talker prefill %.0f ms | %u frames: %.1f ms/frame (Talker + CP) | code2wav %.0f ms | %.2fx realtime | first audio %.0f ms | hit %.1f%%\n",
+               s.talker_prefill_ms, s.frames, s.frame_ms / std::max(1u, s.frames), s.code2wav_ms,
+               audio_s * 1000.0 / std::max(1.0, wall), s.first_audio_ms,
                100.0 * s.talker_hits / std::max<uint64_t>(1, s.talker_hits + s.talker_misses));
-        printf("  peak footprint %.0f MiB\n", s.peak_footprint_mib);
+        printf("  peak footprint %.0f MiB | file-backed weights in RAM %.0f MiB\n", s.peak_footprint_mib, s.mapped_resident_mib);
 
         if (!ref.empty() && opt.greedy) {  // the MLX reference decodes greedily
             auto rids = npy<int32_t>(ref + "/thinker_ids.npy");
@@ -293,9 +389,9 @@ int main(int argc, char** argv) {
             if (f) {
                 fprintf(f, "{\"question_s\":%.3f,\"answer_s\":%.3f,\"wall_ms\":%.1f,\"mel_ms\":%.2f,\"aut_ms\":%.2f,"
                            "\"prompt_tokens\":%u,\"prefill_ms\":%.1f,\"gen_tokens\":%u,\"decode_ms\":%.1f,\"frames\":%u,"
-                           "\"talker_ms\":%.1f,\"cp_ms\":%.1f,\"code2wav_ms\":%.1f,\"peak_mib\":%.0f}\n",
+                           "\"frame_ms\":%.1f,\"first_audio_ms\":%.1f,\"code2wav_ms\":%.1f,\"peak_mib\":%.0f}\n",
                         q_s, audio_s, wall, s.mel_ms, s.aut_ms, s.prompt_tokens, s.thinker_prefill_ms, s.gen_tokens,
-                        s.thinker_decode_ms, s.frames, s.talker_ms, s.cp_ms, s.code2wav_ms, s.peak_footprint_mib);
+                        s.thinker_decode_ms, s.frames, s.frame_ms, s.first_audio_ms, s.code2wav_ms, s.peak_footprint_mib);
                 fclose(f);
             }
         }

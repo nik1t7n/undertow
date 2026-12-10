@@ -5,6 +5,15 @@ import SwiftUI
 enum AppWorkspaceMode: String, Codable, CaseIterable {
     case chat = "Chat"
     case image = "Image"
+    case voice = "Voice"
+
+    var symbol: String {
+        switch self {
+        case .chat: return "bubble.left.and.bubble.right"
+        case .image: return "wand.and.stars"
+        case .voice: return "waveform"
+        }
+    }
 }
 
 struct RemoteComputeNode: Identifiable, Codable, Equatable {

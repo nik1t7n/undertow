@@ -614,6 +614,20 @@ Rejected, measured:
   test) plus temporaries, not MPS (MPS adds ~350 MiB only when used, and our kernel was slower). Reverted.
 - Splitting each expert read into several smaller IO requests to overlap them: worse than one read per expert. Reverted.
 
+Fix after the first live use (2026-12-10). In the app a 2.7 s Russian mic question got a Ukrainian answer that looped
+("відтворити аудіо, відтворити відео, ...") until the 400-token cap. Two root causes, both departures from the model
+card: the Thinker decoded greedily (the card samples, temperature 0.6, top-p 0.95, top-k 20; MLX also defaults to
+greedy, which is why parity never showed it), and voice chat ran with our short invented system prompt instead of the
+card's prompt for spoken interaction (short replies, no symbols, "communicate in the same language strictly as the
+user"). Now the Thinker samples with the card's values (`--greedy` keeps argmax for parity), serve mode uses the card's
+voice prompt (`kVoiceSystemPrompt`; the CLI keeps the short prompt the parity references were dumped with), and the
+system turn's KV is reused across questions, because the longer prompt (313 tokens) had pushed first audio from 0.35 to
+0.57-0.78 s. Reuse is exact (identical answers with and without it at the same seed). Spot test, `say` questions as
+AAC: "Кто ты?" -> "Я Qwen-Omni, голосовой помощник, созданный Alibaba. Чем могу помочь?", "Привет, бро! Как дела?" ->
+a short Russian reply asking back, "Расскажи коротко, чем ты можешь мне помочь" -> two Russian sentences, EN sky ->
+two English sentences; first audio 0.33-0.36 s back to back. Open: between different questions in serve mode the audio
+encoder sometimes takes ~350 ms instead of 60 (first audio 0.6 s); identical repeats stay at 0.285 s.
+
 Later list: Thinker 15 tok/s at the laptop budget (prefetch next-layer experts across layers, Hadamard Q2/Q3 cold experts
 for -37% bytes, warm-start hot-expert profile, hotness-aware eviction); first audio on the laptop budget (approximate
 prefill); voice in undertowd on the main port 7842 (the test node runs on 7843); voice on the laptop's own engine in the

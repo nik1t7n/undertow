@@ -16,6 +16,7 @@ namespace uomni {
 
 struct Options {
     std::string kernels = "engine/uomni_kernels.metal";  // Metal source, compiled at load
+    // The parity references were dumped with this short prompt; live voice chat (serve mode) uses kVoiceSystemPrompt.
     std::string system_prompt = "You are Qwen, a helpful voice assistant. Answer clearly and concisely.";
     uint32_t thinker_slots = 1024;  // expert cache slots, 2.53 MiB each
     uint32_t talker_slots = 512;    // expert cache slots, 0.63 MiB each
@@ -32,6 +33,10 @@ struct Options {
     uint64_t seed = 1;
     float talker_temperature = 0.9f, talker_top_p = 1.0f, talker_repetition_penalty = 1.05f;
     uint32_t talker_top_k = 50;
+    // Thinker text: the model card's sampling (temperature 0.6, top-p 0.95, top-k 20). Greedy text loops on unclear
+    // audio (a 2.7 s mic question looped "відтворити аудіо, відтворити відео" for 400 tokens, 2026-12-10).
+    float thinker_temperature = 0.6f, thinker_top_p = 0.95f;
+    uint32_t thinker_top_k = 20;
     float cp_temperature = 1.0f, cp_top_p = 0.8f;
     uint32_t cp_top_k = 50;
     uint32_t tail_skip = 0;  // decode: drop missed experts of router rank >= this (Thinker top-8 scale; 0 = off), D19
@@ -40,12 +45,21 @@ struct Options {
     bool verbose = true;
 };
 
+// The model card's system prompt for spoken interaction (Qwen3-Omni-30B-A3B-Instruct README, audio-visual chat):
+// short spoken replies, no symbols, and "the same language strictly as the user". Without it the model answered a
+// Russian question in Ukrainian and rambled (2026-12-10).
+extern const char* kVoiceSystemPrompt;
+
 struct Stats {
     double mel_ms = 0, aut_ms = 0;
     double thinker_prefill_ms = 0, thinker_decode_ms = 0;
     uint32_t prompt_tokens = 0, gen_tokens = 0;
+    uint32_t prefix_reused = 0;  // system-prompt rows whose KV was reused instead of prefilled
     double talker_prefill_ms = 0, frame_ms = 0;  // frame_ms: Talker + CodePredictor, one GPU command buffer per frame
     double first_audio_ms = 0;                    // call start (question received) -> first audio chunk ready
+    // milestones on the way to the first audio, ms from call start: audio encoded, Thinker prefill done, Talker
+    // prefill done, first chunk's frames done (Code2Wav starts); first_c2w_ms is that chunk's Code2Wav time
+    double at_audio_ms = 0, at_prefill_ms = 0, at_talker_ms = 0, at_frames_ms = 0, first_c2w_ms = 0;
     uint32_t frames = 0;
     double code2wav_ms = 0;
     uint64_t thinker_hits = 0, thinker_misses = 0, talker_hits = 0, talker_misses = 0, thinker_skipped = 0;

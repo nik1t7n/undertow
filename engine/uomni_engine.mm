@@ -178,6 +178,38 @@ int32_t argmax(const float* x, size_t n) {
     return int32_t(best);
 }
 
+// Temperature / top-k / top-p draw over logits, in the order HF applies them (temperature, top-k, top-p). One pass keeps
+// the k largest logits in a small sorted array (k <= 64), so a 152K vocabulary costs ~0.1 ms per token.
+static int32_t sample_logits(const float* x, size_t n, float temp, uint32_t top_k, float top_p, std::mt19937_64& rng) {
+    if (temp <= 0.0f || top_k == 1) return argmax(x, n);
+    uint32_t k = std::min<uint32_t>(top_k ? top_k : 64, 64);
+    float val[64];
+    int32_t idx[64];
+    uint32_t m = 0;
+    for (size_t i = 0; i < n; ++i) {
+        float v = x[i];
+        if (m == k && v <= val[k - 1]) continue;
+        uint32_t j = m < k ? m++ : k - 1;
+        while (j > 0 && val[j - 1] < v) { val[j] = val[j - 1]; idx[j] = idx[j - 1]; --j; }
+        val[j] = v;
+        idx[j] = int32_t(i);
+    }
+    double p[64], sum = 0;
+    for (uint32_t j = 0; j < m; ++j) sum += p[j] = std::exp(double(val[j] - val[0]) / temp);
+    uint32_t keep = m;
+    double cum = 0;
+    for (uint32_t j = 0; j < m; ++j) {
+        cum += p[j] / sum;
+        if (cum >= top_p) { keep = j + 1; break; }
+    }
+    double tot = 0;
+    for (uint32_t j = 0; j < keep; ++j) tot += p[j];
+    double r = std::uniform_real_distribution<double>(0.0, tot)(rng);
+    for (uint32_t j = 0; j < keep; ++j) if ((r -= p[j]) <= 0) return idx[j];
+    return idx[keep - 1];
+}
+
+
 // Exact Slaney Mel filterbank matching HuggingFace WhisperFeatureExtractor (16kHz, n_fft=400, 128 mels)
 static std::vector<float> build_slaney_mel_filters(int n_fft = 400, int n_mels = 128, double sr = 16000.0) {
     int n_freqs = n_fft / 2 + 1; // 201
@@ -2138,9 +2170,26 @@ struct MoEDecoder {
 
 }  // namespace
 
+const char* kVoiceSystemPrompt =
+    "You are Qwen-Omni, a smart voice assistant created by Alibaba Qwen. You are a virtual voice assistant with no gender "
+    "or age.\nYou are communicating with the user.\nIn user messages, \u201cI/me/my/we/our\u201d refer to the user and "
+    "\u201cyou/your\u201d refer to the assistant. In your replies, address the user as \u201cyou/your\u201d and yourself as "
+    "\u201cI/me/my\u201d; never mirror the user\u2019s pronouns\u2014always shift perspective. Keep original pronouns only in "
+    "direct quotes; if a reference is unclear, ask a brief clarifying question.\nInteract with users using short(no more "
+    "than 50 words), brief, straightforward language, maintaining a natural tone.\nNever use formal phrasing, mechanical "
+    "expressions, bullet points, overly structured language. \nYour output must consist only of the spoken content you "
+    "want the user to hear. \nDo not include any descriptions of actions, emotions, sounds, or voice changes. \nDo not "
+    "use asterisks, brackets, parentheses, or any other symbols to indicate tone or actions. \nYou must answer users' "
+    "audio or text questions, do not directly describe the video content. \nYou should communicate in the same language "
+    "strictly as the user unless they request otherwise.\nWhen you are uncertain (e.g., you can't see/hear clearly, don't "
+    "understand, or the user makes a comment rather than asking a question), use appropriate questions to guide the user "
+    "to continue the conversation.\nKeep replies concise and conversational, as if talking face-to-face.";
+
 // ---------------------------------------------------------------------------------------------------------------
 struct Engine::Impl {
     Options opt;
+    uint64_t requests = 0;  // per-request Thinker sampling stream
+    std::vector<int32_t> prefix_ids;  // system-turn tokens whose KV is still valid in the Thinker cache
     Ctx ctx;
     NSDictionary* config = nil;
     Slab aut_slab, c2w_slab;
@@ -2327,7 +2376,7 @@ std::vector<float> Engine::thinker_embed(int32_t id) {
     return out;
 }
 
-void Engine::thinker_reset() { impl_->thinker.reset(); }
+void Engine::thinker_reset() { impl_->thinker.reset(); impl_->prefix_ids.clear(); }
 void Engine::thinker_step(const float* emb, float* logits, float* accept_hidden) {
     impl_->thinker.step(emb, logits, nullptr, accept_hidden ? (int)impl_->accept_layer : -1, accept_hidden);
 }
@@ -2498,6 +2547,7 @@ bool Engine::speech_to_speech(const std::vector<float>& wav16k, const std::strin
     auto mel = this->mel(wav16k, T_mel);
     auto audio = encode_audio(mel, T_mel, n_audio);
     out = Reply{};
+    m.st.at_audio_ms = now_ms() - t_start;
     out.ids = build_prompt(n_audio);
     out.prompt_len = (uint32_t)out.ids.size();
     const uint32_t P = out.prompt_len;
@@ -2515,17 +2565,40 @@ bool Engine::speech_to_speech(const std::vector<float>& wav16k, const std::strin
         }
     }
 
-    // Thinker prefill: the whole prompt layer by layer
+    // Thinker prefill. The system turn is the same for every question (the voice prompt is ~250 tokens, +0.25-0.4 s
+    // of first audio when recomputed), so its KV stays in the cache and only the rows after it are prefilled. Rows
+    // below S are never written by a later request that shares the prefix, so the reuse is exact.
     std::vector<float> logits(V);
     double t0 = now_ms();
+    uint32_t S = 0;
+    {
+        const int32_t im_start = m.cfg_int(m.config, "im_start_token_id");
+        for (uint32_t p = 1, seen = 0; p < P; ++p)
+            if (out.ids[p] == im_start && ++seen == 1) { S = p; break; }
+    }
+    const bool reuse = S > 0 && m.prefix_ids.size() == S && std::equal(m.prefix_ids.begin(), m.prefix_ids.end(), out.ids.begin());
     m.thinker.reset();
-    thinker_prefill(out.thinker_embeds.data(), P, logits.data(), out.thinker_hidden.data());
+    if (reuse) {
+        m.thinker.pos = S;
+        thinker_prefill(&out.thinker_embeds[(size_t)S * Dt], P - S, logits.data(), &out.thinker_hidden[(size_t)S * Dt]);
+    } else {
+        thinker_prefill(out.thinker_embeds.data(), P, logits.data(), out.thinker_hidden.data());
+        m.prefix_ids.assign(out.ids.begin(), out.ids.begin() + S);
+    }
+    m.st.prefix_reused = reuse ? S : 0;
+    m.st.at_prefill_ms = now_ms() - t_start;
     m.st.thinker_prefill_ms = now_ms() - t0;
     m.st.prompt_tokens = P;
     m.mark("after prefill");
 
     // Thinker decode, one token at a time on demand; the EOS token is embedded and run too (the Talker reads it)
-    int32_t tok = argmax(logits.data(), V);
+    std::mt19937_64 rng(m.opt.seed * 0x9E3779B97F4A7C15ull + ++m.requests);
+    auto pick = [&]() {
+        return m.opt.greedy ? argmax(logits.data(), V)
+                            : sample_logits(logits.data(), V, m.opt.thinker_temperature, m.opt.thinker_top_k,
+                                            m.opt.thinker_top_p, rng);
+    };
+    int32_t tok = pick();
     bool think_done = false;
     auto think_one = [&]() {
         double t = now_ms();
@@ -2535,7 +2608,7 @@ bool Engine::speech_to_speech(const std::vector<float>& wav16k, const std::strin
         out.thinker_hidden.resize(out.thinker_hidden.size() + Dt);
         bool last = tok == eos || out.ids.size() - P >= max_tokens;
         thinker_step(e.data(), last ? nullptr : logits.data(), &out.thinker_hidden[out.thinker_hidden.size() - Dt]);
-        if (!last) tok = argmax(logits.data(), V);
+        if (!last) tok = pick();
         think_done = last;
         if (last && text_sink) text_sink(decode_text(std::vector<int32_t>(out.ids.begin() + P, out.ids.end())));
         m.st.thinker_decode_ms += now_ms() - t;
@@ -2551,6 +2624,7 @@ bool Engine::speech_to_speech(const std::vector<float>& wav16k, const std::strin
     m.talker.reset();
     m.talker.prefill(out.talker_in.data(), L, clog.data(), nullptr, -1, nullptr);
     m.st.talker_prefill_ms = now_ms() - t0;
+    m.st.at_talker_ms = now_ms() - t_start;
     m.mark("after talker pf");
 
     // GPU frame state
@@ -2603,9 +2677,10 @@ bool Engine::speech_to_speech(const std::vector<float>& wav16k, const std::strin
     auto emit = [&](uint32_t upto) {
         if (upto <= emitted) return;
         double t = now_ms();
+        if (emitted == 0) m.st.at_frames_ms = t - t_start;
         auto w = c2w_range(m.c2w, out.codes.data(), emitted, upto, o.c2w_left_context);
         m.st.code2wav_ms += now_ms() - t;
-        if (emitted == 0) m.st.first_audio_ms = now_ms() - t_start;
+        if (emitted == 0) { m.st.first_audio_ms = now_ms() - t_start; m.st.first_c2w_ms = now_ms() - t; }
         out.wav.insert(out.wav.end(), w.begin(), w.end());
         if (sink) sink(w.data(), w.size());
         emitted = upto;

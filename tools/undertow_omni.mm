@@ -272,7 +272,10 @@ static int serve(Engine& eng, const std::string& default_speaker, uint32_t def_t
                          @"prefill_ms_per_tok": @(s.thinker_prefill_ms / std::max(1u, s.prompt_tokens)),
                          @"decode_tok_s": @(1000.0 * s.gen_tokens / std::max(1.0, s.thinker_decode_ms)),
                          @"frame_ms": @(s.frame_ms / std::max(1u, s.frames)), @"realtime_x": @(audio_s * 1000.0 / std::max(1.0, wall)),
-                         @"peak_fp_gib": @(s.peak_footprint_mib / 1024.0)});
+                         @"peak_fp_gib": @(s.peak_footprint_mib / 1024.0), @"prompt_tokens": @(s.prompt_tokens),
+                         @"prefix_reused": @(s.prefix_reused), @"at_audio_ms": @(s.at_audio_ms),
+                         @"at_prefill_ms": @(s.at_prefill_ms), @"at_talker_ms": @(s.at_talker_ms),
+                         @"at_frames_ms": @(s.at_frames_ms), @"first_c2w_ms": @(s.first_c2w_ms)});
         }
     }
     return 0;
@@ -284,7 +287,7 @@ int main(int argc, char** argv) {
         if (argc < 2) { fprintf(stderr, "usage: undertow_omni BUNDLE --in Q.wav --out A.wav [options]\n"); return 2; }
         std::string bundle = argv[1], in, outp, ref, json, speaker = "ethan";
         uint32_t max_tokens = 200, max_frames = 600, repeat = 1;
-        bool serve_mode = false;
+        bool serve_mode = false, custom_system = false;
         Options opt;
         for (int i = 2; i < argc; ++i) {
             std::string a = argv[i];
@@ -309,12 +312,15 @@ int main(int argc, char** argv) {
             else if (a == "--seed") opt.seed = std::stoull(next());
             else if (a == "--json") json = next();
             else if (a == "--serve") serve_mode = true;
+            else if (a == "--system") { opt.system_prompt = next(); custom_system = true; }
+            else if (a == "--voice-prompt") { opt.system_prompt = kVoiceSystemPrompt; custom_system = true; }
             else { fprintf(stderr, "unknown option %s\n", a.c_str()); return 2; }
         }
         std::string err;
         std::vector<float> wav;
         if (serve_mode) {
             opt.verbose = false;
+            if (!custom_system) opt.system_prompt = kVoiceSystemPrompt;  // live voice chat: the model card's prompt
             Engine eng;
             if (!eng.load(bundle, opt, err)) { emit_event(@{@"t": @"error", @"message": @(err.c_str())}); return 1; }
             return serve(eng, speaker, max_tokens, max_frames);

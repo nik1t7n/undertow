@@ -349,3 +349,41 @@ Full `Undertow-DiT` silicon probes, ablations, traps, and reproduction commands 
 
 
 
+
+## D16. Undertow-Loop Stage 2: exact self-speculative loop, measured draft choice, lazy KV
+
+Context. Looped transformers re-run the same layer stack R times per token (Ouro-1.4B: 24 layers x 4, Nanbeige4.3-3B:
+22 x 2). Neon's Stage 2 (Antigravity, 2026-12-10) drafted tokens with loop r=0 and verified them with loops 1..R-1
+in one batch, plus n-gram drafts copied from the context ("BurstEdit"). His last edit (an auto draft width from a
+weight-bytes cost model) did not compile; it was finished here.
+
+Measured on the M5 (16 GB, desktop load, single spot runs, so +-10% noise between runs), `tools/loop_eval.py`:
+five operational tasks with structural checks (JSON values, the number 40, code that passes tests, a tool call,
+a Russian reply), non-thinking mode for Nanbeige, and a token-parity check of every mode against plain decode.
+
+1. Parity is now exact and checked. The batched verify kernel is new (`q4_g32_gemm_rows4`): every (row, token) runs
+   the T=1 kernel's arithmetic in the same order, so verify logits equal decode logits bit for bit. All modes on
+   both models produced text identical to plain decode on every task. Neon's batched kernel was ~10-15% faster at
+   T=4..8 (0.30 vs 0.36 ms on a 16384x2048 Q4 matrix) but not bit-exact; it was removed. Both are ALU/L1-bound:
+   each token re-reads its input vector per weight group, so T=4 costs 1.7x and T=8 3.4x a T=1 GEMV instead of ~1x.
+   Hoisting the 4-bit unpack out of the token loop did not help (measured). The real fix is simdgroup-matrix tiles.
+2. Draft width is chosen from measurements (`KSel` in `uloop_engine.mm`): wall time of a plain step, of one r=0 draft
+   pass, of a verify at each width and of an all-loop batch for context drafts (passes are synchronous, so wall time
+   is the cost), and acceptance per draft position for each draft source (decayed counts). It picks the width with
+   the lowest ms per expected token, including "no draft". Probes are width 2 with doubling back-off when they
+   lose. Rejected: Neon's model (lm_head bytes / loop bytes, 5% batch penalty, one acceptance rate) because it priced
+   a batched verify as nearly free while the kernel makes it 1.7-3.4x; and fixed 32-step full-width probes, which
+   cost Nanbeige ~15% on text where drafting never wins.
+   Results, decode tok/s, plain -> auto: Ouro math 22.8 -> 30.1, code 26.6 -> 33.9, ru_json 21.4 -> 29.1 (+27-37%);
+   Nanbeige code 19.6 -> 36.0 (+84%, context drafts accepted 90%), math 19.0 -> 19.0-19.3 (drafting declined),
+   json/tool/reply within run noise of plain. Nanbeige 5/5 tasks pass in every mode.
+   Physics for Nanbeige: a r=0 draft pass costs 28-30 ms against 53.5 ms for a plain step (two loops plus a 166K
+   vocabulary head), so a model draft pays only above ~53% acceptance; it measured 33-78%.
+3. KV cache on lazily committed memory. KV was a Private Metal buffer sized for max_seq (4096), committed in full:
+   Ouro (96 effective layers, MHA, 786 KB per token) held 3.85 GiB for a 300-token chat with 0.81 GiB of weights.
+   Now anonymous mmap wrapped zero-copy: pages cost RAM only once written. Ouro 3.85 -> 0.85 GiB, Nanbeige 2.26 GiB.
+   Same kernels, same outputs.
+
+Later list: simdgroup-matrix batched GEMM (verify near-flat in T would raise Ouro to an estimated ~1.6x of plain);
+truncated draft vocabulary head (Nanbeige's head is ~15% of a draft pass); 8-bit / Hadamard KV for long contexts
+(Ouro 4K tokens = 3.1 GB); Ouro's native exit gate and LoopCD only with the task eval as the judge.

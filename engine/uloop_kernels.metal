@@ -83,59 +83,203 @@ kernel void uloop_q4_g32_gemv_t1(
     }
 }
 
-// Batched Q4_G32 GEMM for T in [1..8]: reads each weight row ONCE from DRAM for all T tokens!
-// 4 simdgroups (128 threads) -> 4 output rows per threadgroup.
-kernel void uloop_q4_g32_gemm_batch(
-    device const float* x      [[buffer(0)]], // [T, in_d]
-    device const uint4* qdata  [[buffer(1)]],
-    device const half*  scales [[buffer(2)]],
-    device const half*  biases [[buffer(3)]],
-    device float*       y      [[buffer(4)]], // [T, out_d]
-    constant uint&      out_d  [[buffer(5)]],
-    constant uint&      in_d   [[buffer(6)]],
-    constant uint&      T      [[buffer(7)]],
-    uint tgid  [[threadgroup_position_in_grid]],
-    uint sg_id [[simdgroup_index_in_threadgroup]],
-    uint lane  [[thread_index_in_simdgroup]])
+// Batched Q4_G32 GEMM for T = 2..8 tokens, bit-identical to uloop_q4_g32_gemv_t1 per (row, token).
+// Why: the self-speculative verify runs loops 1..R-1 on a batch of drafted tokens; with the older kernel below a
+// 3-loop verify at T=5 took 61 ms on Ouro-1.4B (M5) against 43 ms for a whole 4-loop T=1 step, so drafting barely
+// paid. It gave one row to a simdgroup and re-read all T input vectors for every 16-byte weight group
+// (8*T x-loads per weight load) and dequantized each weight. Here a simdgroup owns 4 rows: each input vector is
+// loaded once per group and reused by the 4 rows, and every (row, token) runs exactly the T=1 arithmetic (same lane
+// split, same dot8 / sum order, same fma chain, same simd_sum), so verify logits equal decode logits bit for bit. Measured on M5 (16384x2048 Q4): T=2 0.23 ms, T=4 0.36,
+// T=8 0.66 vs T=1 0.17; the first kernel was 0.21 / 0.30 / 0.60 but not bit-exact. Both are ALU/L1-bound on
+// re-reading x per token; the next step is simdgroup-matrix tiles (later list, D-loop-2).
+// Batched Q4_G32 GEMM for T = 2..8 tokens, bit-identical to uloop_q4_g32_gemv_t1 per (row, token).
+// Why: the self-speculative verify runs loops 1..R-1 on a batch of drafted tokens; with the older kernel below a
+// 3-loop verify at T=5 took 61 ms on Ouro-1.4B (M5) against 43 ms for a whole 4-loop T=1 step, so drafting barely
+// paid. It gave one row to a simdgroup and re-read all T input vectors for every 16-byte weight group
+// (8*T x-loads per weight load) and dequantized each weight. Here a simdgroup owns 4 rows: each input vector is
+// loaded once per group and reused by the 4 rows, and every (row, token) runs exactly the T=1 arithmetic (same lane
+// split, same dot8 / sum order, same fma chain, same simd_sum), so verify logits equal decode logits bit for bit. Measured on M5 (16384x2048 Q4): T=2 0.23 ms, T=4 0.36,
+// T=8 0.66 vs T=1 0.17; the first kernel was 0.21 / 0.30 / 0.60 but not bit-exact. Both are ALU/L1-bound on
+// re-reading x per token; the next step is simdgroup-matrix tiles (later list, D-loop-2).
+static inline void q4_unpack8(uint u, thread float4& w0, thread float4& w1) {
+    w0 = float4(float(u & 15u), float((u >> 4) & 15u), float((u >> 8) & 15u), float((u >> 12) & 15u));
+    w1 = float4(float((u >> 16) & 15u), float((u >> 20) & 15u), float((u >> 24) & 15u), float((u >> 28) & 15u));
+}
+
+template<uint BT, uint R>
+static inline void q4_g32_gemm_rows(
+    device const float* x, device const uint4* qdata, device const half* scales, device const half* biases,
+    device float* y, uint out_d, uint in_d, uint T, uint tgid, uint sg_id, uint lane)
 {
-    const uint row = tgid * 4u + sg_id;
-    if (row >= out_d) return;
+    const uint rbase = (tgid * 4u + sg_id) * R;
+    if (rbase >= out_d) return;
     const uint ng = in_d >> 5;
     const uint in_d4 = in_d >> 2;
-
-    device const uint4* w_row = qdata + size_t(row) * ng;
-    device const half*  s_row = scales + size_t(row) * ng;
-    device const half*  b_row = biases + size_t(row) * ng;
-    device const float4* x4_base = (device const float4*)x;
-
-    float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    uint rows[R];
+    for (uint i = 0; i < R; ++i) rows[i] = min(rbase + i, out_d - 1u);   // clamp: tail rows compute, never store
+    float acc[R][BT];
+    for (uint i = 0; i < R; ++i) for (uint t = 0; t < BT; ++t) acc[i][t] = 0.0f;
+    device const float4* x4 = (device const float4*)x;
 
     for (uint g = lane; g < ng; g += 32u) {
-        uint4 wv = w_row[g];
-        float sc = float(s_row[g]);
-        float bi = float(b_row[g]);
-
-        // Unpack 32 weights ONCE into 8 float4 registers, then reuse across all T tokens!
-        float4 w0 = float4(float(wv.x & 15u), float((wv.x >> 4) & 15u), float((wv.x >> 8) & 15u), float((wv.x >> 12) & 15u)) * sc + bi;
-        float4 w1 = float4(float((wv.x >> 16) & 15u), float((wv.x >> 20) & 15u), float((wv.x >> 24) & 15u), float((wv.x >> 28) & 15u)) * sc + bi;
-        float4 w2 = float4(float(wv.y & 15u), float((wv.y >> 4) & 15u), float((wv.y >> 8) & 15u), float((wv.y >> 12) & 15u)) * sc + bi;
-        float4 w3 = float4(float((wv.y >> 16) & 15u), float((wv.y >> 20) & 15u), float((wv.y >> 24) & 15u), float((wv.y >> 28) & 15u)) * sc + bi;
-        float4 w4 = float4(float(wv.z & 15u), float((wv.z >> 4) & 15u), float((wv.z >> 8) & 15u), float((wv.z >> 12) & 15u)) * sc + bi;
-        float4 w5 = float4(float((wv.z >> 16) & 15u), float((wv.z >> 20) & 15u), float((wv.z >> 24) & 15u), float((wv.z >> 28) & 15u)) * sc + bi;
-        float4 w6 = float4(float(wv.w & 15u), float((wv.w >> 4) & 15u), float((wv.w >> 8) & 15u), float((wv.w >> 12) & 15u)) * sc + bi;
-        float4 w7 = float4(float((wv.w >> 16) & 15u), float((wv.w >> 20) & 15u), float((wv.w >> 24) & 15u), float((wv.w >> 28) & 15u)) * sc + bi;
-
-        uint k4 = g << 3;
-        for (uint t = 0u; t < T; ++t) {
-            device const float4* xt = x4_base + size_t(t) * in_d4 + k4;
-            acc[t] += dot(w0, xt[0]) + dot(w1, xt[1]) + dot(w2, xt[2]) + dot(w3, xt[3])
-                    + dot(w4, xt[4]) + dot(w5, xt[5]) + dot(w6, xt[6]) + dot(w7, xt[7]);
+        float4 w[R][8]; float sc[R], bi[R];
+        for (uint i = 0; i < R; ++i) {        // unpack each weight once, reuse it for every token
+            const size_t o = size_t(rows[i]) * ng + g;
+            const uint4 wv = qdata[o];
+            q4_unpack8(wv.x, w[i][0], w[i][1]); q4_unpack8(wv.y, w[i][2], w[i][3]);
+            q4_unpack8(wv.z, w[i][4], w[i][5]); q4_unpack8(wv.w, w[i][6], w[i][7]);
+            sc[i] = float(scales[o]); bi[i] = float(biases[o]);
+        }
+        const uint k4 = g << 3;
+        for (uint t = 0; t < BT; ++t) {
+            if (t >= T) break;
+            device const float4* xt = x4 + t * in_d4 + k4;
+            float4 x0 = xt[0], x1 = xt[1], x2 = xt[2], x3 = xt[3];
+            float4 x4v = xt[4], x5 = xt[5], x6 = xt[6], x7 = xt[7];
+            float4 sv = (x0 + x1) + (x2 + x3) + (x4v + x5) + (x6 + x7);
+            float sx = (sv.x + sv.y) + (sv.z + sv.w);
+            for (uint i = 0; i < R; ++i) {    // same expression tree as unpack_q4_u32_dot8 in the T=1 kernel
+                float d = (dot(w[i][0], x0) + dot(w[i][1], x1))
+                        + (dot(w[i][2], x2) + dot(w[i][3], x3))
+                        + (dot(w[i][4], x4v) + dot(w[i][5], x5))
+                        + (dot(w[i][6], x6) + dot(w[i][7], x7));
+                acc[i][t] = fma(d, sc[i], fma(sx, bi[i], acc[i][t]));
+            }
         }
     }
+    for (uint t = 0; t < BT; ++t) {
+        if (t >= T) break;
+        for (uint i = 0; i < R; ++i) {
+            float v = simd_sum(acc[i][t]);
+            if (lane == 0u && rbase + i < out_d) y[t * out_d + rbase + i] = v;
+        }
+    }
+}
 
-    for (uint t = 0u; t < T; ++t) {
-        float s = simd_sum(acc[t]);
-        if (lane == 0u) y[size_t(t) * out_d + row] = s;
+#define ULOOP_GEMM_KERNEL(NAME, BT, R) \
+kernel void NAME( \
+    device const float* x [[buffer(0)]], device const uint4* qdata [[buffer(1)]], \
+    device const half* scales [[buffer(2)]], device const half* biases [[buffer(3)]], \
+    device float* y [[buffer(4)]], constant uint& out_d [[buffer(5)]], \
+    constant uint& in_d [[buffer(6)]], constant uint& T [[buffer(7)]], \
+    uint tgid [[threadgroup_position_in_grid]], uint sg_id [[simdgroup_index_in_threadgroup]], \
+    uint lane [[thread_index_in_simdgroup]]) { \
+    q4_g32_gemm_rows<BT, R>(x, qdata, scales, biases, y, out_d, in_d, T, tgid, sg_id, lane); }
+
+ULOOP_GEMM_KERNEL(uloop_q4_g32_gemm_r2_t4, 4u, 2u)
+ULOOP_GEMM_KERNEL(uloop_q4_g32_gemm_r2_t8, 8u, 2u)
+ULOOP_GEMM_KERNEL(uloop_q4_g32_gemm_r1_t8, 8u, 1u)
+ULOOP_GEMM_KERNEL(uloop_q4_g32_gemm_r4h_t4, 4u, 4u)
+ULOOP_GEMM_KERNEL(uloop_q4_g32_gemm_r4h_t8, 8u, 4u)
+
+template<uint BT>
+static inline void q4_g32_gemm_rows4(
+    device const float* x, device const uint4* qdata, device const half* scales, device const half* biases,
+    device float* y, uint out_d, uint in_d, uint T, uint tgid, uint sg_id, uint lane)
+{
+    const uint rbase = (tgid * 4u + sg_id) * 4u;
+    if (rbase >= out_d) return;
+    const uint ng = in_d >> 5;
+    const uint in_d4 = in_d >> 2;
+    uint rows[4];
+    for (uint i = 0; i < 4u; ++i) rows[i] = min(rbase + i, out_d - 1u);   // clamp: tail rows compute, never store
+    float acc[4][BT];
+    for (uint i = 0; i < 4u; ++i) for (uint t = 0; t < BT; ++t) acc[i][t] = 0.0f;
+    device const float4* x4 = (device const float4*)x;
+
+    for (uint g = lane; g < ng; g += 32u) {
+        uint4 wv[4]; float sc[4], bi[4];
+        for (uint i = 0; i < 4u; ++i) {
+            const size_t o = size_t(rows[i]) * ng + g;
+            wv[i] = qdata[o]; sc[i] = float(scales[o]); bi[i] = float(biases[o]);
+        }
+        const uint k4 = g << 3;
+        for (uint t = 0; t < BT; ++t) {
+            if (t >= T) break;
+            device const float4* xt = x4 + t * in_d4 + k4;
+            float4 x0 = xt[0], x1 = xt[1], x2 = xt[2], x3 = xt[3];
+            float4 x4v = xt[4], x5 = xt[5], x6 = xt[6], x7 = xt[7];
+            float4 sv = (x0 + x1) + (x2 + x3) + (x4v + x5) + (x6 + x7);
+            float sx = (sv.x + sv.y) + (sv.z + sv.w);
+            for (uint i = 0; i < 4u; ++i) {
+                float d = unpack_q4_u32_dot8(wv[i].x, x0, x1)
+                        + unpack_q4_u32_dot8(wv[i].y, x2, x3)
+                        + unpack_q4_u32_dot8(wv[i].z, x4v, x5)
+                        + unpack_q4_u32_dot8(wv[i].w, x6, x7);
+                acc[i][t] = fma(d, sc[i], fma(sx, bi[i], acc[i][t]));
+            }
+        }
+    }
+    for (uint t = 0; t < BT; ++t) {
+        if (t >= T) break;
+        for (uint i = 0; i < 4u; ++i) {
+            float v = simd_sum(acc[i][t]);
+            if (lane == 0u && rbase + i < out_d) y[t * out_d + rbase + i] = v;
+        }
+    }
+}
+
+kernel void uloop_q4_g32_gemm_r4_t4(
+    device const float* x [[buffer(0)]], device const uint4* qdata [[buffer(1)]],
+    device const half* scales [[buffer(2)]], device const half* biases [[buffer(3)]],
+    device float* y [[buffer(4)]], constant uint& out_d [[buffer(5)]],
+    constant uint& in_d [[buffer(6)]], constant uint& T [[buffer(7)]],
+    uint tgid [[threadgroup_position_in_grid]], uint sg_id [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    q4_g32_gemm_rows4<4u>(x, qdata, scales, biases, y, out_d, in_d, T, tgid, sg_id, lane);
+}
+kernel void uloop_q4_g32_gemm_r4_t8(
+    device const float* x [[buffer(0)]], device const uint4* qdata [[buffer(1)]],
+    device const half* scales [[buffer(2)]], device const half* biases [[buffer(3)]],
+    device float* y [[buffer(4)]], constant uint& out_d [[buffer(5)]],
+    constant uint& in_d [[buffer(6)]], constant uint& T [[buffer(7)]],
+    uint tgid [[threadgroup_position_in_grid]], uint sg_id [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    q4_g32_gemm_rows4<8u>(x, qdata, scales, biases, y, out_d, in_d, T, tgid, sg_id, lane);
+}
+
+// Fast GPU Argmax per row in [T, V] -> out_ids[T] (avoids scanning 166K floats on CPU!)
+kernel void uloop_argmax_f32(
+    device const float* logits  [[buffer(0)]],
+    device int*         out_ids [[buffer(1)]],
+    constant uint&      V       [[buffer(2)]],
+    uint row    [[threadgroup_position_in_grid]],
+    uint tid    [[thread_position_in_threadgroup]],
+    uint tcount [[threads_per_threadgroup]])
+{
+    threadgroup float s_val[32];
+    threadgroup int   s_idx[32];
+    device const float* lr = logits + size_t(row) * V;
+
+    float best_v = -1e30f;
+    int   best_i = 0;
+    for (uint i = tid; i < V; i += tcount) {
+        float v = lr[i];
+        if (v > best_v) { best_v = v; best_i = int(i); }
+    }
+
+    // Simdgroup reduction
+    for (ushort off = 16; off > 0; off >>= 1) {
+        float ov = simd_shuffle_down(best_v, off);
+        int   oi = simd_shuffle_down(best_i, off);
+        if (ov > best_v) { best_v = ov; best_i = oi; }
+    }
+    if ((tid & 31u) == 0u) {
+        s_val[tid >> 5] = best_v;
+        s_idx[tid >> 5] = best_i;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid < 32u) {
+        uint n_sg = tcount >> 5;
+        float v = (tid < n_sg) ? s_val[tid] : -1e30f;
+        int   idx = (tid < n_sg) ? s_idx[tid] : 0;
+        for (ushort off = 16; off > 0; off >>= 1) {
+            float ov = simd_shuffle_down(v, off);
+            int   oi = simd_shuffle_down(idx, off);
+            if (ov > v) { v = ov; idx = oi; }
+        }
+        if (tid == 0u) out_ids[row] = idx;
     }
 }
 

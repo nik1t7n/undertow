@@ -6,6 +6,8 @@
 #import <sys/stat.h>
 
 #include "uloop_engine.h"
+#include <sys/mman.h>
+#include <unistd.h>
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -409,7 +411,9 @@ struct UloopEngine::Impl {
     id<MTLCommandQueue> cmdQ = nil;
 
     id<MTLComputePipelineState> pso_q4_t1 = nil;
-    id<MTLComputePipelineState> pso_q4_batch = nil;
+    id<MTLComputePipelineState> pso_q4_t4 = nil;
+    id<MTLComputePipelineState> pso_q4_t8 = nil;
+    id<MTLComputePipelineState> pso_argmax = nil;
     id<MTLComputePipelineState> pso_rmsnorm = nil;
     id<MTLComputePipelineState> pso_rmsnorm_add = nil;
     id<MTLComputePipelineState> pso_add = nil;
@@ -448,6 +452,7 @@ struct UloopEngine::Impl {
     id<MTLBuffer> kCache = nil;
     id<MTLBuffer> vCache = nil;
     id<MTLBuffer> hBuf = nil;       // [8, D] shared
+    id<MTLBuffer> hDraftBuf = nil;  // [8, D] shared (stores h_after_r0 for Self-Speculative Loop)
     id<MTLBuffer> xNorm = nil;      // [8, D] private
     id<MTLBuffer> qBuf = nil;       // [8, Hq * Dh] private
     id<MTLBuffer> kBuf = nil;       // [8, Hkv * Dh] private
@@ -456,7 +461,8 @@ struct UloopEngine::Impl {
     id<MTLBuffer> projOut = nil;    // [8, D] private
     id<MTLBuffer> gateBuf = nil;    // [8, Inter] private
     id<MTLBuffer> upBuf = nil;      // [8, Inter] private
-    id<MTLBuffer> logitsBuf = nil;  // [V] shared
+    id<MTLBuffer> logitsBuf = nil;  // [8, V] shared
+    id<MTLBuffer> argmaxBuf = nil;  // [8] int32 shared
 
     UloopTokenizer tokenizer;
 
@@ -492,7 +498,8 @@ struct UloopEngine::Impl {
             uint32_t tgs = (w.out_dim + 7u) / 8u;
             [enc dispatchThreadgroups:MTLSizeMake(tgs, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         } else {
-            [enc setComputePipelineState:pso_q4_batch];
+            id<MTLComputePipelineState> pso = (T <= 4u) ? pso_q4_t4 : pso_q4_t8;
+            [enc setComputePipelineState:pso];
             [enc setBuffer:x offset:0 atIndex:0];
             [enc setBuffer:wBuf offset:w.q_off atIndex:1];
             [enc setBuffer:wBuf offset:w.s_off atIndex:2];
@@ -501,9 +508,19 @@ struct UloopEngine::Impl {
             [enc setBytes:&w.out_dim length:4 atIndex:5];
             [enc setBytes:&w.in_dim length:4 atIndex:6];
             [enc setBytes:&T length:4 atIndex:7];
-            uint32_t tgs = (w.out_dim + 3u) / 4u;
+            uint32_t tgs = (w.out_dim + 15u) / 16u;  // 4 simdgroups x 4 rows
             [enc dispatchThreadgroups:MTLSizeMake(tgs, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         }
+        [enc endEncoding];
+    }
+
+    void encode_argmax(id<MTLCommandBuffer> cb, uint32_t T) {
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        [enc setComputePipelineState:pso_argmax];
+        [enc setBuffer:logitsBuf offset:0 atIndex:0];
+        [enc setBuffer:argmaxBuf offset:0 atIndex:1];
+        [enc setBytes:&vocab_size length:4 atIndex:2];
+        [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         [enc endEncoding];
     }
 
@@ -735,7 +752,9 @@ bool UloopEngine::load_bundle(const std::string& bundle_dir,
         };
 
         impl_->pso_q4_t1       = mkPso(@"uloop_q4_g32_gemv_t1");
-        impl_->pso_q4_batch    = mkPso(@"uloop_q4_g32_gemm_batch");
+        impl_->pso_q4_t4       = mkPso(@"uloop_q4_g32_gemm_r4_t4");
+        impl_->pso_q4_t8       = mkPso(@"uloop_q4_g32_gemm_r4_t8");
+        impl_->pso_argmax      = mkPso(@"uloop_argmax_f32");
         impl_->pso_rmsnorm     = mkPso(@"uloop_rmsnorm_f32");
         impl_->pso_rmsnorm_add = mkPso(@"uloop_rmsnorm_add_f32");
         impl_->pso_add         = mkPso(@"uloop_add_inplace_f32");
@@ -814,11 +833,24 @@ bool UloopEngine::load_bundle(const std::string& bundle_dir,
         impl_->max_seq = (uint32_t)std::max(128, max_seq_req);
         size_t kv_slots = (size_t)impl_->num_loops * impl_->num_layers;
         size_t kv_bytes = kv_slots * impl_->max_seq * impl_->num_kv_heads * impl_->head_dim * 2;
-        impl_->kCache = [impl_->dev newBufferWithLength:kv_bytes options:MTLResourceStorageModePrivate];
-        impl_->vCache = [impl_->dev newBufferWithLength:kv_bytes options:MTLResourceStorageModePrivate];
+        // KV lives on anonymous VM wrapped zero-copy: a page costs RAM only once a position in it is written, so the
+        // footprint follows the real context instead of max_seq. A Private buffer commits everything up front:
+        // Ouro-1.4B (96 effective layers, MHA) held 3.85 GiB at max_seq 4096 for a 300-token chat, 0.8 GiB of it weights.
+        auto lazy_buf = [&](size_t bytes) -> id<MTLBuffer> {
+            const size_t pg = (size_t)getpagesize();
+            bytes = (bytes + pg - 1) / pg * pg;
+            void* mem = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+            if (mem == MAP_FAILED) return nil;
+            return [impl_->dev newBufferWithBytesNoCopy:mem length:bytes options:MTLResourceStorageModeShared
+                                            deallocator:^(void* ptr, NSUInteger len) { munmap(ptr, len); }];
+        };
+        impl_->kCache = lazy_buf(kv_bytes);
+        impl_->vCache = lazy_buf(kv_bytes);
+        if (!impl_->kCache || !impl_->vCache) { fprintf(stderr, "KV allocation failed\n"); return false; }
 
         const uint32_t maxT = 8;
         impl_->hBuf      = [impl_->dev newBufferWithLength:(size_t)maxT * impl_->hidden_size * 4 options:MTLResourceStorageModeShared];
+        impl_->hDraftBuf = [impl_->dev newBufferWithLength:(size_t)maxT * impl_->hidden_size * 4 options:MTLResourceStorageModeShared];
         impl_->xNorm     = [impl_->dev newBufferWithLength:(size_t)maxT * impl_->hidden_size * 4 options:MTLResourceStorageModePrivate];
         impl_->qBuf      = [impl_->dev newBufferWithLength:(size_t)maxT * impl_->num_heads * impl_->head_dim * 4 options:MTLResourceStorageModePrivate];
         impl_->kBuf      = [impl_->dev newBufferWithLength:(size_t)maxT * impl_->num_kv_heads * impl_->head_dim * 4 options:MTLResourceStorageModePrivate];
@@ -827,7 +859,8 @@ bool UloopEngine::load_bundle(const std::string& bundle_dir,
         impl_->projOut   = [impl_->dev newBufferWithLength:(size_t)maxT * impl_->hidden_size * 4 options:MTLResourceStorageModePrivate];
         impl_->gateBuf   = [impl_->dev newBufferWithLength:(size_t)maxT * impl_->inter_size * 4 options:MTLResourceStorageModePrivate];
         impl_->upBuf     = [impl_->dev newBufferWithLength:(size_t)maxT * impl_->inter_size * 4 options:MTLResourceStorageModePrivate];
-        impl_->logitsBuf = [impl_->dev newBufferWithLength:(size_t)impl_->vocab_size * 4 options:MTLResourceStorageModeShared];
+        impl_->logitsBuf = [impl_->dev newBufferWithLength:(size_t)maxT * impl_->vocab_size * 4 options:MTLResourceStorageModeShared];
+        impl_->argmaxBuf = [impl_->dev newBufferWithLength:(size_t)maxT * 4 options:MTLResourceStorageModeShared];
 
         return true;
     }
@@ -893,7 +926,7 @@ bool UloopEngine::generate(const UloopGenParams& params,
         st.prefill_tok_s = (st.prefill_sec > 0) ? (double)n_prompt / st.prefill_sec : 0.0;
         peak_fp = std::max(peak_fp, get_footprint_gib());
 
-        // Phase 2: Autoregressive looped decode (with optional Ouro native early-exit gate!)
+        // Phase 2: Autoregressive looped decode (Baseline T=1, or Stage 2 Self-Speculative Loop + BurstEdit!)
         std::mt19937_64 rng(params.seed);
         int32_t next_tok = impl_->sample_logits((const float*)impl_->logitsBuf.contents,
                                                 params.temperature, params.top_p, params.top_k, rng);
@@ -903,59 +936,372 @@ bool UloopEngine::generate(const UloopGenParams& params,
             return false;
         };
 
-        double tDec0 = now_sec();
-        uint64_t total_loops_executed = 0;
+        // Context history for BurstEdit n-gram drafting (prompt + emitted tokens)
+        std::vector<int32_t> history = ids;
+        history.reserve(ids.size() + (size_t)params.max_tokens + 16);
 
-        for (int step = 0; step < params.max_tokens; ++step) {
-            if (is_eos(next_tok) || pos >= impl_->max_seq) break;
-            @autoreleasepool {
-                std::string piece = impl_->tokenizer.decode_token(next_tok);
-                st.generated_tokens++;
-                if (on_token) on_token(piece, next_tok, (int)run_loops);
-
-                if (step + 1 >= params.max_tokens) break;
-
-                impl_->read_embeddings_ssd(&next_tok, 1, (float*)impl_->hBuf.contents);
-
-                uint32_t loops_used = run_loops;
-                if (impl_->has_exit_gate && exit_thr < 0.999f) {
-                    // Token-adaptive early exit (Ouro hazard CDF)
-                    float rem_prob = 1.0f;
-                    float cdf = 0.0f;
-                    for (uint32_t r = 0; r < run_loops; ++r) {
-                        id<MTLCommandBuffer> cb = [impl_->cmdQ commandBuffer];
-                        impl_->encode_one_loop_pass(cb, r, pos, 1);
-                        [cb commit]; [cb waitUntilCompleted];
-
-                        float lam = impl_->eval_exit_gate_cpu((const float*)impl_->hBuf.contents);
-                        float p_exit = (r + 1 < run_loops) ? (lam * rem_prob) : rem_prob;
-                        rem_prob *= (1.0f - lam);
-                        cdf += p_exit;
-                        if (cdf >= exit_thr || r + 1 == run_loops) {
-                            loops_used = r + 1;
-                            break;
+        auto find_burst_draft = [&](uint32_t max_drafts, std::vector<int32_t>& out_drafts) {
+            out_drafts.clear();
+            if (!params.enable_burst_edit || max_drafts == 0 || history.size() < 5) return;
+            const size_t n = history.size();
+            // Priority 1: exact 3-gram match; Priority 2: exact 2-gram match (great for JSON/code/operational edits!)
+            for (int gram = 3; gram >= 2; --gram) {
+                if ((int)n < gram + 3) continue;
+                for (size_t i = n - (size_t)gram - 1; i >= (size_t)gram - 1; --i) {
+                    bool match = true;
+                    for (int g = 0; g < gram; ++g) {
+                        if (history[i - (size_t)(gram - 1 - g)] != history[n - (size_t)(gram - g)]) {
+                            match = false; break;
                         }
                     }
-                    id<MTLCommandBuffer> cb = [impl_->cmdQ commandBuffer];
-                    if (!impl_->loop_final_norm) impl_->encode_rmsnorm(cb, impl_->hBuf, impl_->final_norm, impl_->hBuf, 1);
-                    impl_->encode_q4_linear(cb, impl_->hBuf, impl_->lm_head, impl_->logitsBuf, 1);
-                    [cb commit]; [cb waitUntilCompleted];
-                } else {
-                    // Single command buffer for all loops + LM head (zero CPU-GPU sync bubbles!)
-                    id<MTLCommandBuffer> cb = [impl_->cmdQ commandBuffer];
-                    for (uint32_t r = 0; r < run_loops; ++r) {
-                        impl_->encode_one_loop_pass(cb, r, pos, 1);
+                    if (match) {
+                        size_t avail = (n - (size_t)gram) - (i + 1);
+                        size_t take = std::min<size_t>(avail, max_drafts);
+                        size_t min_take = (gram >= 3) ? 1u : 2u;
+                        if (take >= min_take) {
+                            for (size_t k = 0; k < take; ++k) {
+                                int32_t cand = history[i + 1 + k];
+                                if (is_eos(cand)) break;
+                                out_drafts.push_back(cand);
+                            }
+                            if (out_drafts.size() >= min_take) return;
+                            out_drafts.clear();
+                        }
+                        break;
                     }
-                    if (!impl_->loop_final_norm) impl_->encode_rmsnorm(cb, impl_->hBuf, impl_->final_norm, impl_->hBuf, 1);
-                    impl_->encode_q4_linear(cb, impl_->hBuf, impl_->lm_head, impl_->logitsBuf, 1);
-                    [cb commit]; [cb waitUntilCompleted];
+                    if (i == (size_t)gram - 1) break;
                 }
+            }
+        };
 
-                total_loops_executed += loops_used;
-                pos++;
-                next_tok = impl_->sample_logits((const float*)impl_->logitsBuf.contents,
-                                                params.temperature, params.top_p, params.top_k, rng);
-                if ((step & 15) == 0) peak_fp = std::max(peak_fp, get_footprint_gib());
+        const bool auto_spec = (params.spec_k < 0);
+        const bool use_spec = ((auto_spec || params.spec_k >= 2 || params.enable_burst_edit) &&
+                               params.spec_k != 0 && run_loops >= 2 &&
+                               params.temperature <= 1e-4f && exit_thr >= 0.999f);
+        // Draft width K (tokens per verify step, K=1 = plain decode). Fixed by --spec-k N, or chosen live (-1).
+        // Live choice uses only measurements, no constants: the wall time of each kind of pass on this machine
+        // (passes are synchronous, so wall time is the real cost) and how often the r=0 draft is accepted at each
+        // position. Neon's first version priced passes from weight bytes (alpha_lm, a 5% batch penalty) and one
+        // acceptance rate; on Nanbeige-3B it chose drafting where drafting lost (16-21 vs 19-24 tok/s plain).
+        const uint32_t k_max = auto_spec ? 6u : (uint32_t)std::clamp(params.spec_k, 1, 8);
+        const uint32_t max_burst_k = std::max<uint32_t>(4u, k_max);
+        struct KSel {
+            uint32_t kmax;
+            double t_plain = -1, t_dpass = -1;          // ms: full T=1 step; one r=0 pass + head (T=1)
+            double t_verify[9] = {-1,-1,-1,-1,-1,-1,-1,-1,-1};  // ms: loops 1..R-1 + head + argmax at width K
+            double reach[9] = {}, ok[9] = {};            // draft position j: times reached, times accepted
+            uint32_t steps = 0;
+            // Context (n-gram) drafts: verified by all loops at once, so cost = t_full(K); own acceptance stats.
+            double t_full[9] = {-1,-1,-1,-1,-1,-1,-1,-1,-1};
+            double breach[9] = {}, bok[9] = {};
+            uint32_t bsteps = 0;
+            double self_cost = -1;   // ms per token of the best self/plain choice at the last choose()
+            // Probes keep the acceptance stats fresh. A probe that shows drafting losing doubles the gap to the next
+            // one (32 .. 512 steps); a win resets it. Fixed 32-step probes at full width cost Nanbeige-3B ~15%.
+            uint32_t next_probe = 0, probe_gap = 32, bnext_probe = 0, bprobe_gap = 32;
+            bool probing = false, bprobing = false;
+            static double ema(double old, double x) { return old < 0 ? x : 0.8 * old + 0.2 * x; }
+            double p(uint32_t j) const { return reach[j] > 0 ? ok[j] / reach[j] : 1.0; }  // untried: optimistic
+            double tv(uint32_t k) const {                // nearest measured verify width (batched cost is flat)
+                for (uint32_t d = 0; d < 9; ++d) {
+                    if (k >= d + 2 && t_verify[k - d] > 0) return t_verify[k - d];
+                    if (k + d <= kmax && t_verify[k + d] > 0) return t_verify[k + d];
+                }
+                return -1;
+            }
+            uint32_t choose(uint32_t cap) {
+                ++steps;
+                self_cost = t_plain;
+                if (t_plain < 0 || cap < 2) return 1u;                 // measure the plain step first
+                probing = false;
+                if (t_dpass < 0 || steps >= next_probe) { probing = true; return 2u; }  // cheapest probe
+                double best = t_plain; uint32_t best_k = 1;
+                double e = 1.0, chain = 1.0;
+                for (uint32_t k = 2; k <= cap; ++k) {
+                    chain *= p(k - 1); e += chain;
+                    double v = tv(k); if (v < 0) continue;
+                    double c = (k * t_dpass + v) / e;
+                    if (c < best) { best = c; best_k = k; }
+                }
+                self_cost = best;
+                // The verify cost of an unmeasured width is borrowed from the nearest measured one, which overprices
+                // narrower widths; measure the narrower neighbour once before settling (Ouro: K=5 chosen, K=4 faster).
+                if (best_k > 2 && t_verify[best_k - 1] < 0) return best_k - 1;
+                return best_k;
+            }
+            uint32_t best_self_k(uint32_t cap) {                       // decision without side effects
+                double best = t_plain; uint32_t best_k = 1; double e = 1.0, chain = 1.0;
+                for (uint32_t k = 2; k <= cap; ++k) {
+                    chain *= p(k - 1); e += chain;
+                    double v = tv(k); if (v < 0 || t_dpass < 0) continue;
+                    double c = (k * t_dpass + v) / e;
+                    if (c < best) { best = c; best_k = k; }
+                }
+                return best_k;
+            }
+            double pb(uint32_t j) const { return breach[j] > 0 ? bok[j] / breach[j] : 1.0; }
+            // Width for a context draft with nc candidates; 1 = not worth verifying, use self/plain instead.
+            uint32_t choose_burst(uint32_t nc, double alt_cost) {
+                ++bsteps;
+                uint32_t cap = std::min<uint32_t>(nc + 1, kmax > 1 ? std::max<uint32_t>(kmax, 4u) : 4u);
+                cap = std::min<uint32_t>(cap, 8u);
+                bprobing = false;
+                if (alt_cost < 0) return 1u;                           // no baseline yet
+                if (bsteps >= bnext_probe) { bprobing = true; return cap; }
+                double best = alt_cost; uint32_t best_k = 1;
+                double e = 1.0, chain = 1.0;
+                for (uint32_t k = 2; k <= cap; ++k) {
+                    chain *= pb(k - 1); e += chain;
+                    double tf = -1;
+                    for (uint32_t d = 0; d < 9 && tf < 0; ++d) {
+                        if (k >= d + 2 && t_full[k - d] > 0) tf = t_full[k - d];
+                        else if (k + d <= 8 && t_full[k + d] > 0) tf = t_full[k + d];
+                    }
+                    if (tf < 0) return cap;                            // never measured: probe
+                    double c = tf / e;
+                    if (c < best) { best = c; best_k = k; }
+                }
+                return best_k;
+            }
+            void learn_burst(uint32_t k, uint32_t accepted) {
+                for (uint32_t j = 1; j < 9; ++j) { breach[j] *= 0.97; bok[j] *= 0.97; }
+                for (uint32_t j = 1; j < k && j <= accepted + 1; ++j) { breach[j] += 1; bok[j] += (j <= accepted); }
+                if (bprobing) {   // did this probe show the context draft beating the alternative?
+                    double e = 1.0, chain = 1.0;
+                    for (uint32_t j = 1; j < k; ++j) { chain *= pb(j); e += chain; }
+                    bool win = t_full[k] > 0 && self_cost > 0 && t_full[k] / e < self_cost;
+                    bprobe_gap = win ? 32u : std::min<uint32_t>(bprobe_gap * 2, 512u);
+                    bnext_probe = bsteps + bprobe_gap;
+                }
+            }
+            void learn(uint32_t k, uint32_t accepted) {               // accepted = consecutive drafts accepted
+                for (uint32_t j = 1; j < 9; ++j) { reach[j] *= 0.97; ok[j] *= 0.97; }
+                for (uint32_t j = 1; j < k && j <= accepted + 1; ++j) { reach[j] += 1; ok[j] += (j <= accepted); }
+                if (probing) {
+                    probe_gap = best_self_k(kmax) > 1 ? 32u : std::min<uint32_t>(probe_gap * 2, 512u);
+                    next_probe = steps + probe_gap;
+                }
+            }
+        } ksel{k_max};
+        uint64_t ksum = 0, kcount = 0;
+
+        double tDec0 = now_sec();
+        uint64_t total_loops_executed = 0;
+        uint64_t total_drafts = 0;
+        uint64_t total_accepted = 0;
+        uint64_t verify_steps = 0;
+
+        if (use_spec) {
+            // Stage 2: Adaptive Self-Speculative Loop Verification + Independent BurstEdit!
+            // - BurstEdit (n-gram match) runs ALL loops batched in 1 pass (0 draft cost!)
+            // - Otherwise the measured selector (KSel) picks K_self
+            std::vector<int32_t> burst_cand;
+            int32_t draft_in[8];
+
+            while (st.generated_tokens < params.max_tokens) {
+                if (is_eos(next_tok) || pos >= impl_->max_seq) break;
+                @autoreleasepool {
+                    // Emit current confirmed token
+                    std::string piece = impl_->tokenizer.decode_token(next_tok);
+                    st.generated_tokens++;
+                    history.push_back(next_tok);
+                    if (on_token) on_token(piece, next_tok, (int)run_loops);
+                    if (st.generated_tokens >= params.max_tokens || pos + 1 >= impl_->max_seq) break;
+
+                    uint32_t rem_tok = (uint32_t)(params.max_tokens - st.generated_tokens);
+                    uint32_t rem_seq = impl_->max_seq - pos;
+                    uint32_t K_burst = std::min({max_burst_k, rem_seq, rem_tok + 1u});
+
+                    // 1. Draft width from the model itself (r=0 pass) or plain, then whether a context (n-gram)
+                    //    draft beats it; both choices come from measured times and acceptance (KSel).
+                    uint32_t K_cap = std::min({k_max, rem_seq, rem_tok + 1u});
+                    uint32_t K_self = auto_spec ? ksel.choose(K_cap) : K_cap;
+                    burst_cand.clear();
+                    if (K_burst >= 2u) find_burst_draft(K_burst - 1u, burst_cand);
+                    if (!burst_cand.empty() && auto_spec) {
+                        uint32_t kb = ksel.choose_burst((uint32_t)burst_cand.size(), ksel.self_cost);
+                        burst_cand.resize(std::min<size_t>(burst_cand.size(), kb > 0 ? kb - 1 : 0));
+                    }
+                    uint32_t K_actual = 1u;
+                    bool did_r0_draft = false, did_burst = false;
+                    draft_in[0] = next_tok;
+
+                    if (!burst_cand.empty()) {
+                        st.burst_steps++;
+                        did_burst = true;
+                        const double tB0 = now_sec();
+                        for (size_t i = 0; i < burst_cand.size(); ++i) draft_in[1 + i] = burst_cand[i];
+                        K_actual = 1u + (uint32_t)burst_cand.size();
+
+                        impl_->read_embeddings_ssd(draft_in, K_actual, (float*)impl_->hBuf.contents);
+                        id<MTLCommandBuffer> cb = [impl_->cmdQ commandBuffer];
+                        for (uint32_t r = 0; r < run_loops; ++r) {
+                            impl_->encode_one_loop_pass(cb, r, pos, K_actual);
+                        }
+                        if (!impl_->loop_final_norm) {
+                            impl_->encode_rmsnorm(cb, impl_->hBuf, impl_->final_norm, impl_->hBuf, K_actual);
+                        }
+                        impl_->encode_q4_linear(cb, impl_->hBuf, impl_->lm_head, impl_->logitsBuf, K_actual);
+                        impl_->encode_argmax(cb, K_actual);
+                        [cb commit]; [cb waitUntilCompleted];
+                        if (K_actual <= 8) ksel.t_full[K_actual] = KSel::ema(ksel.t_full[K_actual], (now_sec() - tB0) * 1e3);
+                    } else {
+                        ksum += K_self; kcount++;
+                        const double tStep0 = now_sec();
+
+                        if (K_self < 2u) {
+                            // Optimal pure T=1 decode (zero wasted r=0 draft passes!) + GPU argmax
+                            impl_->read_embeddings_ssd(&next_tok, 1, (float*)impl_->hBuf.contents);
+                            id<MTLCommandBuffer> cb = [impl_->cmdQ commandBuffer];
+                            for (uint32_t r = 0; r < run_loops; ++r) impl_->encode_one_loop_pass(cb, r, pos, 1);
+                            if (!impl_->loop_final_norm) impl_->encode_rmsnorm(cb, impl_->hBuf, impl_->final_norm, impl_->hBuf, 1);
+                            impl_->encode_q4_linear(cb, impl_->hBuf, impl_->lm_head, impl_->logitsBuf, 1);
+                            impl_->encode_argmax(cb, 1);
+                            [cb commit]; [cb waitUntilCompleted];
+                            K_actual = 1u;
+                            ksel.t_plain = KSel::ema(ksel.t_plain, (now_sec() - tStep0) * 1e3);
+                        } else {
+                            // Self-Speculative Loop: draft K_self tokens via loop r=0 only, then batch-verify r=1..R-1!
+                            did_r0_draft = true;
+                            float* hDraftPtr = (float*)impl_->hDraftBuf.contents;
+                            float* hCurPtr   = (float*)impl_->hBuf.contents;
+                            const int32_t* argPtr = (const int32_t*)impl_->argmaxBuf.contents;
+                            K_actual = 0;
+                            for (uint32_t k = 0; k < K_self; ++k) {
+                                const double tD0 = now_sec();
+                                impl_->read_embeddings_ssd(&draft_in[k], 1, hCurPtr);
+                                id<MTLCommandBuffer> cb = [impl_->cmdQ commandBuffer];
+                                impl_->encode_one_loop_pass(cb, 0, pos + k, 1);
+                                if (k + 1 < K_self) {
+                                    id<MTLBuffer> lmIn = impl_->hBuf;
+                                    if (!impl_->loop_final_norm) {
+                                        impl_->encode_rmsnorm(cb, impl_->hBuf, impl_->final_norm, impl_->xNorm, 1);
+                                        lmIn = impl_->xNorm;
+                                    }
+                                    impl_->encode_q4_linear(cb, lmIn, impl_->lm_head, impl_->logitsBuf, 1);
+                                    impl_->encode_argmax(cb, 1);
+                                }
+                                [cb commit]; [cb waitUntilCompleted];
+
+                                if (k + 1 < K_self) ksel.t_dpass = KSel::ema(ksel.t_dpass, (now_sec() - tD0) * 1e3);
+                                // Save exact post-r0 hidden state (exact input to r=1!)
+                                memcpy(hDraftPtr + (size_t)k * impl_->hidden_size, hCurPtr, (size_t)impl_->hidden_size * 4);
+                                K_actual = k + 1;
+
+                                if (k + 1 < K_self) {
+                                    int32_t dtok = argPtr[0];
+                                    if (is_eos(dtok)) break;
+                                    draft_in[k + 1] = dtok;
+                                }
+                            }
+
+                            // Parallel batched verify of loops r=1..R-1 + lm_head + GPU argmax for all K_actual tokens in ONE pass!
+                            const double tV0 = now_sec();
+                            memcpy(hCurPtr, hDraftPtr, (size_t)K_actual * impl_->hidden_size * 4);
+                            id<MTLCommandBuffer> cb = [impl_->cmdQ commandBuffer];
+                            for (uint32_t r = 1; r < run_loops; ++r) {
+                                impl_->encode_one_loop_pass(cb, r, pos, K_actual);
+                            }
+                            if (!impl_->loop_final_norm) {
+                                impl_->encode_rmsnorm(cb, impl_->hBuf, impl_->final_norm, impl_->hBuf, K_actual);
+                            }
+                            impl_->encode_q4_linear(cb, impl_->hBuf, impl_->lm_head, impl_->logitsBuf, K_actual);
+                            impl_->encode_argmax(cb, K_actual);
+                            [cb commit]; [cb waitUntilCompleted];
+                            if (K_actual >= 2 && K_actual <= 8)
+                                ksel.t_verify[K_actual] = KSel::ema(ksel.t_verify[K_actual], (now_sec() - tV0) * 1e3);
+                        }
+                    }
+
+                    // 3. Exact greedy verification across all K_actual positions (using GPU argmax!)
+                    verify_steps++;
+                    const int32_t* trueIds = (const int32_t*)impl_->argmaxBuf.contents;
+                    uint32_t step_drafts = 0, step_acc = 0;
+                    for (uint32_t k = 0; k < K_actual; ++k) {
+                        int32_t true_tok = trueIds[k];
+                        pos++;
+                        total_loops_executed += run_loops;
+
+                        if (k + 1 < K_actual) {
+                            total_drafts++;
+                            step_drafts++;
+                            if (true_tok == draft_in[k + 1] && st.generated_tokens < params.max_tokens) {
+                                total_accepted++;
+                                step_acc++;
+                                if (is_eos(true_tok)) {
+                                    next_tok = true_tok;
+                                    break;
+                                }
+                                std::string p2 = impl_->tokenizer.decode_token(true_tok);
+                                st.generated_tokens++;
+                                history.push_back(true_tok);
+                                if (on_token) on_token(p2, true_tok, (int)run_loops);
+                                continue;
+                            } else {
+                                // Mismatch: true_tok becomes next step's confirmed token (KV past pos will be overwritten)
+                                next_tok = true_tok;
+                                break;
+                            }
+                        } else {
+                            // All drafts accepted! true_tok is the bonus token for next step
+                            next_tok = true_tok;
+                        }
+                    }
+                    if (did_r0_draft && step_drafts > 0) ksel.learn(K_actual, step_acc);
+                    if (did_burst && step_drafts > 0) ksel.learn_burst(K_actual, step_acc);
+                    if ((verify_steps & 7u) == 0u) peak_fp = std::max(peak_fp, get_footprint_gib());
+                }
+            }
+        } else {
+            for (int step = 0; step < params.max_tokens; ++step) {
+                if (is_eos(next_tok) || pos >= impl_->max_seq) break;
+                @autoreleasepool {
+                    std::string piece = impl_->tokenizer.decode_token(next_tok);
+                    st.generated_tokens++;
+                    if (on_token) on_token(piece, next_tok, (int)run_loops);
+
+                    if (step + 1 >= params.max_tokens) break;
+
+                    impl_->read_embeddings_ssd(&next_tok, 1, (float*)impl_->hBuf.contents);
+
+                    uint32_t loops_used = run_loops;
+                    if (impl_->has_exit_gate && exit_thr < 0.999f) {
+                        float rem_prob = 1.0f;
+                        float cdf = 0.0f;
+                        for (uint32_t r = 0; r < run_loops; ++r) {
+                            id<MTLCommandBuffer> cb = [impl_->cmdQ commandBuffer];
+                            impl_->encode_one_loop_pass(cb, r, pos, 1);
+                            [cb commit]; [cb waitUntilCompleted];
+
+                            float lam = impl_->eval_exit_gate_cpu((const float*)impl_->hBuf.contents);
+                            float p_exit = (r + 1 < run_loops) ? (lam * rem_prob) : rem_prob;
+                            rem_prob *= (1.0f - lam);
+                            cdf += p_exit;
+                            if (cdf >= exit_thr || r + 1 == run_loops) {
+                                loops_used = r + 1;
+                                break;
+                            }
+                        }
+                        id<MTLCommandBuffer> cb = [impl_->cmdQ commandBuffer];
+                        if (!impl_->loop_final_norm) impl_->encode_rmsnorm(cb, impl_->hBuf, impl_->final_norm, impl_->hBuf, 1);
+                        impl_->encode_q4_linear(cb, impl_->hBuf, impl_->lm_head, impl_->logitsBuf, 1);
+                        [cb commit]; [cb waitUntilCompleted];
+                    } else {
+                        id<MTLCommandBuffer> cb = [impl_->cmdQ commandBuffer];
+                        for (uint32_t r = 0; r < run_loops; ++r) {
+                            impl_->encode_one_loop_pass(cb, r, pos, 1);
+                        }
+                        if (!impl_->loop_final_norm) impl_->encode_rmsnorm(cb, impl_->hBuf, impl_->final_norm, impl_->hBuf, 1);
+                        impl_->encode_q4_linear(cb, impl_->hBuf, impl_->lm_head, impl_->logitsBuf, 1);
+                        [cb commit]; [cb waitUntilCompleted];
+                    }
+
+                    total_loops_executed += loops_used;
+                    pos++;
+                    next_tok = impl_->sample_logits((const float*)impl_->logitsBuf.contents,
+                                                    params.temperature, params.top_p, params.top_k, rng);
+                    if ((step & 15) == 0) peak_fp = std::max(peak_fp, get_footprint_gib());
+                }
             }
         }
 
@@ -964,15 +1310,31 @@ bool UloopEngine::generate(const UloopGenParams& params,
             ? (double)(st.generated_tokens - 1) / st.decode_sec : 0.0;
         st.avg_loops_per_tok = (st.generated_tokens > 1)
             ? (double)total_loops_executed / (double)(st.generated_tokens - 1) : (double)run_loops;
+        st.spec_accept_rate = (total_drafts > 0) ? (double)total_accepted / (double)total_drafts : 0.0;
+        st.avg_toks_per_step = (verify_steps > 0) ? (double)st.generated_tokens / (double)verify_steps : 1.0;
         st.peak_footprint_gib = std::max(peak_fp, get_footprint_gib());
         st.swapouts_delta = get_swapouts() - sw0;
         st.thermal_end = thermal_str();
 
+        if (use_spec && auto_spec && getenv("ULOOP_KSEL_TRACE")) {
+            fprintf(stderr, "KSEL t_plain=%.2f t_dpass=%.2f verify:", ksel.t_plain, ksel.t_dpass);
+            for (uint32_t k = 2; k <= k_max; ++k) fprintf(stderr, " %u:%.2f", k, ksel.t_verify[k]);
+            fprintf(stderr, " | p:");
+            for (uint32_t j = 1; j < k_max; ++j) fprintf(stderr, " %.2f", ksel.p(j));
+            fprintf(stderr, "\n");
+        }
         if (params.verbose) {
-            printf("\n---\nDONE | prefill=%d tok (%.1f tok/s) | decode=%d tok (%.2f tok/s) | avg_loops=%.2f | peak_fp=%.3f GiB | swapouts=%llu | thermal=%s\n",
-                   st.prompt_tokens, st.prefill_tok_s, st.generated_tokens, st.decode_tok_s,
-                   st.avg_loops_per_tok, st.peak_footprint_gib,
-                   (unsigned long long)st.swapouts_delta, st.thermal_end.c_str());
+            if (use_spec) {
+                printf("\n---\nDONE | prefill=%d tok (%.1f tok/s) | decode=%d tok (%.2f tok/s) | spec_K=%u accept=%.1f%% (%.2f tok/step, burst=%d) | peak_fp=%.3f GiB | swapouts=%llu | thermal=%s\n",
+                       st.prompt_tokens, st.prefill_tok_s, st.generated_tokens, st.decode_tok_s,
+                       kcount ? (unsigned)((ksum + kcount / 2) / kcount) : 1u, st.spec_accept_rate * 100.0, st.avg_toks_per_step, st.burst_steps,
+                       st.peak_footprint_gib, (unsigned long long)st.swapouts_delta, st.thermal_end.c_str());
+            } else {
+                printf("\n---\nDONE | prefill=%d tok (%.1f tok/s) | decode=%d tok (%.2f tok/s) | avg_loops=%.2f | peak_fp=%.3f GiB | swapouts=%llu | thermal=%s\n",
+                       st.prompt_tokens, st.prefill_tok_s, st.generated_tokens, st.decode_tok_s,
+                       st.avg_loops_per_tok, st.peak_footprint_gib,
+                       (unsigned long long)st.swapouts_delta, st.thermal_end.c_str());
+            }
         }
         if (stats_out) *stats_out = st;
         return true;

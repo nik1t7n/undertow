@@ -18,6 +18,8 @@ struct UloopGenParams {
     uint64_t seed = 42;
     bool enable_thinking = true;
     bool raw_prompt = false;         // skip chat template wrapping
+    int spec_k = -1;                 // Self-Speculative Loop width (-1=auto physics, 0=off, 2..8=fixed)
+    bool enable_burst_edit = true;   // Context n-gram BurstEdit drafting
     bool verbose = true;
     bool json_events = false;
 };
@@ -30,6 +32,9 @@ struct UloopGenStats {
     double prefill_tok_s = 0.0;
     double decode_tok_s = 0.0;
     double avg_loops_per_tok = 0.0;
+    double spec_accept_rate = 0.0;
+    double avg_toks_per_step = 1.0;
+    int burst_steps = 0;
     double peak_footprint_gib = 0.0;
     uint64_t swapouts_delta = 0;
     std::string thermal_end;

@@ -6,26 +6,29 @@ import SwiftUI
 struct AppPalette {
     let isDark: Bool
 
-    var canvas: Color { isDark ? Color(hex: 0x14161B) : Color(hex: 0xFFFFFF) }
-    var elevated: Color { isDark ? Color(hex: 0x1C2028) : Color(hex: 0xFFFFFF) }
-    var composerBg: Color { isDark ? Color(hex: 0x1B1F27) : Color(hex: 0xFFFFFF) }
-    var codeBg: Color { isDark ? Color(hex: 0x0E1015) : Color(hex: 0xF5F7FA) }
-    var userBubble: Color { isDark ? Color(hex: 0x0A84FF).opacity(0.18) : Color(hex: 0xEEF2FF) }
-    var subtle: Color { isDark ? Color.white.opacity(0.055) : Color(hex: 0x0F172A).opacity(0.045) }
-    var subtleHover: Color { isDark ? Color.white.opacity(0.10) : Color(hex: 0x0F172A).opacity(0.085) }
-    var hairline: Color { isDark ? Color.white.opacity(0.085) : Color(hex: 0x0F172A).opacity(0.085) }
-    var strongBorder: Color { isDark ? Color.white.opacity(0.15) : Color(hex: 0x0F172A).opacity(0.14) }
+    var canvas: Color { isDark ? Color(hex: 0x16181E) : Color(hex: 0xFFFFFF) }
+    var sidebarBg: Color { isDark ? Color(hex: 0x1E222B).opacity(0.92) : Color(hex: 0xF4F6FA).opacity(0.88) }
+    var inspectorBg: Color { isDark ? Color(hex: 0x1C2029).opacity(0.94) : Color(hex: 0xF7F8FB).opacity(0.92) }
+    var headerBg: Color { isDark ? Color(hex: 0x1A1D25).opacity(0.84) : Color(hex: 0xFFFFFF).opacity(0.84) }
+    var elevated: Color { isDark ? Color(hex: 0x252A35) : Color(hex: 0xFFFFFF) }
+    var composerBg: Color { isDark ? Color(hex: 0x20242E) : Color(hex: 0xFFFFFF) }
+    var codeBg: Color { isDark ? Color(hex: 0x111319) : Color(hex: 0xF5F7FA) }
+    var userBubble: Color { isDark ? Color(hex: 0x0A84FF).opacity(0.20) : Color(hex: 0xEEF2FF) }
+    var subtle: Color { isDark ? Color.white.opacity(0.065) : Color(hex: 0x0F172A).opacity(0.045) }
+    var subtleHover: Color { isDark ? Color.white.opacity(0.115) : Color(hex: 0x0F172A).opacity(0.085) }
+    var hairline: Color { isDark ? Color.white.opacity(0.095) : Color(hex: 0x0F172A).opacity(0.085) }
+    var strongBorder: Color { isDark ? Color.white.opacity(0.16) : Color(hex: 0x0F172A).opacity(0.14) }
     var textPrimary: Color { isDark ? Color(hex: 0xF1F5F9) : Color(hex: 0x0F172A) }
-    var textSecondary: Color { isDark ? Color(hex: 0x9AA6B8) : Color(hex: 0x526075) }
-    var textTertiary: Color { isDark ? Color(hex: 0x667387) : Color(hex: 0x8492A6) }
+    var textSecondary: Color { isDark ? Color(hex: 0xA4B0C2) : Color(hex: 0x526075) }
+    var textTertiary: Color { isDark ? Color(hex: 0x738096) : Color(hex: 0x8492A6) }
     var accent: Color { isDark ? Color(hex: 0x0A84FF) : Color(hex: 0x007AFF) }
-    var accentSoft: Color { isDark ? Color(hex: 0x0A84FF).opacity(0.18) : Color(hex: 0x007AFF).opacity(0.12) }
+    var accentSoft: Color { isDark ? Color(hex: 0x0A84FF).opacity(0.20) : Color(hex: 0x007AFF).opacity(0.12) }
     var green: Color { isDark ? Color(hex: 0x30D158) : Color(hex: 0x28A745) }
-    var greenSoft: Color { isDark ? Color(hex: 0x30D158).opacity(0.16) : Color(hex: 0x28A745).opacity(0.13) }
+    var greenSoft: Color { isDark ? Color(hex: 0x30D158).opacity(0.18) : Color(hex: 0x28A745).opacity(0.13) }
     var amber: Color { isDark ? Color(hex: 0xFF9F0A) : Color(hex: 0xD97706) }
-    var amberSoft: Color { isDark ? Color(hex: 0xFF9F0A).opacity(0.16) : Color(hex: 0xD97706).opacity(0.13) }
+    var amberSoft: Color { isDark ? Color(hex: 0xFF9F0A).opacity(0.18) : Color(hex: 0xD97706).opacity(0.13) }
     var purple: Color { isDark ? Color(hex: 0xBF5AF2) : Color(hex: 0x7C3AED) }
-    var cardShadow: Color { isDark ? Color.black.opacity(0.28) : Color(hex: 0x0F172A).opacity(0.04) }
+    var cardShadow: Color { isDark ? Color.black.opacity(0.22) : Color(hex: 0x0F172A).opacity(0.04) }
 }
 
 extension Color {
@@ -41,14 +44,16 @@ extension Color {
 
 struct VisualEffectView: NSViewRepresentable {
     var material: NSVisualEffectView.Material
-    var blendingMode: NSVisualEffectView.BlendingMode = .behindWindow
+    var blendingMode: NSVisualEffectView.BlendingMode = .withinWindow
     var state: NSVisualEffectView.State = .active
+    var isDark: Bool = false
 
     func makeNSView(context: Context) -> NSVisualEffectView {
         let v = NSVisualEffectView()
         v.material = material
         v.blendingMode = blendingMode
         v.state = state
+        v.appearance = NSAppearance(named: isDark ? .darkAqua : .aqua)
         return v
     }
 
@@ -56,6 +61,7 @@ struct VisualEffectView: NSViewRepresentable {
         nsView.material = material
         nsView.blendingMode = blendingMode
         nsView.state = state
+        nsView.appearance = NSAppearance(named: isDark ? .darkAqua : .aqua)
     }
 }
 

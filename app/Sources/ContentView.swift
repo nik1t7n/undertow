@@ -206,7 +206,12 @@ struct ContentView: View {
             .padding(8)
         }
         .frame(width: 248)
-        .background(VisualEffectView(material: .sidebar, blendingMode: .behindWindow))
+        .background {
+            ZStack {
+                VisualEffectView(material: .popover, blendingMode: .withinWindow, isDark: pal.isDark)
+                pal.sidebarBg
+            }
+        }
         .overlay(alignment: .trailing) {
             Rectangle().fill(pal.hairline).frame(width: 0.5)
         }
@@ -387,7 +392,12 @@ struct ContentView: View {
         }
         .padding(.horizontal, 14)
         .frame(height: 52)
-        .background(VisualEffectView(material: .headerView, blendingMode: .withinWindow))
+        .background {
+            ZStack {
+                VisualEffectView(material: .headerView, blendingMode: .withinWindow, isDark: pal.isDark)
+                pal.headerBg
+            }
+        }
         .overlay(alignment: .bottom) {
             Rectangle().fill(pal.hairline).frame(height: 0.5)
         }

@@ -51,7 +51,12 @@ struct InspectorView: View {
             }
         }
         .frame(width: 324)
-        .background(VisualEffectView(material: .sidebar, blendingMode: .withinWindow))
+        .background {
+            ZStack {
+                VisualEffectView(material: .popover, blendingMode: .withinWindow, isDark: pal.isDark)
+                pal.inspectorBg
+            }
+        }
         .overlay(alignment: .leading) {
             Rectangle().fill(pal.hairline).frame(width: 0.5)
         }

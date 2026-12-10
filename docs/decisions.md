@@ -296,3 +296,18 @@ reproduction commands live in `docs/low-ram-and-turbo-playbook.md`.
 - `512x512` Img2Img Edit (exact 12 steps): **`17.12s`** (`text=0.57s, ref=0.45s, dit=15.45s, vae=0.64s`), **`peak_fp = 2.874 GiB`** (exact background, rock contour, and `UNDERTOW` typography preservation).
 - `1024x1024` T2I (exact 12 steps): **`47.83s`** (`110.3 ms/L`, `text=0.65s, dit=45.64s, vae=1.54s`), DiT steady RAM `3.02-3.24 GiB`, peak during final upsample `4.907 GiB`.
 
+## D13. Undertow-DiT Stage 2: Post-Mid-Attn Tiled VAE (< 3.5 GiB @ 1K), Cond-KV Freeze, 0-RAM Live Previews, and Native Image Studio
+
+1. **Post-Mid-Attn Spatial Tiled VAE (`engine/udit_engine.mm`, `vae_crop_f32`):**
+   - Naive VAE tiling splits `mid.attn_1`, causing color/exposure drift across tiles. Instead, Undertow-DiT runs `post_quant_conv -> conv_in -> mid.block_1 -> mid.attn_1 -> mid.block_2` **once globally** on the full latent (`512 x 128 x 128 = 32 MiB` @ `1024x1024`), then tiles ONLY the pure-convolutional upsample pyramid (`up.3..up.0 -> conv_out`) in `<= 72x72` latent tiles (`576x576` RGB) with `16`-latent-pixel (`128` RGB px) cosine-feathered overlap.
+   - Result on `1024x1024`: peak RAM dropped **`5.914 GiB -> 4.907 GiB -> 3.359 GiB`** (`-2.55 GiB` total, **under `3.5 GiB`** even for `1024x1024` T2I and **`3.441 GiB`** for `1024x1024` Img2Img Edit!), `0` swapouts, `0` visible seams or tone shifts, `vae = 1.95-2.06s`.
+
+2. **Generalized `Cond-KV Freeze` (`--freeze-cond N`, `dit_qkv_norm_mrope_offset`, `dit_kv_cache_io`):**
+   - In single-stream DiTs (`Ideogram 4.6`, `Flux`), static conditioning tokens (`[h_text, h_ref]`) represent `20-30%` of the sequence during Img2Img editing (`1,070` of `5,166` tokens at `1024x1024`). Refreshing conditioning KV every `N` steps (`step % N == 0`) and caching `[H, cond_len, Dh]` per layer lets intermediate steps run all 6 giant GEMMs (`qkv`, `o`, `w1`, `w3`, `w2`) + 4 RMSNorms + SwiGLU + SDPA queries strictly on `num_img` tokens.
+   - Verified A/B on real `1024x1024` Edit (8 steps, `seed=77`): step time dropped **`140.8 -> 111.4 ms/layer` (`-20.9%` per cached step)**, total wall time **`42.68s -> 36.67s`**, pixel fidelity **`PSNR = 36.38 dB`, `MAE = 2.95/255`** (visually indistinguishable). On Studio `512x512` Edit, NVMe bandwidth (`39 ms/layer`) is the floor so `Cond-KV Freeze` shines whenever GPU compute exceeds NVMe read (`1024x1024` on Studio, and both `512`/`1024` on M5).
+
+3. **Zero-RAM `0.4 ms` True-Color Live Step Previews (`--live-preview`, `--json-events`) & Native `Undertow.app` Image Studio:**
+   - Calibrated a `32 -> 3` Ridge-regression linear RGB projection matrix directly from real `Flux2 KL VAE` latents, projecting clean latent estimates `z + (1 - s) * v` after every DiT step in `~0.4 ms` with `0 MiB` extra RAM (eliminating the `+1.3 GiB` mid-loop VAE spike).
+   - Built native SwiftUI **Image Studio** mode (`app/Sources/ImageStudioModel.swift`, `ImageStudioView.swift`, `ContentView.swift`, `build_app.py`) inside `/Applications/Undertow.app`: `Chat | Image` topbar switcher, drag-and-drop reference image editing, interactive Before/After split slider, live step preview + progress bar, and progressive-disclosure `DiT Inspector` with `?` `InfoTip` tooltips. Bundles `undertow_dit` + `udit_kernels.metal` directly inside `Undertow.app/Contents/Resources/`.
+
+

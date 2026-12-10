@@ -440,6 +440,8 @@ struct UditEngine::Impl {
     id<MTLComputePipelineState> pso_add_bias = nil;
     id<MTLComputePipelineState> pso_adaln_act = nil;
     id<MTLComputePipelineState> pso_dit_qkv_mrope = nil;
+    id<MTLComputePipelineState> pso_dit_qkv_mrope_off = nil;
+    id<MTLComputePipelineState> pso_dit_kv_cache_io = nil;
     id<MTLComputePipelineState> pso_qwen3_qk_rope = nil;
     id<MTLComputePipelineState> pso_flash_causal_128 = nil;
     id<MTLComputePipelineState> pso_vae_gn = nil;
@@ -447,6 +449,7 @@ struct UditEngine::Impl {
     id<MTLComputePipelineState> pso_vae_scatter = nil;
     id<MTLComputePipelineState> pso_vae_up2x = nil;
     id<MTLComputePipelineState> pso_vae_attn = nil;
+    id<MTLComputePipelineState> pso_vae_crop = nil;
 
     // Cached MPSGraph native BFloat16 GEMM executables keyed by (M, N, K) -> 11.8 TFLOPS on M5!
     std::map<std::tuple<size_t, size_t, size_t>, MPSGraphExecutable*> bf16_gemm_cache;
@@ -1132,51 +1135,12 @@ struct UditEngine::Impl {
         return true;
     }
 
-    // Phase 3: Decode latents z [gh*gw, 128] FP32 -> RGB PNG
-    bool run_vae_decode_png(const std::vector<float>& z_tokens, int grid_h, int grid_w,
-                            const std::string& out_path, double& peak_fp, bool verbose) {
-        id<MTLBuffer> vaeBuf = load_vae_buffer();
-        if (!vaeBuf) return false;
-        vae_col_scratch_ = [dev newBufferWithLength:96ULL * 1024 * 1024 options:MTLResourceStorageModePrivate];
-        vae_y_scratch_   = [dev newBufferWithLength:96ULL * 1024 * 1024 options:MTLResourceStorageModePrivate];
-
-        uint32_t H = (uint32_t)(grid_h * 2);
-        uint32_t W = (uint32_t)(grid_w * 2);
-        std::vector<float> z_nchw((size_t)32 * H * W);
-
-        // Unpatch + denormalize: (gh, gw, 2, 2, 32) -> (32, gh*2, gw*2)
-        for (int gh = 0; gh < grid_h; ++gh) {
-            for (int gw = 0; gw < grid_w; ++gw) {
-                size_t tok = (size_t)gh * grid_w + gw;
-                for (int ph = 0; ph < 2; ++ph) {
-                    for (int pw = 0; pw < 2; ++pw) {
-                        for (int c = 0; c < 32; ++c) {
-                            int ch128 = (ph * 2 + pw) * 32 + c;
-                            float v = z_tokens[tok * 128 + ch128] * kLatentScale[ch128] + kLatentShift[ch128];
-                            z_nchw[((size_t)c * H + (gh * 2 + ph)) * W + (gw * 2 + pw)] = v;
-                        }
-                    }
-                }
-            }
-        }
-
-        id<MTLBuffer> h = [dev newBufferWithBytes:z_nchw.data() length:z_nchw.size() * 4 options:MTLResourceStorageModeShared];
+    // Helper: run pure-conv VAE upsample pyramid (up.3..up.0 -> norm_out -> conv_out) on a [512, th, tw] tile
+    std::vector<float> vae_decode_pyramid_tile(id<MTLBuffer> vaeBuf, id<MTLBuffer> hIn,
+                                               uint32_t th, uint32_t tw, double& peak_fp) {
         const uint32_t ch_mult[4] = {128, 256, 512, 512};
-
-        {
-            @autoreleasepool {
-                id<MTLCommandBuffer> cb = [cmdQ commandBuffer];
-                h = vae_run_conv(cb, vaeBuf, "decoder.post_quant_conv", h, 32, H, W, 32, H, W, 1, 1, 0);
-                h = vae_run_conv(cb, vaeBuf, "decoder.conv_in", h, 32, H, W, 512, H, W, 3, 1, 1);
-                [cb commit]; [cb waitUntilCompleted];
-                peak_fp = std::max(peak_fp, get_footprint_gib());
-            }
-        }
-        h = vae_run_resnet_exec(vaeBuf, "decoder.mid.block_1", h, 512, 512, H, W, peak_fp);
-        h = vae_run_mid_attn_exec(vaeBuf, "decoder.mid.attn_1", h, 512, H, W, peak_fp);
-        h = vae_run_resnet_exec(vaeBuf, "decoder.mid.block_2", h, 512, 512, H, W, peak_fp);
-
-        uint32_t curC = 512;
+        id<MTLBuffer> h = hIn;
+        uint32_t H = th, W = tw, curC = 512;
         for (int lvl = 3; lvl >= 0; --lvl) {
             uint32_t outC = ch_mult[lvl];
             for (int b = 0; b < 3; ++b) {
@@ -1205,35 +1169,242 @@ struct UditEngine::Impl {
                 }
             }
         }
+        std::vector<float> rgb((size_t)3 * H * W);
+        @autoreleasepool {
+            id<MTLCommandBuffer> fcb = [cmdQ commandBuffer];
+            h = vae_run_gn(fcb, vaeBuf, "decoder.norm_out", h, 128, H, W, true);
+            id<MTLBuffer> rgbGpu = vae_run_conv(fcb, vaeBuf, "decoder.conv_out", h, 128, H, W, 3, H, W, 3, 1, 1);
+            id<MTLBuffer> rgbShared = [dev newBufferWithLength:(size_t)3 * H * W * 4 options:MTLResourceStorageModeShared];
+            id<MTLBlitCommandEncoder> bl = [fcb blitCommandEncoder];
+            [bl copyFromBuffer:rgbGpu sourceOffset:0 toBuffer:rgbShared destinationOffset:0 size:(size_t)3 * H * W * 4];
+            [bl endEncoding];
+            [fcb commit]; [fcb waitUntilCompleted];
+            peak_fp = std::max(peak_fp, get_footprint_gib());
+            memcpy(rgb.data(), rgbShared.contents, rgb.size() * 4);
+        }
+        return rgb;
+    }
 
-        id<MTLCommandBuffer> fcb = [cmdQ commandBuffer];
-        h = vae_run_gn(fcb, vaeBuf, "decoder.norm_out", h, 128, H, W, true);
-        id<MTLBuffer> rgbGpu = vae_run_conv(fcb, vaeBuf, "decoder.conv_out", h, 128, H, W, 3, H, W, 3, 1, 1);
-        id<MTLBuffer> rgbShared = [dev newBufferWithLength:(size_t)3 * H * W * 4 options:MTLResourceStorageModeShared];
-        id<MTLBlitCommandEncoder> bl = [fcb blitCommandEncoder];
-        [bl copyFromBuffer:rgbGpu sourceOffset:0 toBuffer:rgbShared destinationOffset:0 size:(size_t)3 * H * W * 4];
-        [bl endEncoding];
-        [fcb commit]; [fcb waitUntilCompleted];
-        vae_col_scratch_ = nil;
-        vae_y_scratch_   = nil;
-        peak_fp = std::max(peak_fp, get_footprint_gib());
+    // Phase 3: Decode latents z [gh*gw, 128] FP32 -> RGB PNG
+    // Post-Mid-Attn Spatial Tiling runs global mid.attn_1 once on full (H,W), then tiles only the conv upsample pyramid
+    // whenever output > 512px -> keeps 1024px+ VAE peak RAM under ~2.2 GiB with zero tile seams or tone shifts!
+    bool run_vae_decode_png(const std::vector<float>& z_tokens, int grid_h, int grid_w,
+                            const std::string& out_path, double& peak_fp, bool verbose) {
+        id<MTLBuffer> vaeBuf = load_vae_buffer();
+        if (!vaeBuf) return false;
+        vae_col_scratch_ = [dev newBufferWithLength:96ULL * 1024 * 1024 options:MTLResourceStorageModePrivate];
+        vae_y_scratch_   = [dev newBufferWithLength:96ULL * 1024 * 1024 options:MTLResourceStorageModePrivate];
 
-        const float* p = (const float*)rgbShared.contents;
-        std::vector<uint8_t> rgb8((size_t)H * W * 3);
-        for (uint32_t y = 0; y < H; ++y) {
-            for (uint32_t x = 0; x < W; ++x) {
-                size_t hw = (size_t)y * W + x;
-                for (int c = 0; c < 3; ++c) {
-                    float v = std::clamp(p[(size_t)c * H * W + hw], -1.0f, 1.0f);
-                    rgb8[hw * 3 + c] = (uint8_t)std::lround((v + 1.0f) * 127.5f);
+        uint32_t H = (uint32_t)(grid_h * 2);
+        uint32_t W = (uint32_t)(grid_w * 2);
+        std::vector<float> z_nchw((size_t)32 * H * W);
+
+        // Unpatch + denormalize: (gh, gw, 2, 2, 32) -> (32, gh*2, gw*2)
+        for (int gh = 0; gh < grid_h; ++gh) {
+            for (int gw = 0; gw < grid_w; ++gw) {
+                size_t tok = (size_t)gh * grid_w + gw;
+                for (int ph = 0; ph < 2; ++ph) {
+                    for (int pw = 0; pw < 2; ++pw) {
+                        for (int c = 0; c < 32; ++c) {
+                            int ch128 = (ph * 2 + pw) * 32 + c;
+                            float v = z_tokens[tok * 128 + ch128] * kLatentScale[ch128] + kLatentShift[ch128];
+                            z_nchw[((size_t)c * H + (gh * 2 + ph)) * W + (gw * 2 + pw)] = v;
+                        }
+                    }
                 }
             }
         }
-        bool saved = save_rgb_png(out_path, rgb8.data(), (int)W, (int)H);
+
+        id<MTLBuffer> h = [dev newBufferWithBytes:z_nchw.data() length:z_nchw.size() * 4 options:MTLResourceStorageModeShared];
+        {
+            @autoreleasepool {
+                id<MTLCommandBuffer> cb = [cmdQ commandBuffer];
+                h = vae_run_conv(cb, vaeBuf, "decoder.post_quant_conv", h, 32, H, W, 32, H, W, 1, 1, 0);
+                h = vae_run_conv(cb, vaeBuf, "decoder.conv_in", h, 32, H, W, 512, H, W, 3, 1, 1);
+                [cb commit]; [cb waitUntilCompleted];
+                peak_fp = std::max(peak_fp, get_footprint_gib());
+            }
+        }
+        h = vae_run_resnet_exec(vaeBuf, "decoder.mid.block_1", h, 512, 512, H, W, peak_fp);
+        h = vae_run_mid_attn_exec(vaeBuf, "decoder.mid.attn_1", h, 512, H, W, peak_fp);
+        h = vae_run_resnet_exec(vaeBuf, "decoder.mid.block_2", h, 512, 512, H, W, peak_fp);
+
+        uint32_t outH = H * 8u, outW = W * 8u;
+        std::vector<uint8_t> rgb8((size_t)outH * outW * 3);
+
+        if (outH <= 512u && outW <= 512u) {
+            std::vector<float> rgb = vae_decode_pyramid_tile(vaeBuf, h, H, W, peak_fp);
+            for (uint32_t y = 0; y < outH; ++y) {
+                for (uint32_t x = 0; x < outW; ++x) {
+                    size_t hw = (size_t)y * outW + x;
+                    for (int c = 0; c < 3; ++c) {
+                        float v = std::clamp(rgb[(size_t)c * outH * outW + hw], -1.0f, 1.0f);
+                        rgb8[hw * 3 + c] = (uint8_t)std::lround((v + 1.0f) * 127.5f);
+                    }
+                }
+            }
+        } else {
+            auto make_tiles = [](uint32_t total, uint32_t tile_max, uint32_t overlap) {
+                std::vector<std::pair<uint32_t, uint32_t>> spans;
+                if (total <= tile_max) { spans.push_back({0, total}); return spans; }
+                uint32_t stride = tile_max - overlap;
+                for (uint32_t s = 0; s < total; s += stride) {
+                    uint32_t e = std::min(total, s + tile_max);
+                    if (e == total && e > tile_max) s = total - tile_max;
+                    spans.push_back({s, e});
+                    if (e == total) break;
+                }
+                return spans;
+            };
+            const uint32_t tileMax = 72u;
+            const uint32_t latOverlap = 16u;
+            auto ySpans = make_tiles(H, tileMax, latOverlap);
+            auto xSpans = make_tiles(W, tileMax, latOverlap);
+
+            std::vector<float> rgbAcc((size_t)3 * outH * outW, 0.0f);
+            std::vector<float> wAcc((size_t)outH * outW, 0.0f);
+            const uint32_t C512 = 512u;
+            const float featherPx = (float)(latOverlap * 8u);
+
+            for (size_t tyi = 0; tyi < ySpans.size(); ++tyi) {
+                uint32_t y0 = ySpans[tyi].first, y1 = ySpans[tyi].second, th = y1 - y0;
+                bool hasTop = (tyi > 0), hasBot = (tyi + 1 < ySpans.size());
+                for (size_t txi = 0; txi < xSpans.size(); ++txi) {
+                    uint32_t x0 = xSpans[txi].first, x1 = xSpans[txi].second, tw = x1 - x0;
+                    bool hasLeft = (txi > 0), hasRight = (txi + 1 < xSpans.size());
+
+                    std::vector<float> tileRgb;
+                    @autoreleasepool {
+                        id<MTLBuffer> cropBuf = [dev newBufferWithLength:(size_t)C512 * th * tw * 4 options:MTLResourceStorageModePrivate];
+                        id<MTLCommandBuffer> ccb = [cmdQ commandBuffer];
+                        id<MTLComputeCommandEncoder> enc = [ccb computeCommandEncoder];
+                        [enc setComputePipelineState:pso_vae_crop];
+                        [enc setBuffer:h offset:0 atIndex:0];
+                        [enc setBuffer:cropBuf offset:0 atIndex:1];
+                        [enc setBytes:&C512 length:4 atIndex:2];
+                        [enc setBytes:&H length:4 atIndex:3];
+                        [enc setBytes:&W length:4 atIndex:4];
+                        [enc setBytes:&y0 length:4 atIndex:5];
+                        [enc setBytes:&x0 length:4 atIndex:6];
+                        [enc setBytes:&th length:4 atIndex:7];
+                        [enc setBytes:&tw length:4 atIndex:8];
+                        [enc dispatchThreads:MTLSizeMake(tw, th, C512) threadsPerThreadgroup:MTLSizeMake(8, 8, 4)];
+                        [enc endEncoding];
+                        [ccb commit]; [ccb waitUntilCompleted];
+                        tileRgb = vae_decode_pyramid_tile(vaeBuf, cropBuf, th, tw, peak_fp);
+                    }
+
+                    uint32_t tOutH = th * 8u, tOutW = tw * 8u;
+                    uint32_t oy0 = y0 * 8u, ox0 = x0 * 8u;
+                    for (uint32_t y = 0; y < tOutH; ++y) {
+                        float wy = 1.0f;
+                        if (hasTop && (float)y < featherPx) {
+                            wy *= 0.5f - 0.5f * std::cos((float)M_PI * ((float)y + 0.5f) / featherPx);
+                        }
+                        if (hasBot && (float)(tOutH - 1u - y) < featherPx) {
+                            wy *= 0.5f - 0.5f * std::cos((float)M_PI * ((float)(tOutH - 1u - y) + 0.5f) / featherPx);
+                        }
+                        for (uint32_t x = 0; x < tOutW; ++x) {
+                            float wx = 1.0f;
+                            if (hasLeft && (float)x < featherPx) {
+                                wx *= 0.5f - 0.5f * std::cos((float)M_PI * ((float)x + 0.5f) / featherPx);
+                            }
+                            if (hasRight && (float)(tOutW - 1u - x) < featherPx) {
+                                wx *= 0.5f - 0.5f * std::cos((float)M_PI * ((float)(tOutW - 1u - x) + 0.5f) / featherPx);
+                            }
+                            float w = std::max(1e-5f, wy * wx);
+                            size_t srcHw = (size_t)y * tOutW + x;
+                            size_t dstHw = (size_t)(oy0 + y) * outW + (ox0 + x);
+                            wAcc[dstHw] += w;
+                            for (int c = 0; c < 3; ++c) {
+                                rgbAcc[(size_t)c * outH * outW + dstHw] += w * tileRgb[(size_t)c * tOutH * tOutW + srcHw];
+                            }
+                        }
+                    }
+                }
+            }
+            for (uint32_t y = 0; y < outH; ++y) {
+                for (uint32_t x = 0; x < outW; ++x) {
+                    size_t hw = (size_t)y * outW + x;
+                    float invW = 1.0f / std::max(1e-5f, wAcc[hw]);
+                    for (int c = 0; c < 3; ++c) {
+                        float v = std::clamp(rgbAcc[(size_t)c * outH * outW + hw] * invW, -1.0f, 1.0f);
+                        rgb8[hw * 3 + c] = (uint8_t)std::lround((v + 1.0f) * 127.5f);
+                    }
+                }
+            }
+        }
+
+        vae_col_scratch_ = nil;
+        vae_y_scratch_   = nil;
+        peak_fp = std::max(peak_fp, get_footprint_gib());
+        bool saved = save_rgb_png(out_path, rgb8.data(), (int)outW, (int)outH);
         if (verbose) {
-            printf("  [Phase 3: Flux2 VAE] decoded %ux%u -> %s (fp=%.3f GiB)\n", W, H, out_path.c_str(), get_footprint_gib());
+            printf("  [Phase 3: Flux2 VAE] decoded %ux%u%s -> %s (fp=%.3f GiB)\n",
+                   outW, outH, (outH > 512u || outW > 512u) ? " (tiled)" : "",
+                   out_path.c_str(), get_footprint_gib());
         }
         return saved;
+    }
+
+    // Instant 0-RAM (0.4ms) linear latent-to-RGB live preview (written atomically via tmp+rename)
+    static bool write_live_latent_preview(const std::vector<float>& z_clean, int grid_h, int grid_w,
+                                          const std::string& dst_path) {
+        int H = grid_h * 2, W = grid_w * 2;
+        std::vector<float> lat((size_t)32 * H * W);
+        for (int gh = 0; gh < grid_h; ++gh) {
+            for (int gw = 0; gw < grid_w; ++gw) {
+                size_t tok = (size_t)gh * grid_w + gw;
+                for (int ph = 0; ph < 2; ++ph) {
+                    for (int pw = 0; pw < 2; ++pw) {
+                        for (int c = 0; c < 32; ++c) {
+                            int ch128 = (ph * 2 + pw) * 32 + c;
+                            float v = z_clean[tok * 128 + ch128] * kLatentScale[ch128] + kLatentShift[ch128];
+                            lat[((size_t)c * H + (gh * 2 + ph)) * W + (gw * 2 + pw)] = v;
+                        }
+                    }
+                }
+            }
+        }
+        // Calibrated 32-ch Flux2 KL latent -> RGB Ridge regression matrix (true-color 0.4ms live preview!)
+        static const float kRgbMat[32][3] = {
+            {  0.00447f,  0.00463f, -0.00381f }, { -0.00806f, -0.00846f, -0.00036f },
+            { -0.00842f,  0.00142f,  0.01800f }, {  0.02516f,  0.04710f,  0.05205f },
+            {  0.01137f, -0.00772f, -0.00923f }, { -0.00061f,  0.00563f,  0.00422f },
+            {  0.00768f,  0.04112f,  0.01744f }, {  0.00746f,  0.00641f,  0.00450f },
+            { -0.06676f, -0.05768f, -0.03958f }, {  0.00765f,  0.00537f,  0.00601f },
+            {  0.00201f,  0.00683f,  0.01065f }, {  0.03254f,  0.01209f, -0.01080f },
+            { -0.00784f, -0.01283f, -0.01259f }, {  0.00459f,  0.00735f,  0.00400f },
+            {  0.00603f,  0.00208f,  0.00320f }, { -0.02255f,  0.00474f,  0.00260f },
+            {  0.00289f, -0.00117f, -0.00909f }, {  0.00456f,  0.00237f,  0.00767f },
+            {  0.01576f,  0.00793f,  0.00588f }, {  0.00632f, -0.02049f, -0.01859f },
+            { -0.00283f,  0.00108f,  0.00421f }, {  0.00366f, -0.00855f, -0.01015f },
+            { -0.00767f, -0.01292f, -0.01217f }, { -0.00626f, -0.00867f, -0.00395f },
+            { -0.00709f,  0.01102f,  0.00881f }, {  0.00195f, -0.00220f, -0.00548f },
+            {  0.00709f,  0.00123f,  0.00377f }, { -0.00399f, -0.00183f, -0.00939f },
+            { -0.00941f, -0.00917f, -0.00742f }, { -0.01934f, -0.00227f, -0.00144f },
+            {  0.00684f,  0.01149f,  0.00854f }, {  0.00075f, -0.00834f, -0.01124f },
+        };
+        static const float kRgbBias[3] = {  0.38033f,  0.41837f,  0.49289f };
+        std::vector<uint8_t> rgb8((size_t)H * W * 3);
+        for (int y = 0; y < H; ++y) {
+            for (int x = 0; x < W; ++x) {
+                float r = kRgbBias[0], g = kRgbBias[1], b = kRgbBias[2];
+                for (int c = 0; c < 32; ++c) {
+                    float v = lat[((size_t)c * H + y) * W + x];
+                    r += v * kRgbMat[c][0];
+                    g += v * kRgbMat[c][1];
+                    b += v * kRgbMat[c][2];
+                }
+                size_t idx = ((size_t)y * W + x) * 3;
+                rgb8[idx + 0] = (uint8_t)std::lround(std::clamp(r, 0.0f, 1.0f) * 255.0f);
+                rgb8[idx + 1] = (uint8_t)std::lround(std::clamp(g, 0.0f, 1.0f) * 255.0f);
+                rgb8[idx + 2] = (uint8_t)std::lround(std::clamp(b, 0.0f, 1.0f) * 255.0f);
+            }
+        }
+        std::string tmp = dst_path + ".tmp.png";
+        if (!save_rgb_png(tmp, rgb8.data(), W, H)) return false;
+        return rename(tmp.c_str(), dst_path.c_str()) == 0;
     }
 
     // =========================================================================
@@ -1455,6 +1626,37 @@ struct UditEngine::Impl {
         MPSGraphTensorData* dV = [[MPSGraphTensorData alloc] initWithMTLBuffer:Vbuf shape:qkvShape dataType:MPSDataTypeBFloat16];
         MPSGraphTensorData* dO = [[MPSGraphTensorData alloc] initWithMTLBuffer:attnO shape:outShape dataType:MPSDataTypeBFloat16];
 
+        // Stage 2 Cond-KV Freeze: cache [H, cond_len, Dh] K/V per layer + cached-query SDPA [1, H, num_img, Dh] x [1, H, L, Dh]
+        const bool use_freeze = (params.freeze_cond_period > 0 && cond_len > 0);
+        std::vector<id<MTLBuffer>> kCondCache, vCondCache;
+        MPSGraphExecutable* sdpaExeCached = nil;
+        MPSGraphTensorData* dQCached = nil;
+        MPSGraphTensorData* dOCached = nil;
+        if (use_freeze) {
+            kCondCache.resize(dit_layers);
+            vCondCache.resize(dit_layers);
+            size_t kvSliceBytes = (size_t)H * (size_t)cond_len * Dh * 2;
+            for (int lay = 0; lay < dit_layers; ++lay) {
+                kCondCache[lay] = [dev newBufferWithLength:kvSliceBytes options:MTLResourceStorageModePrivate];
+                vCondCache[lay] = [dev newBufferWithLength:kvSliceBytes options:MTLResourceStorageModePrivate];
+            }
+            MPSGraph* sg2 = [MPSGraph new];
+            NSArray<NSNumber*>* qImgShape = @[@1, @(H), @(num_img), @(Dh)];
+            NSArray<NSNumber*>* oImgShape = @[@1, @(num_img), @(H), @(Dh)];
+            MPSGraphTensor* q2 = [sg2 placeholderWithShape:qImgShape dataType:MPSDataTypeBFloat16 name:@"Qc"];
+            MPSGraphTensor* k2 = [sg2 placeholderWithShape:qkvShape  dataType:MPSDataTypeBFloat16 name:@"Kc"];
+            MPSGraphTensor* v2 = [sg2 placeholderWithShape:qkvShape  dataType:MPSDataTypeBFloat16 name:@"Vc"];
+            MPSGraphTensor* o2 = [sg2 scaledDotProductAttentionWithQueryTensor:q2 keyTensor:k2 valueTensor:v2
+                                                                         scale:(float)(1.0 / std::sqrt((double)Dh)) name:@"sdpa_c"];
+            MPSGraphTensor* o2T = [sg2 transposeTensor:o2 dimension:1 withDimension:2 name:@"outTc"];
+            MPSGraphShapedType* q2Type = [[MPSGraphShapedType alloc] initWithShape:qImgShape dataType:MPSDataTypeBFloat16];
+            sdpaExeCached = [sg2 compileWithDevice:[MPSGraphDevice deviceWithMTLDevice:dev]
+                                             feeds:@{q2: q2Type, k2: qkvType, v2: qkvType}
+                                     targetTensors:@[o2T] targetOperations:nil compilationDescriptor:nil];
+            dQCached = [[MPSGraphTensorData alloc] initWithMTLBuffer:Qbuf shape:qImgShape dataType:MPSDataTypeBFloat16];
+            dOCached = [[MPSGraphTensorData alloc] initWithMTLBuffer:attnO shape:oImgShape dataType:MPSDataTypeBFloat16];
+        }
+
         for (int step_idx = 0; step_idx < params.num_steps; ++step_idx) {
             int i = params.num_steps - 1 - step_idx;
             double u_hi = (double)(i + 1) / (double)params.num_steps;
@@ -1523,7 +1725,9 @@ struct UditEngine::Impl {
                 }
             }
 
-            // B. Pack h [L, D] = [h_text | h_ref | input_proj(z) + img_ind_1 + ref_ind_0]
+            // B. Pack h: full [L, D] on refresh steps, or ONLY [num_img, D] at offset 0 on cached-cond steps!
+            const bool cond_cached_step = use_freeze && ((step_idx % params.freeze_cond_period) != 0);
+            const uint32_t L_cur = cond_cached_step ? (uint32_t)num_img : L;
             {
                 uint16_t* zp = (uint16_t*)zInBuf.contents;
                 for (size_t k = 0; k < out_z.size(); ++k) zp[k] = f32_to_bf16(out_z[k]);
@@ -1532,12 +1736,15 @@ struct UditEngine::Impl {
                 [mcb commit]; [mcb waitUntilCompleted];
 
                 uint16_t* hp = (uint16_t*)hBuf.contents;
-                memcpy(hp, hTextBuf.contents, (size_t)num_text * D * 2);
-                if (num_ref > 0) {
-                    memcpy(hp + (size_t)num_text * D, hRefBuf.contents, (size_t)num_ref * D * 2);
-                }
                 const uint16_t* ip = (const uint16_t*)imgEmb.contents;
-                uint16_t* dstImg = hp + (size_t)cond_len * D;
+                uint16_t* dstImg = hp;
+                if (!cond_cached_step) {
+                    memcpy(hp, hTextBuf.contents, (size_t)num_text * D * 2);
+                    if (num_ref > 0) {
+                        memcpy(hp + (size_t)num_text * D, hRefBuf.contents, (size_t)num_ref * D * 2);
+                    }
+                    dstImg = hp + (size_t)cond_len * D;
+                }
                 for (int p = 0; p < num_img; ++p) {
                     for (uint32_t d = 0; d < D; ++d) {
                         dstImg[(size_t)p * D + d] = f32_to_bf16(bf16_to_f32(ip[(size_t)p * D + d]) + img_ind_1[d] + ref_ind_0[d]);
@@ -1593,38 +1800,94 @@ struct UditEngine::Impl {
 
                 // 2. Attention: norm1 * scale_msa -> qkv -> QK-RMSNorm + 3D MRoPE -> MPSGraph BF16 SDPA -> o -> gate_msa * norm2 + h
                 encode_rmsnorm(cb, hBuf, 0, ping[cur], tm.at("attention_norm1.weight").offset,
-                               modAct, 0, true, xNorm, 0, L, D, dit_eps);
-                encode_fp8_linear(mcb, L, xNorm, 0, ping[cur], tm, "attention.qkv", wScratch, qkvBuf, 0);
-                {
-                    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-                    [enc setComputePipelineState:pso_dit_qkv_mrope];
-                    [enc setBuffer:qkvBuf offset:0 atIndex:0];
-                    [enc setBuffer:ping[cur] offset:tm.at("attention.norm_q.weight").offset atIndex:1];
-                    [enc setBuffer:ping[cur] offset:tm.at("attention.norm_k.weight").offset atIndex:2];
-                    [enc setBuffer:cosBuf offset:0 atIndex:3];
-                    [enc setBuffer:sinBuf offset:0 atIndex:4];
-                    [enc setBuffer:Qbuf offset:0 atIndex:5];
-                    [enc setBuffer:Kbuf offset:0 atIndex:6];
-                    [enc setBuffer:Vbuf offset:0 atIndex:7];
-                    [enc setBytes:&L length:4 atIndex:8];
-                    [enc setBytes:&H length:4 atIndex:9];
-                    [enc setBytes:&Dh length:4 atIndex:10];
-                    [enc setBytes:&dit_eps length:4 atIndex:11];
-                    [enc dispatchThreadgroups:MTLSizeMake(L, H, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-                    [enc endEncoding];
+                               modAct, 0, true, xNorm, 0, L_cur, D, dit_eps);
+                encode_fp8_linear(mcb, L_cur, xNorm, 0, ping[cur], tm, "attention.qkv", wScratch, qkvBuf, 0);
+                if (!cond_cached_step) {
+                    {
+                        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                        [enc setComputePipelineState:pso_dit_qkv_mrope];
+                        [enc setBuffer:qkvBuf offset:0 atIndex:0];
+                        [enc setBuffer:ping[cur] offset:tm.at("attention.norm_q.weight").offset atIndex:1];
+                        [enc setBuffer:ping[cur] offset:tm.at("attention.norm_k.weight").offset atIndex:2];
+                        [enc setBuffer:cosBuf offset:0 atIndex:3];
+                        [enc setBuffer:sinBuf offset:0 atIndex:4];
+                        [enc setBuffer:Qbuf offset:0 atIndex:5];
+                        [enc setBuffer:Kbuf offset:0 atIndex:6];
+                        [enc setBuffer:Vbuf offset:0 atIndex:7];
+                        [enc setBytes:&L length:4 atIndex:8];
+                        [enc setBytes:&H length:4 atIndex:9];
+                        [enc setBytes:&Dh length:4 atIndex:10];
+                        [enc setBytes:&dit_eps length:4 atIndex:11];
+                        [enc dispatchThreadgroups:MTLSizeMake(L, H, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                        [enc endEncoding];
+                    }
+                    if (use_freeze) {
+                        uint32_t cLen32 = (uint32_t)cond_len, restoreFlag = 0u;
+                        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                        [enc setComputePipelineState:pso_dit_kv_cache_io];
+                        [enc setBuffer:Kbuf offset:0 atIndex:0];
+                        [enc setBuffer:Vbuf offset:0 atIndex:1];
+                        [enc setBuffer:kCondCache[lay] offset:0 atIndex:2];
+                        [enc setBuffer:vCondCache[lay] offset:0 atIndex:3];
+                        [enc setBytes:&cLen32 length:4 atIndex:4];
+                        [enc setBytes:&L length:4 atIndex:5];
+                        [enc setBytes:&H length:4 atIndex:6];
+                        [enc setBytes:&Dh length:4 atIndex:7];
+                        [enc setBytes:&restoreFlag length:4 atIndex:8];
+                        [enc dispatchThreads:MTLSizeMake(Dh, cLen32, H) threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
+                        [enc endEncoding];
+                    }
+                    [sdpaExe encodeToCommandBuffer:mcb inputsArray:@[dQ, dK, dV] resultsArray:@[dO] executionDescriptor:nil];
+                } else {
+                    uint32_t cLen32 = (uint32_t)cond_len, restoreFlag = 1u;
+                    {
+                        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                        [enc setComputePipelineState:pso_dit_kv_cache_io];
+                        [enc setBuffer:Kbuf offset:0 atIndex:0];
+                        [enc setBuffer:Vbuf offset:0 atIndex:1];
+                        [enc setBuffer:kCondCache[lay] offset:0 atIndex:2];
+                        [enc setBuffer:vCondCache[lay] offset:0 atIndex:3];
+                        [enc setBytes:&cLen32 length:4 atIndex:4];
+                        [enc setBytes:&L length:4 atIndex:5];
+                        [enc setBytes:&H length:4 atIndex:6];
+                        [enc setBytes:&Dh length:4 atIndex:7];
+                        [enc setBytes:&restoreFlag length:4 atIndex:8];
+                        [enc dispatchThreads:MTLSizeMake(Dh, cLen32, H) threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
+                        [enc endEncoding];
+                    }
+                    {
+                        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                        [enc setComputePipelineState:pso_dit_qkv_mrope_off];
+                        [enc setBuffer:qkvBuf offset:0 atIndex:0];
+                        [enc setBuffer:ping[cur] offset:tm.at("attention.norm_q.weight").offset atIndex:1];
+                        [enc setBuffer:ping[cur] offset:tm.at("attention.norm_k.weight").offset atIndex:2];
+                        [enc setBuffer:cosBuf offset:0 atIndex:3];
+                        [enc setBuffer:sinBuf offset:0 atIndex:4];
+                        [enc setBuffer:Qbuf offset:0 atIndex:5];
+                        [enc setBuffer:Kbuf offset:0 atIndex:6];
+                        [enc setBuffer:Vbuf offset:0 atIndex:7];
+                        [enc setBytes:&L_cur length:4 atIndex:8];
+                        [enc setBytes:&L length:4 atIndex:9];
+                        [enc setBytes:&cLen32 length:4 atIndex:10];
+                        [enc setBytes:&H length:4 atIndex:11];
+                        [enc setBytes:&Dh length:4 atIndex:12];
+                        [enc setBytes:&dit_eps length:4 atIndex:13];
+                        [enc dispatchThreadgroups:MTLSizeMake(L_cur, H, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                        [enc endEncoding];
+                    }
+                    [sdpaExeCached encodeToCommandBuffer:mcb inputsArray:@[dQCached, dK, dV] resultsArray:@[dOCached] executionDescriptor:nil];
                 }
-                [sdpaExe encodeToCommandBuffer:mcb inputsArray:@[dQ, dK, dV] resultsArray:@[dO] executionDescriptor:nil];
-                encode_fp8_linear(mcb, L, attnO, 0, ping[cur], tm, "attention.o", wScratch, projO, 0);
+                encode_fp8_linear(mcb, L_cur, attnO, 0, ping[cur], tm, "attention.o", wScratch, projO, 0);
                 encode_rmsnorm_gated_add(cb, hBuf, projO, ping[cur], tm.at("attention_norm2.weight").offset,
-                                         modAct, (size_t)D * 4, L, D, dit_eps);
+                                         modAct, (size_t)D * 4, L_cur, D, dit_eps);
 
                 // 3. SwiGLU FFN: norm1 * scale_mlp -> w1, w3 -> silu(w1)*w3 -> w2 -> gate_mlp * norm2 + h
                 encode_rmsnorm(cb, hBuf, 0, ping[cur], tm.at("ffn_norm1.weight").offset,
-                               modAct, (size_t)2 * D * 4, true, xNorm, 0, L, D, dit_eps);
-                encode_fp8_linear(mcb, L, xNorm, 0, ping[cur], tm, "feed_forward.w1", wScratch, mlp1, 0);
-                encode_fp8_linear(mcb, L, xNorm, 0, ping[cur], tm, "feed_forward.w3", wScratch, mlp3, 0);
+                               modAct, (size_t)2 * D * 4, true, xNorm, 0, L_cur, D, dit_eps);
+                encode_fp8_linear(mcb, L_cur, xNorm, 0, ping[cur], tm, "feed_forward.w1", wScratch, mlp1, 0);
+                encode_fp8_linear(mcb, L_cur, xNorm, 0, ping[cur], tm, "feed_forward.w3", wScratch, mlp3, 0);
                 {
-                    uint32_t tot = L * Inter;
+                    uint32_t tot = L_cur * Inter;
                     id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
                     [enc setComputePipelineState:pso_silu_mul];
                     [enc setBuffer:mlp1 offset:0 atIndex:0];
@@ -1634,9 +1897,9 @@ struct UditEngine::Impl {
                     [enc dispatchThreads:MTLSizeMake(tot, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                     [enc endEncoding];
                 }
-                encode_fp8_linear(mcb, L, mlp1, 0, ping[cur], tm, "feed_forward.w2", wScratch, projO, 0);
+                encode_fp8_linear(mcb, L_cur, mlp1, 0, ping[cur], tm, "feed_forward.w2", wScratch, projO, 0);
                 encode_rmsnorm_gated_add(cb, hBuf, projO, ping[cur], tm.at("ffn_norm2.weight").offset,
-                                         modAct, (size_t)3 * D * 4, L, D, dit_eps);
+                                         modAct, (size_t)3 * D * 4, L_cur, D, dit_eps);
 
                 [cb encodeSignalEvent:evGPU value:(uint64_t)(lay + 1)];
                 [mcb commit];
@@ -1647,7 +1910,7 @@ struct UditEngine::Impl {
             double loopMs = (now_sec() - tLoop0) * 1000.0;
             total_layer_ms += loopMs / (double)dit_layers;
 
-            // D. FinalLayer on output image tokens h[cond_len..L-1] (note: FinalLayer applies F.silu(adaln_input)!)
+            // D. FinalLayer on output image tokens (offset 0 if cond_cached_step, else cond_len * D * 2)
             {
                 uint16_t* ap = (uint16_t*)adalnIn.contents;
                 for (int k = 0; k < dit_adaln_dim; ++k) {
@@ -1664,9 +1927,10 @@ struct UditEngine::Impl {
                 mcb = [MPSCommandBuffer commandBufferFromCommandQueue:cmdQ];
                 float ln_eps = 1e-6f;
                 uint32_t ni = (uint32_t)num_img;
+                size_t imgByteOff = cond_cached_step ? 0 : (size_t)cond_len * D * 2;
                 id<MTLComputeCommandEncoder> enc = [mcb computeCommandEncoder];
                 [enc setComputePipelineState:pso_layernorm_mod];
-                [enc setBuffer:hBuf offset:(size_t)cond_len * D * 2 atIndex:0];
+                [enc setBuffer:hBuf offset:imgByteOff atIndex:0];
                 [enc setBuffer:finScale offset:0 atIndex:1];
                 [enc setBuffer:xNorm offset:0 atIndex:2];
                 [enc setBytes:&D length:4 atIndex:3];
@@ -1695,7 +1959,15 @@ struct UditEngine::Impl {
                 }
             }
 
-            // Optional progressive clean-image preview at steps 4 & 8: x0_est = z + (1 - s_val) * v
+            // Instant 0-RAM (0.4ms) live latent preview updated after every step
+            if (!params.live_preview_path.empty()) {
+                std::vector<float> z_prev(out_z.size());
+                float rem = std::max(0.0f, 1.0f - s_val);
+                for (size_t k = 0; k < out_z.size(); ++k) z_prev[k] = out_z[k] + v_cur[k] * rem;
+                write_live_latent_preview(z_prev, grid_h, grid_w, params.live_preview_path);
+            }
+
+            // Optional full-VAE progressive clean-image preview at steps 4 & 8: x0_est = z + (1 - s_val) * v
             if (!params.preview_dir.empty() && (step_idx == 3 || step_idx == 7)) {
                 std::vector<float> z_prev(out_z.size());
                 float rem = std::max(0.0f, 1.0f - s_val);
@@ -1709,10 +1981,17 @@ struct UditEngine::Impl {
 
             double fp = get_footprint_gib();
             peak_fp = std::max(peak_fp, fp);
+            double stepSec = now_sec() - tStep0;
+            if (params.json_events) {
+                printf("@@UDIT_EVENT {\"phase\":\"dit\",\"step\":%d,\"total_steps\":%d,\"ms_per_layer\":%.2f,\"step_sec\":%.3f,\"fp_gib\":%.3f,\"thermal\":\"%s\",\"cond_cached\":%s}\n",
+                       step_idx + 1, params.num_steps, loopMs / dit_layers, stepSec, fp, thermal_str().c_str(),
+                       cond_cached_step ? "true" : "false");
+                fflush(stdout);
+            }
             if (params.verbose) {
-                printf("  [Phase 2: DiT step %2d/%d] t=%.4f->%.4f | %.1f ms/layer | step=%.2fs | fp=%.3f GiB | thermal=%s\n",
+                printf("  [Phase 2: DiT step %2d/%d] t=%.4f->%.4f | %.1f ms/layer | step=%.2fs%s | fp=%.3f GiB | thermal=%s\n",
                        step_idx + 1, params.num_steps, t_val, s_val, loopMs / dit_layers,
-                       now_sec() - tStep0, fp, thermal_str().c_str());
+                       stepSec, cond_cached_step ? " (cond-KV)" : "", fp, thermal_str().c_str());
                 fflush(stdout);
             }
         }
@@ -1770,6 +2049,8 @@ bool UditEngine::load_bundle(const std::string& bundle_dir, const std::string& m
         impl_->pso_add_bias           = mkPso(@"add_bias_bf16");
         impl_->pso_adaln_act          = mkPso(@"adaln_split_act");
         impl_->pso_dit_qkv_mrope      = mkPso(@"dit_qkv_norm_mrope");
+        impl_->pso_dit_qkv_mrope_off  = mkPso(@"dit_qkv_norm_mrope_offset");
+        impl_->pso_dit_kv_cache_io    = mkPso(@"dit_kv_cache_io");
         impl_->pso_qwen3_qk_rope      = mkPso(@"qwen3_qk_norm_rope");
         impl_->pso_flash_causal_128   = mkPso(@"flash_attn_causal_gqa_d128");
         impl_->pso_vae_gn             = mkPso(@"vae_groupnorm_f32");
@@ -1777,6 +2058,7 @@ bool UditEngine::load_bundle(const std::string& bundle_dir, const std::string& m
         impl_->pso_vae_scatter        = mkPso(@"vae_scatter_strip_f32");
         impl_->pso_vae_up2x           = mkPso(@"vae_upsample_2x_f32");
         impl_->pso_vae_attn           = mkPso(@"vae_mid_attn_f32");
+        impl_->pso_vae_crop           = mkPso(@"vae_crop_f32");
 
         // Load manifest.json
         std::string mpath = bundle_dir + "/manifest.json";
@@ -1891,6 +2173,10 @@ bool UditEngine::generate(const UditGenParams& params, UditGenStats* stats_out) 
         }
 
         // Phase 1: Text Encoder (streamed 2L ping-pong, immediately freed after!)
+        if (params.json_events) {
+            printf("@@UDIT_EVENT {\"phase\":\"text\",\"status\":\"start\",\"tokens\":%d}\n", st.num_text_tokens);
+            fflush(stdout);
+        }
         std::vector<uint16_t> llm_fp16;
         {
             double t0 = now_sec();
@@ -1904,6 +2190,10 @@ bool UditEngine::generate(const UditGenParams& params, UditGenStats* stats_out) 
         std::vector<uint16_t> ref_fp16;
         int ref_gh = 0, ref_gw = 0;
         if (is_edit) {
+            if (params.json_events) {
+                printf("@@UDIT_EVENT {\"phase\":\"ref\",\"status\":\"start\"}\n");
+                fflush(stdout);
+            }
             double t0 = now_sec();
             int snap_w = std::max(32, (params.width / 32) * 32);
             int snap_h = std::max(32, (params.height / 32) * 32);
@@ -1930,6 +2220,10 @@ bool UditEngine::generate(const UditGenParams& params, UditGenStats* stats_out) 
         }
 
         // Phase 3: Flux2 KL VAE Decoder -> PNG
+        if (params.json_events) {
+            printf("@@UDIT_EVENT {\"phase\":\"vae\",\"status\":\"start\",\"fp_gib\":%.3f}\n", get_footprint_gib());
+            fflush(stdout);
+        }
         {
             double t0 = now_sec();
             @autoreleasepool {
@@ -1943,6 +2237,14 @@ bool UditEngine::generate(const UditGenParams& params, UditGenStats* stats_out) 
         st.peak_footprint_gib = peak_fp;
         st.swapouts_delta = get_swapouts() - sw0;
         st.thermal_end = thermal_str();
+
+        if (params.json_events) {
+            printf("@@UDIT_EVENT {\"phase\":\"done\",\"total_sec\":%.3f,\"text_sec\":%.3f,\"ref_sec\":%.3f,\"dit_sec\":%.3f,\"ms_per_layer\":%.2f,\"vae_sec\":%.3f,\"peak_fp_gib\":%.3f,\"swapouts\":%llu,\"thermal\":\"%s\"}\n",
+                   st.total_sec, st.text_encode_sec, st.ref_encode_sec, st.dit_total_sec,
+                   st.dit_ms_per_layer, st.vae_decode_sec, st.peak_footprint_gib,
+                   (unsigned long long)st.swapouts_delta, st.thermal_end.c_str());
+            fflush(stdout);
+        }
 
         if (params.verbose) {
             printf("DONE %.2fs (text=%.2fs ref=%.2fs dit=%.2fs [%.1f ms/L] vae=%.2fs) | peak_fp=%.3f GiB | swapouts=%llu | thermal=%s\n",
@@ -1972,6 +2274,7 @@ bool UditEngine::vae_roundtrip(const std::string& bundle_dir, const std::string&
         impl_->pso_vae_scatter = mkPso(@"vae_scatter_strip_f32");
         impl_->pso_vae_up2x    = mkPso(@"vae_upsample_2x_f32");
         impl_->pso_vae_attn    = mkPso(@"vae_mid_attn_f32");
+        impl_->pso_vae_crop    = mkPso(@"vae_crop_f32");
 
         NSData* mdata = [NSData dataWithContentsOfFile:@((bundle_dir + "/manifest.json").c_str())];
         NSDictionary* m = [NSJSONSerialization JSONObjectWithData:mdata options:0 error:&err];
@@ -2006,6 +2309,20 @@ bool UditEngine::vae_roundtrip(const std::string& bundle_dir, const std::string&
             }
         }
         bool ok = impl_->run_vae_decode_png(z_tokens, gh, gw, out_png, peak_fp, true);
+        if (const char* dump = getenv("UDIT_DUMP_LATENT")) {
+            int lH = gh * 2, lW = gw * 2;
+            std::vector<float> lat((size_t)lH * lW * 32, 0.0f);
+            for (int y = 0; y < gh; ++y)
+                for (int x = 0; x < gw; ++x)
+                    for (int ph = 0; ph < 2; ++ph)
+                        for (int pw = 0; pw < 2; ++pw)
+                            for (int c = 0; c < 32; ++c) {
+                                int ch = (ph * 2 + pw) * 32 + c;
+                                float v = z_tokens[((size_t)y * gw + x) * 128 + ch] * kLatentScale[ch] + kLatentShift[ch];
+                                lat[(((size_t)(y * 2 + ph) * lW) + (x * 2 + pw)) * 32 + c] = v;
+                            }
+            if (FILE* f = fopen(dump, "wb")) { fwrite(lat.data(), 4, lat.size(), f); fclose(f); }
+        }
         printf("VAE ROUNDTRIP %s -> %s (%dx%d) peak_fp=%.3f GiB\n", in_png.c_str(), out_png.c_str(), W, H, peak_fp);
         return ok;
     }

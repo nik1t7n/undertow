@@ -15,8 +15,11 @@ struct UditGenParams {
     float std_v = 2.25f;
     float alpha = 0.25f;
     uint64_t seed = 42;
-    bool taylor_forecast = false; // Opt-in Stage 2: 2nd-order TaylorSeer step forecasting (8/12 full passes = 1.5x faster)
-    std::string preview_dir;      // Optional dir to save live progressive previews (step_04.png, step_08.png...)
+    bool taylor_forecast = false; // Opt-in: 2nd-order TaylorSeer step forecasting
+    int freeze_cond_period = 0;   // Stage 2 Cond-KV Freeze: 0=off, N>0 refreshes cond KV every N steps (e.g. 4 -> recomputes steps 0,4,8)
+    std::string preview_dir;      // Optional dir to save full VAE previews (step_04.png, step_08.png)
+    std::string live_preview_path;// Stage 2: atomic 0.4ms 0-RAM live latent preview PNG updated after every step
+    bool json_events = false;     // Emit @@UDIT_EVENT {...} JSON lines for Undertow.app UI
     bool verbose = true;
 };
 

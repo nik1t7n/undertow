@@ -111,9 +111,13 @@ def main():
     ]
     run(cmd)
 
-    # 3. Bundle Info.plist + Metal kernels + AppIcon
+    # 3. Build bare-metal undertow_dit helper and bundle Info.plist + Metal kernels + AppIcon
+    run(["make", "out/undertow_dit"])
     write_info_plist(APP_BUNDLE / "Contents/Info.plist")
     shutil.copy2(ROOT / "engine/q4mob_kernels.metal", res_dir / "q4mob_kernels.metal")
+    shutil.copy2(ROOT / "engine/udit_kernels.metal", res_dir / "udit_kernels.metal")
+    shutil.copy2(ROOT / "out/undertow_dit", res_dir / "undertow_dit")
+    (res_dir / "undertow_dit").chmod(0o755)
     icon_src = APP_SRC / "Resources/AppIcon.icns"
     if icon_src.exists():
         shutil.copy2(icon_src, res_dir / "AppIcon.icns")

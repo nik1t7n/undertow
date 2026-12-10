@@ -3,9 +3,11 @@ import SwiftUI
 
 struct ContentView: View {
     @ObservedObject var vm: UndertowViewModel
+    @StateObject private var imgVM = ImageStudioViewModel()
     @Environment(\.colorScheme) private var colorScheme
     @StateObject private var tooltips = TooltipController()
 
+    @State private var workspaceMode: AppWorkspaceMode = .chat
     @FocusState private var searchFocused: Bool
     @FocusState private var composerFocused: Bool
     @State private var showModelPopover = false
@@ -27,15 +29,29 @@ struct ContentView: View {
         ZStack {
             HStack(spacing: 0) {
                 if vm.sidebarOpen {
-                    sidebarView
-                        .transition(.move(edge: .leading).combined(with: .opacity))
+                    if workspaceMode == .chat {
+                        sidebarView
+                            .transition(.move(edge: .leading).combined(with: .opacity))
+                    } else {
+                        ImageStudioSidebarView(imgVM: imgVM, sidebarOpen: $vm.sidebarOpen)
+                            .transition(.move(edge: .leading).combined(with: .opacity))
+                    }
                 }
 
-                mainCanvas
+                if workspaceMode == .chat {
+                    mainCanvas
+                } else {
+                    imageMainCanvas
+                }
 
                 if vm.inspectorOpen {
-                    InspectorView(vm: vm)
-                        .transition(.move(edge: .trailing).combined(with: .opacity))
+                    if workspaceMode == .chat {
+                        InspectorView(vm: vm)
+                            .transition(.move(edge: .trailing).combined(with: .opacity))
+                    } else {
+                        ImageStudioInspectorView(imgVM: imgVM, inspectorOpen: $vm.inspectorOpen)
+                            .transition(.move(edge: .trailing).combined(with: .opacity))
+                    }
                 }
             }
             .ignoresSafeArea(.container, edges: .top)
@@ -47,6 +63,10 @@ struct ContentView: View {
         .coordinateSpace(name: "windowSpace")
         .environmentObject(tooltips)
         .onKeyPress(.escape) {
+            if workspaceMode == .image && imgVM.isGenerating {
+                imgVM.stopGeneration()
+                return .handled
+            }
             if vm.isGenerating {
                 vm.stopGeneration()
                 return .handled
@@ -339,6 +359,142 @@ struct ContentView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
+    private var workspaceModeSwitcher: some View {
+        HStack(spacing: 2) {
+            ForEach(AppWorkspaceMode.allCases, id: \.self) { mode in
+                let active = workspaceMode == mode
+                Button {
+                    withAnimation(.spring(response: 0.26, dampingFraction: 0.88)) {
+                        workspaceMode = mode
+                    }
+                    if mode == .image { imgVM.refreshBundles() }
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: mode == .chat ? "bubble.left.and.bubble.right" : "wand.and.stars")
+                            .font(.system(size: 10.5, weight: .semibold))
+                        Text(mode.rawValue)
+                            .font(.system(size: 11.5, weight: active ? .semibold : .medium))
+                    }
+                    .foregroundStyle(active ? pal.textPrimary : pal.textSecondary)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(
+                        Capsule()
+                            .fill(active ? pal.elevated : Color.clear)
+                            .shadow(color: active ? pal.cardShadow : .clear, radius: 3, y: 1)
+                    )
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(2.5)
+        .background(Capsule().fill(pal.subtle))
+        .overlay(Capsule().stroke(pal.hairline, lineWidth: 0.6))
+    }
+
+    private var imageMainCanvas: some View {
+        ZStack(alignment: .top) {
+            ImageStudioCanvasView(imgVM: imgVM, inspectorOpen: $vm.inspectorOpen)
+
+            // Image Studio Top Bar (laser-aligned 52pt height, matches Chat topbar)
+            HStack(spacing: 8) {
+                if !vm.sidebarOpen {
+                    Spacer().frame(width: 70)
+                    MacIconButton(systemName: "sidebar.left", tooltip: "Show Sidebar (⌘S)") {
+                        withAnimation(.spring(response: 0.30, dampingFraction: 0.90)) {
+                            vm.sidebarOpen = true
+                        }
+                    }
+                }
+
+                workspaceModeSwitcher
+
+                // Active .udit bundle chip
+                Menu {
+                    if imgVM.bundles.isEmpty {
+                        Button("Add .udit Bundle...") { imgVM.addBundleViaPanel() }
+                    } else {
+                        ForEach(imgVM.bundles) { b in
+                            Button("\(b.name)  (\(b.specLine))") {
+                                imgVM.settings.selectedBundlePath = b.path
+                                imgVM.saveSettings()
+                            }
+                        }
+                        Divider()
+                        Button("Add .udit Bundle...") { imgVM.addBundleViaPanel() }
+                    }
+                } label: {
+                    HStack(spacing: 6) {
+                        Circle()
+                            .fill(imgVM.isGenerating ? pal.accent : (imgVM.activeBundle != nil ? pal.green : pal.amber))
+                            .frame(width: 7, height: 7)
+                        Text(imgVM.activeBundle?.name ?? "Select .udit")
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .foregroundStyle(pal.textPrimary)
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 9, weight: .bold))
+                            .foregroundStyle(pal.textTertiary)
+                    }
+                    .padding(.horizontal, 10)
+                    .frame(height: 30)
+                    .background(Capsule().fill(pal.subtle))
+                    .overlay(Capsule().stroke(pal.hairline, lineWidth: 0.6))
+                }
+                .menuStyle(.borderlessButton)
+                .fixedSize()
+
+                Spacer()
+
+                // Live Telemetry Pill (opens DiT Inspector)
+                MacPillButton(active: vm.inspectorOpen, height: 28, horizontalPadding: 10) {
+                    withAnimation(.spring(response: 0.30, dampingFraction: 0.90)) {
+                        vm.inspectorOpen.toggle()
+                    }
+                } label: {
+                    HStack(spacing: 6) {
+                        if imgVM.isGenerating {
+                            ProgressView().controlSize(.mini)
+                            Text("Step \(imgVM.currentStep)/\(imgVM.totalSteps)")
+                        } else if let st = imgVM.selectedRecord?.stats, st.totalSec > 0 {
+                            Text(String(format: "%.1fs", st.totalSec))
+                            Text("·").foregroundStyle(pal.textTertiary)
+                            Text(String(format: "%.2f GiB", st.peakFootprintGiB))
+                        } else {
+                            Text("DiT Ready")
+                        }
+                    }
+                    .font(.system(size: 12, weight: .medium).monospacedDigit())
+                    .foregroundStyle(vm.inspectorOpen ? pal.accent : pal.textSecondary)
+                }
+
+                MacIconButton(systemName: vm.settings.theme.icon, tooltip: "Theme: \(vm.settings.theme.rawValue.capitalized) (⌘⇧L)") {
+                    vm.settings.theme = vm.settings.theme.next
+                    vm.saveSettings()
+                }
+
+                MacIconButton(systemName: "sidebar.right", active: vm.inspectorOpen, tooltip: "DiT Inspector (⌘I)") {
+                    if vm.inspectorOpen { tooltips.dismissAll() }
+                    withAnimation(.spring(response: 0.30, dampingFraction: 0.90)) {
+                        vm.inspectorOpen.toggle()
+                    }
+                }
+            }
+            .padding(.horizontal, 14)
+            .frame(height: 52)
+            .background {
+                ZStack {
+                    VisualEffectView(material: .headerView, blendingMode: .withinWindow, isDark: pal.isDark)
+                    pal.headerBg
+                }
+            }
+            .overlay(alignment: .bottom) {
+                Rectangle().fill(pal.hairline).frame(height: 0.5)
+            }
+            .zIndex(15)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
     private var topBarView: some View {
         HStack(spacing: 8) {
             if !vm.sidebarOpen {
@@ -350,6 +506,8 @@ struct ContentView: View {
                     }
                 }
             }
+
+            workspaceModeSwitcher
 
             // Anchored Model Switcher Pill
             MacPillButton(height: 31, horizontalPadding: 11, filledIdle: true) {

@@ -298,9 +298,98 @@ kernel void dit_qkv_norm_mrope(
     Q_out[dst_base + tid]         = bfloat(q0 * c0 - q1 * s0);
     Q_out[dst_base + tid + halfD] = bfloat(q1 * c1 + q0 * s1);
     K_out[dst_base + tid]         = bfloat(k0 * c0 - k1 * s0);
-    K_out[dst_base + tid + halfD] = bfloat(k1 * c1 + k0 * s1);
+    K_out[dst_base + tid + halfD] = bfloat(k1 * c1 + q0 * 0.0f + k0 * s1);
     V_out[dst_base + tid]         = v_src[tid];
     V_out[dst_base + tid + halfD] = v_src[tid + halfD];
+}
+
+// Offset variant for Cond-KV Freeze: processes only L_q image tokens (starting at seq pos_off),
+// writes Q_out with stride L_q and writes K_out/V_out into full KV buffers at [pos_off .. pos_off + L_q) with stride L_kv.
+kernel void dit_qkv_norm_mrope_offset(
+    device const bfloat* qkv     [[buffer(0)]],
+    device const float*  norm_q  [[buffer(1)]],
+    device const float*  norm_k  [[buffer(2)]],
+    device const float*  cos_tab [[buffer(3)]],
+    device const float*  sin_tab [[buffer(4)]],
+    device bfloat*       Q_out   [[buffer(5)]],
+    device bfloat*       K_out   [[buffer(6)]],
+    device bfloat*       V_out   [[buffer(7)]],
+    constant uint&       L_q     [[buffer(8)]],
+    constant uint&       L_kv    [[buffer(9)]],
+    constant uint&       pos_off [[buffer(10)]],
+    constant uint&       H       [[buffer(11)]],
+    constant uint&       D       [[buffer(12)]],
+    constant float&      eps     [[buffer(13)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint  tid  [[thread_index_in_threadgroup]])
+{
+    uint l = tgid.x;
+    uint h = tgid.y;
+    if (l >= L_q || h >= H) return;
+    uint halfD = D >> 1;
+
+    size_t base_l = size_t(l) * (3u * H * D);
+    device const bfloat* q_src = qkv + base_l + (0u * H + h) * D;
+    device const bfloat* k_src = qkv + base_l + (1u * H + h) * D;
+    device const bfloat* v_src = qkv + base_l + (2u * H + h) * D;
+
+    float q0 = float(q_src[tid]), q1 = float(q_src[tid + halfD]);
+    float k0 = float(k_src[tid]), k1 = float(k_src[tid + halfD]);
+
+    threadgroup float sq_q[4];
+    threadgroup float sq_k[4];
+    float lq = simd_sum(q0 * q0 + q1 * q1);
+    float lk = simd_sum(k0 * k0 + k1 * k1);
+    if ((tid & 31u) == 0u) { sq_q[tid >> 5] = lq; sq_k[tid >> 5] = lk; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float inv_q = rsqrt((sq_q[0] + sq_q[1] + sq_q[2] + sq_q[3]) / float(D) + eps);
+    float inv_k = rsqrt((sq_k[0] + sq_k[1] + sq_k[2] + sq_k[3]) / float(D) + eps);
+
+    q0 *= inv_q * norm_q[tid];
+    q1 *= inv_q * norm_q[tid + halfD];
+    k0 *= inv_k * norm_k[tid];
+    k1 *= inv_k * norm_k[tid + halfD];
+
+    uint abs_l = pos_off + l;
+    device const float* cs = cos_tab + size_t(abs_l) * D;
+    device const float* sn = sin_tab + size_t(abs_l) * D;
+    float c0 = cs[tid], c1 = cs[tid + halfD];
+    float s0 = sn[tid], s1 = sn[tid + halfD];
+
+    size_t q_dst  = (size_t(h) * L_q  + l)     * D;
+    size_t kv_dst = (size_t(h) * L_kv + abs_l) * D;
+    Q_out[q_dst + tid]          = bfloat(q0 * c0 - q1 * s0);
+    Q_out[q_dst + tid + halfD]  = bfloat(q1 * c1 + q0 * s1);
+    K_out[kv_dst + tid]         = bfloat(k0 * c0 - k1 * s0);
+    K_out[kv_dst + tid + halfD] = bfloat(k1 * c1 + k0 * s1);
+    V_out[kv_dst + tid]         = v_src[tid];
+    V_out[kv_dst + tid + halfD] = v_src[tid + halfD];
+}
+
+// Save (dir=0) or Restore (dir=1) static conditioning KV slice [H, cond_len, D] <-> full KV [H, L_kv, D]
+kernel void dit_kv_cache_io(
+    device bfloat*  full_k  [[buffer(0)]],
+    device bfloat*  full_v  [[buffer(1)]],
+    device bfloat*  cache_k [[buffer(2)]],
+    device bfloat*  cache_v [[buffer(3)]],
+    constant uint&  cond_len [[buffer(4)]],
+    constant uint&  L_kv    [[buffer(5)]],
+    constant uint&  H       [[buffer(6)]],
+    constant uint&  D       [[buffer(7)]],
+    constant uint&  restore [[buffer(8)]],
+    uint3 gid [[thread_position_in_grid]])
+{
+    uint d = gid.x, l = gid.y, h = gid.z;
+    if (d >= D || l >= cond_len || h >= H) return;
+    size_t fi = (size_t(h) * L_kv + l) * D + d;
+    size_t ci = (size_t(h) * cond_len + l) * D + d;
+    if (restore == 0u) {
+        cache_k[ci] = full_k[fi];
+        cache_v[ci] = full_v[fi];
+    } else {
+        full_k[fi] = cache_k[ci];
+        full_v[fi] = cache_v[ci];
+    }
 }
 
 kernel void qwen3_qk_norm_rope(
@@ -583,4 +672,21 @@ kernel void vae_mid_attn_f32(
         uint c = lane + i * 32u;
         if (c < C) Out[size_t(c) * N + q_idx] = acc[i] * inv_l;
     }
+}
+
+kernel void vae_crop_f32(
+    device const float* src [[buffer(0)]],
+    device float*       dst [[buffer(1)]],
+    constant uint&      C   [[buffer(2)]],
+    constant uint&      H   [[buffer(3)]],
+    constant uint&      W   [[buffer(4)]],
+    constant uint&      y0  [[buffer(5)]],
+    constant uint&      x0  [[buffer(6)]],
+    constant uint&      th  [[buffer(7)]],
+    constant uint&      tw  [[buffer(8)]],
+    uint3 gid [[thread_position_in_grid]])
+{
+    uint x = gid.x, y = gid.y, c = gid.z;
+    if (x >= tw || y >= th || c >= C) return;
+    dst[(size_t(c) * th + y) * tw + x] = src[(size_t(c) * H + (y0 + y)) * W + (x0 + x)];
 }

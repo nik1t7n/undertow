@@ -88,6 +88,9 @@ struct ContentView: View {
         .sheet(isPresented: $vm.showAddModelSheet) {
             addModelSheet
         }
+        .sheet(isPresented: $imgVM.showAddNodeSheet) {
+            AddRemoteNodeSheet(imgVM: imgVM)
+        }
         .onReceive(NotificationCenter.default.publisher(for: .utowFocusSearch)) { _ in
             if !vm.sidebarOpen {
                 withAnimation(.spring(response: 0.30, dampingFraction: 0.90)) { vm.sidebarOpen = true }
@@ -409,30 +412,46 @@ struct ContentView: View {
 
                 workspaceModeSwitcher
 
-                // Active .udit bundle chip
+                // Compute Node Switcher (Local Apple Silicon or any Remote undertowd node)
                 Menu {
-                    if imgVM.bundles.isEmpty {
-                        Button("Add .udit Bundle...") { imgVM.addBundleViaPanel() }
-                    } else {
-                        ForEach(imgVM.bundles) { b in
-                            Button("\(b.name)  (\(b.specLine))") {
-                                imgVM.settings.selectedBundlePath = b.path
-                                imgVM.saveSettings()
+                    Button {
+                        imgVM.selectLocalNode()
+                    } label: {
+                        Label("This Mac (Local)", systemImage: imgVM.activeNode == nil ? "checkmark" : "laptopcomputer")
+                    }
+                    if !imgVM.settings.remoteNodes.isEmpty {
+                        Divider()
+                        ForEach(imgVM.settings.remoteNodes) { node in
+                            let h = imgVM.nodeHealth[node.id]
+                            let suffix = (h?.online == true) ? " · \(h!.latencyMs) ms" : ""
+                            Button {
+                                imgVM.selectRemoteNode(node)
+                            } label: {
+                                Label("\(node.name)\(suffix)", systemImage: imgVM.activeNode?.id == node.id ? "checkmark" : "server.rack")
                             }
                         }
-                        Divider()
-                        Button("Add .udit Bundle...") { imgVM.addBundleViaPanel() }
+                    }
+                    Divider()
+                    Button {
+                        imgVM.showAddNodeSheet = true
+                    } label: {
+                        Label("Add Remote Node...", systemImage: "plus")
                     }
                 } label: {
                     HStack(spacing: 6) {
-                        Circle()
-                            .fill(imgVM.isGenerating ? pal.accent : (imgVM.activeBundle != nil ? pal.green : pal.amber))
-                            .frame(width: 7, height: 7)
-                        Text(imgVM.activeBundle?.name ?? "Select .udit")
-                            .font(.system(size: 12.5, weight: .semibold))
+                        Image(systemName: imgVM.activeNode == nil ? "laptopcomputer" : "server.rack")
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundStyle(imgVM.activeNode == nil ? pal.textSecondary : (imgVM.activeNodeHealth?.online == true ? pal.green : pal.amber))
+                        Text(imgVM.activeNodeDisplayName)
+                            .font(.system(size: 12, weight: .semibold))
                             .foregroundStyle(pal.textPrimary)
+                        if let h = imgVM.activeNodeHealth, h.online {
+                            Text("\(h.latencyMs)ms")
+                                .font(.system(size: 10.5).monospacedDigit())
+                                .foregroundStyle(pal.textTertiary)
+                        }
                         Image(systemName: "chevron.down")
-                            .font(.system(size: 9, weight: .bold))
+                            .font(.system(size: 8.5, weight: .bold))
                             .foregroundStyle(pal.textTertiary)
                     }
                     .padding(.horizontal, 10)
@@ -441,6 +460,50 @@ struct ContentView: View {
                     .overlay(Capsule().stroke(pal.hairline, lineWidth: 0.6))
                 }
                 .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .fixedSize()
+
+                // Active .udit bundle chip
+                Menu {
+                    if imgVM.bundles.isEmpty {
+                        if imgVM.activeNode == nil {
+                            Button("Add Local .udit Bundle...") { imgVM.addBundleViaPanel() }
+                        } else {
+                            Button("Refresh Remote Models") { imgVM.refreshBundles() }
+                        }
+                    } else {
+                        ForEach(imgVM.bundles) { b in
+                            Button("\(b.name)  (\(b.specLine))") {
+                                imgVM.settings.selectedBundlePath = b.path
+                                imgVM.saveSettings()
+                            }
+                        }
+                        Divider()
+                        if imgVM.activeNode == nil {
+                            Button("Add Local .udit Bundle...") { imgVM.addBundleViaPanel() }
+                        } else {
+                            Button("Refresh Remote Models") { imgVM.refreshBundles() }
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 6) {
+                        Circle()
+                            .fill(imgVM.isGenerating ? pal.accent : (imgVM.activeBundle != nil ? pal.green : pal.amber))
+                            .frame(width: 7, height: 7)
+                        Text(imgVM.activeBundle?.name ?? "No Model")
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .foregroundStyle(pal.textPrimary)
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 8.5, weight: .bold))
+                            .foregroundStyle(pal.textTertiary)
+                    }
+                    .padding(.horizontal, 10)
+                    .frame(height: 30)
+                    .background(Capsule().fill(pal.subtle))
+                    .overlay(Capsule().stroke(pal.hairline, lineWidth: 0.6))
+                }
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
                 .fixedSize()
 
                 Spacer()

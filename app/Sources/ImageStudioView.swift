@@ -86,24 +86,37 @@ struct ImageStudioSidebarView: View {
 
             Divider().overlay(pal.hairline)
 
-            // Footer: Add .udit bundle
-            HStack(spacing: 8) {
+            // Footer: Add .udit bundle or Remote Node
+            HStack(spacing: 6) {
                 Button {
                     imgVM.addBundleViaPanel()
                 } label: {
-                    HStack(spacing: 7) {
+                    HStack(spacing: 6) {
                         Image(systemName: "folder.badge.plus")
-                            .font(.system(size: 12, weight: .medium))
+                            .font(.system(size: 11.5, weight: .medium))
                             .foregroundStyle(pal.textSecondary)
-                        Text("Add .udit Bundle")
-                            .font(.system(size: 12.5, weight: .medium))
+                        Text("Local .udit")
+                            .font(.system(size: 12, weight: .medium))
                             .foregroundStyle(pal.textPrimary)
-                        Spacer()
-                        Text("\(imgVM.bundles.count)")
-                            .font(.system(size: 11).monospacedDigit())
-                            .foregroundStyle(pal.textTertiary)
                     }
-                    .padding(.horizontal, 10)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 7)
+                    .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(pal.subtle))
+                }
+                .buttonStyle(.plain)
+
+                Button {
+                    imgVM.showAddNodeSheet = true
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "server.rack")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(pal.accent)
+                        Text("Remote")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(pal.textPrimary)
+                    }
+                    .frame(maxWidth: .infinity)
                     .padding(.vertical, 7)
                     .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(pal.subtle))
                 }
@@ -363,6 +376,7 @@ struct ImageStudioCanvasView: View {
 
     @ViewBuilder
     private var stageContent: some View {
+        let _ = imgVM.imageRefreshToken
         if imgVM.isGenerating {
             generatingStage
         } else if let rec = imgVM.selectedRecord, let img = NSImage(contentsOfFile: rec.imagePath) {
@@ -398,20 +412,38 @@ struct ImageStudioCanvasView: View {
             }
 
             if imgVM.activeBundle == nil {
-                Button {
-                    imgVM.addBundleViaPanel()
-                } label: {
-                    HStack(spacing: 6) {
-                        Image(systemName: "folder.badge.plus")
-                        Text("Select .udit Bundle...")
+                HStack(spacing: 10) {
+                    Button {
+                        imgVM.showAddNodeSheet = true
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "server.rack")
+                            Text("Connect Remote Node...")
+                        }
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 8)
+                        .background(Capsule().fill(pal.accent))
                     }
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 8)
-                    .background(Capsule().fill(pal.accent))
+                    .buttonStyle(PressScaleButtonStyle())
+
+                    Button {
+                        imgVM.addBundleViaPanel()
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "folder.badge.plus")
+                            Text("Select Local .udit...")
+                        }
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(pal.textPrimary)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 8)
+                        .background(Capsule().fill(pal.subtle))
+                        .overlay(Capsule().stroke(pal.hairline, lineWidth: 0.7))
+                    }
+                    .buttonStyle(PressScaleButtonStyle())
                 }
-                .buttonStyle(PressScaleButtonStyle())
             } else {
                 HStack(spacing: 8) {
                     ForEach(starterPrompts, id: \.0) { label, fullPrompt in
@@ -589,6 +621,11 @@ struct ImageStudioCanvasView: View {
                         Text("·").foregroundStyle(pal.textTertiary)
                         Text("Cond-KV")
                             .foregroundStyle(pal.purple)
+                    }
+                    if !rec.stats.nodeLabel.isEmpty && rec.stats.nodeLabel != "Local" {
+                        Text("·").foregroundStyle(pal.textTertiary)
+                        Text(rec.stats.nodeLabel)
+                            .foregroundStyle(pal.accent)
                     }
                 }
                 .font(.system(size: 11.5, weight: .medium).monospacedDigit())
@@ -849,6 +886,7 @@ struct ImageStudioInspectorView: View {
 
             ScrollView {
                 VStack(alignment: .leading, spacing: 18) {
+                    computeNodeSection
                     telemetrySection
                     tuningSection
                     bundleSection
@@ -865,6 +903,99 @@ struct ImageStudioInspectorView: View {
         )
         .overlay(alignment: .leading) {
             Rectangle().fill(pal.hairline).frame(width: 1)
+        }
+    }
+
+    private var computeNodeSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                Text("COMPUTE NODE")
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .tracking(0.5)
+                    .foregroundStyle(pal.textTertiary)
+                InfoTip(
+                    title: "Local or Remote Apple Silicon",
+                    explanation: "Run locally on this Mac or stream live steps and lossless renders from any Mac running undertowd over LAN or Tailscale."
+                )
+                Spacer()
+                Button("+ Add") { imgVM.showAddNodeSheet = true }
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(pal.accent)
+                    .buttonStyle(.plain)
+            }
+
+            // Local row
+            let isLocal = imgVM.activeNode == nil
+            Button { imgVM.selectLocalNode() } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: "laptopcomputer")
+                        .font(.system(size: 12))
+                        .foregroundStyle(isLocal ? pal.accent : pal.textSecondary)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("This Mac (Local)")
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .foregroundStyle(pal.textPrimary)
+                        Text("Direct Metal 3 + NVMe")
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(pal.textTertiary)
+                    }
+                    Spacer()
+                    if isLocal {
+                        Image(systemName: "checkmark.circle.fill").foregroundStyle(pal.accent)
+                    }
+                }
+                .padding(9)
+                .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(isLocal ? pal.accentSoft : pal.subtle))
+            }
+            .buttonStyle(.plain)
+
+            // Remote nodes
+            ForEach(imgVM.settings.remoteNodes) { node in
+                let active = imgVM.activeNode?.id == node.id
+                let health = imgVM.nodeHealth[node.id]
+                HStack(spacing: 6) {
+                    Button { imgVM.selectRemoteNode(node) } label: {
+                        HStack(spacing: 8) {
+                            Circle()
+                                .fill(health?.online == true ? pal.green : pal.amber)
+                                .frame(width: 7, height: 7)
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text(node.name)
+                                    .font(.system(size: 12.5, weight: .semibold))
+                                    .foregroundStyle(pal.textPrimary)
+                                if let h = health, h.online {
+                                    Text("\(h.chip) · \(h.latencyMs) ms")
+                                        .font(.system(size: 10.5).monospacedDigit())
+                                        .foregroundStyle(pal.textTertiary)
+                                } else {
+                                    Text(node.baseURL)
+                                        .font(.system(size: 10.5))
+                                        .foregroundStyle(pal.textTertiary)
+                                        .lineLimit(1)
+                                }
+                            }
+                            Spacer()
+                            if active {
+                                Image(systemName: "checkmark.circle.fill").foregroundStyle(pal.accent)
+                            }
+                        }
+                        .padding(9)
+                        .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(active ? pal.accentSoft : pal.subtle))
+                    }
+                    .buttonStyle(.plain)
+
+                    Button {
+                        imgVM.removeRemoteNode(node)
+                    } label: {
+                        Image(systemName: "trash")
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(pal.textTertiary)
+                            .frame(width: 22, height: 22)
+                    }
+                    .buttonStyle(.plain)
+                    .help("Remove remote node")
+                }
+            }
         }
     }
 
@@ -1101,5 +1232,158 @@ struct ImageStudioInspectorView: View {
         .padding(10)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(pal.subtle))
+    }
+}
+
+// MARK: - Add Remote Compute Node Sheet
+
+struct AddRemoteNodeSheet: View {
+    @ObservedObject var imgVM: ImageStudioViewModel
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var colorScheme
+
+    @State private var name: String = ""
+    @State private var urlStr: String = ""
+    @State private var token: String = ""
+    @State private var testing: Bool = false
+    @State private var testStatus: NodeHealthStatus? = nil
+
+    private var pal: AppPalette { AppPalette(isDark: colorScheme == .dark) }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Connect Remote Undertow Node")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(pal.textPrimary)
+                    Text("Stream live DiT steps and renders from any Mac running undertowd over LAN or Tailscale.")
+                        .font(.system(size: 12))
+                        .foregroundStyle(pal.textSecondary)
+                }
+                Spacer()
+                Button { dismiss() } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 16))
+                        .foregroundStyle(pal.textTertiary)
+                }
+                .buttonStyle(.plain)
+            }
+
+            VStack(alignment: .leading, spacing: 10) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Node URL (Tailscale / LAN)")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(pal.textSecondary)
+                    TextField("http://100.x.y.z:7842 or http://mac-studio.local:7842", text: $urlStr)
+                        .textFieldStyle(.roundedBorder)
+                        .font(.system(size: 12.5))
+                }
+
+                HStack(spacing: 10) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Label (optional)")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(pal.textSecondary)
+                        TextField("Mac Studio", text: $name)
+                            .textFieldStyle(.roundedBorder)
+                            .font(.system(size: 12.5))
+                    }
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Bearer Token (optional)")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(pal.textSecondary)
+                        SecureField("Optional", text: $token)
+                            .textFieldStyle(.roundedBorder)
+                            .font(.system(size: 12.5))
+                    }
+                }
+            }
+
+            if let st = testStatus {
+                HStack(spacing: 8) {
+                    Image(systemName: st.online ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                        .foregroundStyle(st.online ? pal.green : Color.red)
+                    if st.online {
+                        Text("Connected: \(st.nodeName) · \(st.chip) · \(Int(st.ramGiB)) GiB · \(st.latencyMs) ms")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(pal.textPrimary)
+                    } else {
+                        Text("Failed: \(st.error ?? "Unreachable")")
+                            .font(.system(size: 12))
+                            .foregroundStyle(Color.red)
+                    }
+                }
+                .padding(10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(RoundedRectangle(cornerRadius: 9).fill(st.online ? pal.greenSoft : Color.red.opacity(0.10)))
+            }
+
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Start daemon on your server Mac:")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(pal.textTertiary)
+                Text("python3 tools/undertowd.py --port 7842 --models-dir ~/undertow-data")
+                    .font(.system(size: 11, design: .monospaced))
+                    .foregroundStyle(pal.textSecondary)
+                    .textSelection(.enabled)
+                    .padding(8)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(RoundedRectangle(cornerRadius: 7).fill(pal.codeBg))
+            }
+
+            HStack(spacing: 8) {
+                Button {
+                    guard !urlStr.trimmingCharacters(in: .whitespaces).isEmpty else { return }
+                    testing = true
+                    let u = urlStr, t = token
+                    Task {
+                        let res = await ImageStudioViewModel.testNodeConnection(baseURL: u, token: t)
+                        await MainActor.run {
+                            testing = false
+                            testStatus = res
+                            if res.online && name.isEmpty && !res.nodeName.isEmpty {
+                                name = res.nodeName
+                            }
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 5) {
+                        if testing { ProgressView().controlSize(.mini) }
+                        Text("Test Connection")
+                            .font(.system(size: 12.5, weight: .medium))
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6.5)
+                    .background(RoundedRectangle(cornerRadius: 8).fill(pal.subtle))
+                }
+                .buttonStyle(.plain)
+                .disabled(testing || urlStr.trimmingCharacters(in: .whitespaces).isEmpty)
+
+                Spacer()
+
+                Button("Cancel") { dismiss() }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(pal.textSecondary)
+                    .padding(.horizontal, 10)
+
+                Button {
+                    imgVM.addRemoteNode(name: name, baseURL: urlStr, token: token)
+                    dismiss()
+                } label: {
+                    Text("Connect & Save")
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 6.5)
+                        .background(RoundedRectangle(cornerRadius: 8).fill(pal.accent))
+                }
+                .buttonStyle(.plain)
+                .disabled(urlStr.trimmingCharacters(in: .whitespaces).isEmpty)
+            }
+        }
+        .padding(20)
+        .frame(width: 490)
+        .background(pal.elevated)
     }
 }

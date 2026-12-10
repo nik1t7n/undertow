@@ -7,13 +7,40 @@ enum AppWorkspaceMode: String, Codable, CaseIterable {
     case image = "Image"
 }
 
-struct ImageBundle: Identifiable, Codable, Equatable {
-    var id: String { path }
+struct RemoteComputeNode: Identifiable, Codable, Equatable {
+    var id: String = UUID().uuidString
     var name: String
-    var path: String
+    var baseURL: String // e.g. "http://100.x.y.z:7842" or "http://mac-studio.local:7842"
+    var token: String = ""
+
+    var normalizedURL: String {
+        var u = baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        while u.hasSuffix("/") { u.removeLast() }
+        if !u.hasPrefix("http://") && !u.hasPrefix("https://") {
+            u = "http://" + u
+        }
+        return u
+    }
+}
+
+struct NodeHealthStatus: Equatable {
+    var online: Bool = false
+    var nodeName: String = ""
+    var chip: String = ""
+    var ramGiB: Double = 0
+    var latencyMs: Int = 0
+    var activeJobs: Int = 0
+    var error: String? = nil
+}
+
+struct ImageBundle: Identifiable, Codable, Equatable {
+    var id: String { isRemote ? "remote:\(path)" : path }
+    var name: String
+    var path: String // local canonical path OR remote model_id
     var diskGiB: Double
     var ditLayers: Int
     var textLayers: Int
+    var isRemote: Bool = false
 
     var specLine: String {
         String(format: "%.1f GB NVMe · %dL DiT", diskGiB, ditLayers)
@@ -30,6 +57,7 @@ struct ImageGenTelemetry: Codable, Equatable {
     var peakFootprintGiB: Double = 0
     var swapouts: Int = 0
     var thermal: String = "nominal"
+    var nodeLabel: String = "Local"
 }
 
 struct ImageGenerationRecord: Identifiable, Codable, Equatable {
@@ -50,6 +78,8 @@ struct ImageGenerationRecord: Identifiable, Codable, Equatable {
 }
 
 struct ImageStudioSettings: Codable, Equatable {
+    var selectedNodeId: String = "" // "" = Local Apple Silicon, otherwise RemoteComputeNode.id
+    var remoteNodes: [RemoteComputeNode] = []
     var selectedBundlePath: String = ""
     var extraBundlePaths: [String] = []
     var width: Int = 512
@@ -64,6 +94,8 @@ struct ImageStudioSettings: Codable, Equatable {
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
+        selectedNodeId = try c.decodeIfPresent(String.self, forKey: .selectedNodeId) ?? ""
+        remoteNodes = try c.decodeIfPresent([RemoteComputeNode].self, forKey: .remoteNodes) ?? []
         selectedBundlePath = try c.decodeIfPresent(String.self, forKey: .selectedBundlePath) ?? ""
         extraBundlePaths = try c.decodeIfPresent([String].self, forKey: .extraBundlePaths) ?? []
         width = try c.decodeIfPresent(Int.self, forKey: .width) ?? 512
@@ -96,12 +128,15 @@ struct ImageSizePreset: Identifiable, Equatable {
 final class ImageStudioViewModel: ObservableObject {
     @Published var settings: ImageStudioSettings
     @Published var bundles: [ImageBundle] = []
+    @Published var nodeHealth: [String: NodeHealthStatus] = [:]
     @Published var history: [ImageGenerationRecord] = []
     @Published var selectedRecordId: UUID? = nil
+    @Published var imageRefreshToken: UUID = UUID() // bumped when lossless PNG replaces fast JPEG
 
     @Published var promptText: String = ""
     @Published var refImagePath: String? = nil
     @Published var searchQuery: String = ""
+    @Published var showAddNodeSheet: Bool = false
 
     // Live generation state
     @Published var isGenerating: Bool = false
@@ -117,7 +152,28 @@ final class ImageStudioViewModel: ObservableObject {
     @Published var statusToast: String? = nil
 
     private var activeProcess: Process? = nil
+    private var activeRemoteTask: Task<Void, Never>? = nil
+    private var activeRemoteJobId: String? = nil
+    private var activeRemoteNode: RemoteComputeNode? = nil
     private var toastTask: Task<Void, Never>? = nil
+
+    var activeNode: RemoteComputeNode? {
+        guard !settings.selectedNodeId.isEmpty else { return nil }
+        return settings.remoteNodes.first(where: { $0.id == settings.selectedNodeId })
+    }
+
+    var activeNodeHealth: NodeHealthStatus? {
+        guard let n = activeNode else { return nil }
+        return nodeHealth[n.id]
+    }
+
+    var activeNodeDisplayName: String {
+        if let n = activeNode {
+            let h = nodeHealth[n.id]
+            return n.name.isEmpty ? (h?.nodeName.isEmpty == false ? h!.nodeName : n.baseURL) : n.name
+        }
+        return "Local"
+    }
 
     var activeBundle: ImageBundle? {
         bundles.first(where: { $0.path == settings.selectedBundlePath }) ?? bundles.first
@@ -139,17 +195,27 @@ final class ImageStudioViewModel: ObservableObject {
     init() {
         let saved = PersistenceStore.load("image_studio_settings.json", fallback: ImageStudioSettings())
         let savedHist = PersistenceStore.load("image_studio_history.json", fallback: [ImageGenerationRecord]())
-        let found = Self.discoverBundles(extraPaths: saved.extraBundlePaths)
+        let localFound = Self.discoverLocalBundles(extraPaths: saved.extraBundlePaths)
 
         var s = saved
-        if s.selectedBundlePath.isEmpty || !found.contains(where: { $0.path == s.selectedBundlePath }) {
-            s.selectedBundlePath = found.first?.path ?? ""
+        if s.selectedNodeId.isEmpty {
+            if s.selectedBundlePath.isEmpty || !localFound.contains(where: { $0.path == s.selectedBundlePath }) {
+                s.selectedBundlePath = localFound.first?.path ?? ""
+            }
         }
 
         self.settings = s
-        self.bundles = found
+        self.bundles = s.selectedNodeId.isEmpty ? localFound : []
         self.history = savedHist.filter { FileManager.default.fileExists(atPath: $0.imagePath) }
         self.selectedRecordId = self.history.first?.id
+
+        // Probe remote nodes asynchronously on startup
+        if !s.remoteNodes.isEmpty {
+            Task { [weak self] in
+                await self?.refreshAllNodesHealth()
+                await self?.refreshBundlesAsync()
+            }
+        }
     }
 
     func saveSettings() {
@@ -173,13 +239,172 @@ final class ImageStudioViewModel: ObservableObject {
         }
     }
 
+    // MARK: - Compute Node Management
+
+    func selectLocalNode() {
+        settings.selectedNodeId = ""
+        errorMessage = nil
+        saveSettings()
+        refreshBundles()
+        showToast("Switched to Local Apple Silicon")
+    }
+
+    func selectRemoteNode(_ node: RemoteComputeNode) {
+        settings.selectedNodeId = node.id
+        errorMessage = nil
+        saveSettings()
+        Task {
+            await probeNodeHealth(node)
+            await refreshBundlesAsync()
+        }
+        showToast("Connected to \(node.name.isEmpty ? node.baseURL : node.name)")
+    }
+
+    func addRemoteNode(name: String, baseURL: String, token: String) {
+        let trimmedURL = baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedURL.isEmpty else { return }
+        let cleanName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let node = RemoteComputeNode(
+            name: cleanName.isEmpty ? trimmedURL : cleanName,
+            baseURL: trimmedURL,
+            token: token.trimmingCharacters(in: .whitespacesAndNewlines)
+        )
+        settings.remoteNodes.append(node)
+        settings.selectedNodeId = node.id
+        saveSettings()
+        Task {
+            await probeNodeHealth(node)
+            await refreshBundlesAsync()
+        }
+        showToast("Added node \(node.name)")
+    }
+
+    func removeRemoteNode(_ node: RemoteComputeNode) {
+        settings.remoteNodes.removeAll { $0.id == node.id }
+        nodeHealth.removeValue(forKey: node.id)
+        if settings.selectedNodeId == node.id {
+            settings.selectedNodeId = ""
+            refreshBundles()
+        }
+        saveSettings()
+    }
+
     func refreshBundles() {
-        bundles = Self.discoverBundles(extraPaths: settings.extraBundlePaths)
+        if activeNode != nil {
+            Task {
+                await refreshAllNodesHealth()
+                await refreshBundlesAsync()
+            }
+            return
+        }
+        bundles = Self.discoverLocalBundles(extraPaths: settings.extraBundlePaths)
         if settings.selectedBundlePath.isEmpty || !bundles.contains(where: { $0.path == settings.selectedBundlePath }) {
             settings.selectedBundlePath = bundles.first?.path ?? ""
             saveSettings()
         }
     }
+
+    func refreshAllNodesHealth() async {
+        for n in settings.remoteNodes {
+            await probeNodeHealth(n)
+        }
+    }
+
+    func probeNodeHealth(_ node: RemoteComputeNode) async {
+        let result = await Self.fetchHealth(baseURL: node.normalizedURL, token: node.token)
+        nodeHealth[node.id] = result
+        // Adopt server's friendly name if user left default URL as name
+        if result.online, !result.nodeName.isEmpty,
+           let idx = settings.remoteNodes.firstIndex(where: { $0.id == node.id }),
+           settings.remoteNodes[idx].name == settings.remoteNodes[idx].baseURL {
+            settings.remoteNodes[idx].name = result.nodeName
+            saveSettings()
+        }
+    }
+
+    func refreshBundlesAsync() async {
+        guard let node = activeNode else {
+            refreshBundles()
+            return
+        }
+        let remoteBundles = await Self.fetchRemoteModels(baseURL: node.normalizedURL, token: node.token)
+        bundles = remoteBundles
+        if settings.selectedBundlePath.isEmpty || !bundles.contains(where: { $0.path == settings.selectedBundlePath }) {
+            settings.selectedBundlePath = bundles.first?.path ?? ""
+            saveSettings()
+        }
+    }
+
+    static func testNodeConnection(baseURL: String, token: String) async -> NodeHealthStatus {
+        let tmp = RemoteComputeNode(name: "", baseURL: baseURL, token: token)
+        return await fetchHealth(baseURL: tmp.normalizedURL, token: tmp.token)
+    }
+
+    private static func makeRequest(url: URL, method: String = "GET", token: String, timeout: TimeInterval = 5) -> URLRequest {
+        var req = URLRequest(url: url, timeoutInterval: timeout)
+        req.httpMethod = method
+        if !token.isEmpty {
+            req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        }
+        return req
+    }
+
+    private static func fetchHealth(baseURL: String, token: String) async -> NodeHealthStatus {
+        guard let url = URL(string: "\(baseURL)/v1/health") else {
+            return NodeHealthStatus(online: false, error: "Invalid URL")
+        }
+        let t0 = CFAbsoluteTimeGetCurrent()
+        let req = makeRequest(url: url, token: token, timeout: 4.0)
+        do {
+            let (data, resp) = try await URLSession.shared.data(for: req)
+            let ms = Int(((CFAbsoluteTimeGetCurrent() - t0) * 1000.0).rounded())
+            guard let http = resp as? HTTPURLResponse, http.statusCode == 200 else {
+                let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+                return NodeHealthStatus(online: false, error: "HTTP \(code)")
+            }
+            if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                return NodeHealthStatus(
+                    online: true,
+                    nodeName: (obj["node_name"] as? String) ?? "",
+                    chip: (obj["chip"] as? String) ?? "Apple Silicon",
+                    ramGiB: (obj["ram_gib"] as? NSNumber)?.doubleValue ?? 0,
+                    latencyMs: ms,
+                    activeJobs: (obj["active_jobs"] as? NSNumber)?.intValue ?? 0,
+                    error: nil
+                )
+            }
+            return NodeHealthStatus(online: true, latencyMs: ms)
+        } catch {
+            return NodeHealthStatus(online: false, error: error.localizedDescription)
+        }
+    }
+
+    private static func fetchRemoteModels(baseURL: String, token: String) async -> [ImageBundle] {
+        guard let url = URL(string: "\(baseURL)/v1/models") else { return [] }
+        let req = makeRequest(url: url, token: token, timeout: 6.0)
+        do {
+            let (data, resp) = try await URLSession.shared.data(for: req)
+            guard let http = resp as? HTTPURLResponse, http.statusCode == 200,
+                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let arr = obj["models"] as? [[String: Any]]
+            else { return [] }
+            return arr.compactMap { m in
+                guard let id = m["id"] as? String, let name = m["name"] as? String else { return nil }
+                return ImageBundle(
+                    name: name,
+                    path: id,
+                    diskGiB: (m["disk_gib"] as? NSNumber)?.doubleValue ?? 0,
+                    ditLayers: (m["dit_layers"] as? NSNumber)?.intValue ?? 34,
+                    textLayers: (m["text_layers"] as? NSNumber)?.intValue ?? 36,
+                    isRemote: true
+                )
+            }
+        } catch {
+            return []
+        }
+    }
+
+    // MARK: - Local Bundle & File Actions
 
     func addBundleViaPanel() {
         let panel = NSOpenPanel()
@@ -190,7 +415,7 @@ final class ImageStudioViewModel: ObservableObject {
         panel.message = "Select a folder containing an Undertow-DiT bundle (manifest.json + dit_layers.bin)."
         if panel.runModal() == .OK, let url = panel.url {
             let p = url.standardizedFileURL.path
-            if Self.inspectBundle(at: url) == nil {
+            if Self.inspectLocalBundle(at: url) == nil {
                 errorMessage = "Folder does not look like a complete .udit bundle (needs manifest.json, dit_layers.bin, text_layers.bin, vae.bin)."
                 return
             }
@@ -198,6 +423,7 @@ final class ImageStudioViewModel: ObservableObject {
             if !settings.extraBundlePaths.contains(p) {
                 settings.extraBundlePaths.append(p)
             }
+            settings.selectedNodeId = ""
             settings.selectedBundlePath = p
             refreshBundles()
             saveSettings()
@@ -223,9 +449,7 @@ final class ImageStudioViewModel: ObservableObject {
         showToast("Loaded image as edit reference")
     }
 
-    func clearReference() {
-        refImagePath = nil
-    }
+    func clearReference() { refImagePath = nil }
 
     func deleteRecord(_ id: UUID) {
         if let idx = history.firstIndex(where: { $0.id == id }) {
@@ -277,17 +501,310 @@ final class ImageStudioViewModel: ObservableObject {
     func stopGeneration() {
         activeProcess?.terminate()
         activeProcess = nil
+        activeRemoteTask?.cancel()
+        activeRemoteTask = nil
+
+        if let jid = activeRemoteJobId, let node = activeRemoteNode {
+            let base = node.normalizedURL
+            let tok = node.token
+            Task.detached {
+                if let url = URL(string: "\(base)/v1/jobs/\(jid)/cancel") {
+                    var req = URLRequest(url: url, timeoutInterval: 3.0)
+                    req.httpMethod = "POST"
+                    if !tok.isEmpty { req.setValue("Bearer \(tok)", forHTTPHeaderField: "Authorization") }
+                    _ = try? await URLSession.shared.data(for: req)
+                }
+            }
+        }
+        activeRemoteJobId = nil
+        activeRemoteNode = nil
         isGenerating = false
         currentPhase = "idle"
         showToast("Stopped")
     }
 
+    // MARK: - Unified Generate Entry Point (Local or Remote)
+
     func generate() {
         let prompt = promptText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !prompt.isEmpty else { return }
-        guard !isGenerating else { return }
+        guard !prompt.isEmpty, !isGenerating else { return }
+        if let node = activeNode {
+            generateRemote(node: node, prompt: prompt)
+        } else {
+            generateLocal(prompt: prompt)
+        }
+    }
+
+    // MARK: - Remote HTTP/SSE Streaming Generation
+
+    nonisolated private static func prepareCompressedRefBase64(path: String, maxDim: Int) -> String? {
+        guard let img = NSImage(contentsOfFile: path),
+              let cg = img.cgImage(forProposedRect: nil, context: nil, hints: nil)
+        else { return nil }
+        let srcW = cg.width, srcH = cg.height
+        let scale = min(1.0, Double(maxDim) / Double(max(1, max(srcW, srcH))))
+        let dstW = max(32, Int((Double(srcW) * scale).rounded()))
+        let dstH = max(32, Int((Double(srcH) * scale).rounded()))
+        guard let rep = NSBitmapImageRep(
+            bitmapDataPlanes: nil, pixelsWide: dstW, pixelsHigh: dstH,
+            bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+            colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0
+        ) else { return nil }
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
+        NSGraphicsContext.current?.imageInterpolation = .high
+        NSImage(cgImage: cg, size: NSSize(width: dstW, height: dstH))
+            .draw(in: NSRect(x: 0, y: 0, width: dstW, height: dstH))
+        NSGraphicsContext.restoreGraphicsState()
+        guard let jpg = rep.representation(using: .jpeg, properties: [.compressionFactor: 0.92]) else { return nil }
+        return jpg.base64EncodedString()
+    }
+
+    private func generateRemote(node: RemoteComputeNode, prompt: String) {
         guard let bundle = activeBundle else {
-            errorMessage = "No complete .udit bundle found yet. Add a .udit folder or wait for download to finish."
+            errorMessage = "No .udit bundle found on \(activeNodeDisplayName). Click Refresh to rescan."
+            return
+        }
+
+        let useSeed: UInt64 = settings.randomSeed ? UInt64.random(in: 1...999_999) : settings.seed
+        if settings.randomSeed {
+            settings.seed = useSeed
+            saveSettings()
+        }
+
+        let recId = UUID()
+        let outPath = Self.rendersDir.appendingPathComponent("\(recId.uuidString).png").path
+        let capturedRef = refImagePath
+        let width = settings.width
+        let height = settings.height
+        let steps = settings.steps
+        let freezePeriod = (capturedRef != nil) ? settings.freezeCondPeriod : 0
+        let livePrev = settings.livePreviewEnabled
+        let baseURL = node.normalizedURL
+        let token = node.token
+        let nodeLabel = activeNodeDisplayName
+        let bundleId = bundle.path
+        let bundleName = bundle.name
+
+        errorMessage = nil
+        isGenerating = true
+        currentPhase = "text"
+        currentStep = 0
+        totalSteps = steps
+        liveMsPerLayer = 0
+        liveFootprintGiB = 0
+        liveCondCached = false
+        livePreviewImage = nil
+        selectedRecordId = nil
+        activeRemoteNode = node
+        activeRemoteJobId = nil
+
+        let onJobId: @Sendable (String) -> Void = { [weak self] jid in
+            Task { @MainActor [weak self] in self?.activeRemoteJobId = jid }
+        }
+        let onProgress: @Sendable (String, Int, Int, Double, Double, String, Bool, Data?) -> Void = {
+            [weak self] phase, step, tot, msL, fp, therm, cached, prevData in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.currentPhase = phase
+                if phase == "dit" {
+                    self.currentStep = step
+                    self.totalSteps = tot
+                    self.liveMsPerLayer = msL
+                    self.liveFootprintGiB = fp
+                    self.liveThermal = therm
+                    self.liveCondCached = cached
+                    if let d = prevData, let img = NSImage(data: d) {
+                        self.livePreviewImage = img
+                    }
+                } else if phase == "vae", fp > 0 {
+                    self.liveFootprintGiB = fp
+                }
+            }
+        }
+        let onDone: @Sendable (ImageGenTelemetry, Data?, String?) -> Void = { [weak self] stats, fastImgData, pngURLPath in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.activeRemoteTask = nil
+                self.activeRemoteJobId = nil
+                self.activeRemoteNode = nil
+                self.isGenerating = false
+                self.currentPhase = "idle"
+
+                if let d = fastImgData {
+                    try? d.write(to: URL(fileURLWithPath: outPath), options: .atomic)
+                }
+                let rec = ImageGenerationRecord(
+                    id: recId,
+                    prompt: prompt,
+                    imagePath: outPath,
+                    refImagePath: capturedRef,
+                    width: width,
+                    height: height,
+                    steps: steps,
+                    seed: useSeed,
+                    freezeCondPeriod: freezePeriod,
+                    bundleName: bundleName,
+                    stats: stats
+                )
+                self.history.insert(rec, at: 0)
+                self.selectedRecordId = rec.id
+                self.livePreviewImage = nil
+                self.imageRefreshToken = UUID()
+                self.saveHistory()
+
+                // Adaptive Stage 2: silently upgrade saved file to full lossless PNG in background
+                if let pPath = pngURLPath, let fullURL = URL(string: "\(baseURL)\(pPath)") {
+                    let req = Self.makeRequest(url: fullURL, token: token, timeout: 60.0)
+                    let bump: @Sendable () -> Void = { [weak self] in
+                        Task { @MainActor [weak self] in self?.imageRefreshToken = UUID() }
+                    }
+                    Task.detached {
+                        if let (pngData, resp) = try? await URLSession.shared.data(for: req),
+                           let http = resp as? HTTPURLResponse, http.statusCode == 200, !pngData.isEmpty {
+                            try? pngData.write(to: URL(fileURLWithPath: outPath), options: .atomic)
+                            bump()
+                        }
+                    }
+                }
+            }
+        }
+        let onError: @Sendable (String) -> Void = { [weak self] msg in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.activeRemoteTask = nil
+                self.activeRemoteJobId = nil
+                self.activeRemoteNode = nil
+                self.isGenerating = false
+                self.currentPhase = "idle"
+                if !msg.isEmpty { self.errorMessage = msg }
+            }
+        }
+
+        let task = Task.detached(priority: .userInitiated) {
+            guard let url = URL(string: "\(baseURL)/v1/image/generate") else {
+                onError("Invalid node URL")
+                return
+            }
+            var body: [String: Any] = [
+                "model_id": bundleId,
+                "prompt": prompt,
+                "width": width,
+                "height": height,
+                "steps": steps,
+                "seed": useSeed,
+                "freeze_cond": freezePeriod,
+                "live_preview": livePrev,
+            ]
+            if let ref = capturedRef, !ref.isEmpty {
+                if let b64 = Self.prepareCompressedRefBase64(path: ref, maxDim: max(width, height)) {
+                    body["ref_image_b64"] = b64
+                }
+            }
+            guard let jsonData = try? JSONSerialization.data(withJSONObject: body) else {
+                onError("Failed to encode request")
+                return
+            }
+
+            var req = URLRequest(url: url, timeoutInterval: 600.0)
+            req.httpMethod = "POST"
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.setValue("text/event-stream", forHTTPHeaderField: "Accept")
+            if !token.isEmpty {
+                req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+            }
+            req.httpBody = jsonData
+
+            let cfg = URLSessionConfiguration.ephemeral
+            cfg.timeoutIntervalForRequest = 600
+            cfg.timeoutIntervalForResource = 600
+            let session = URLSession(configuration: cfg)
+            defer { session.finishTasksAndInvalidate() }
+
+            do {
+                let (bytes, resp) = try await session.bytes(for: req)
+                guard let http = resp as? HTTPURLResponse else {
+                    onError("Invalid server response")
+                    return
+                }
+                if http.statusCode != 200 {
+                    var errBody = ""
+                    for try await line in bytes.lines { errBody += line }
+                    onError("Remote HTTP \(http.statusCode): \(errBody)")
+                    return
+                }
+
+                var currentEvent = ""
+                var receivedDone = false
+                for try await rawLine in bytes.lines {
+                    if Task.isCancelled { return }
+                    if rawLine.hasPrefix("event:") {
+                        currentEvent = rawLine.dropFirst(6).trimmingCharacters(in: .whitespaces)
+                    } else if rawLine.hasPrefix("data:") {
+                        let jsonStr = rawLine.dropFirst(5).trimmingCharacters(in: .whitespaces)
+                        guard let jd = jsonStr.data(using: .utf8),
+                              let obj = try? JSONSerialization.jsonObject(with: jd) as? [String: Any]
+                        else { continue }
+
+                        switch currentEvent {
+                        case "job":
+                            if let jid = obj["job_id"] as? String { onJobId(jid) }
+                        case "phase":
+                            let ph = (obj["phase"] as? String) ?? "text"
+                            let fp = (obj["fp_gib"] as? NSNumber)?.doubleValue ?? 0
+                            onProgress(ph, 0, steps, 0, fp, "nominal", false, nil)
+                        case "step":
+                            let step = (obj["step"] as? NSNumber)?.intValue ?? 0
+                            let tot = (obj["total_steps"] as? NSNumber)?.intValue ?? steps
+                            let msL = (obj["ms_per_layer"] as? NSNumber)?.doubleValue ?? 0
+                            let fp = (obj["fp_gib"] as? NSNumber)?.doubleValue ?? 0
+                            let therm = (obj["thermal"] as? String) ?? "nominal"
+                            let cached = (obj["cond_cached"] as? Bool) ?? false
+                            let prevData = (obj["preview_b64"] as? String).flatMap { Data(base64Encoded: $0) }
+                            onProgress("dit", step, tot, msL, fp, therm, cached, prevData)
+                        case "done":
+                            receivedDone = true
+                            let stats = ImageGenTelemetry(
+                                totalSec: (obj["total_sec"] as? NSNumber)?.doubleValue ?? 0,
+                                textSec: (obj["text_sec"] as? NSNumber)?.doubleValue ?? 0,
+                                refSec: (obj["ref_sec"] as? NSNumber)?.doubleValue ?? 0,
+                                ditSec: (obj["dit_sec"] as? NSNumber)?.doubleValue ?? 0,
+                                vaeSec: (obj["vae_sec"] as? NSNumber)?.doubleValue ?? 0,
+                                msPerLayer: (obj["ms_per_layer"] as? NSNumber)?.doubleValue ?? 0,
+                                peakFootprintGiB: (obj["peak_fp_gib"] as? NSNumber)?.doubleValue ?? 0,
+                                swapouts: (obj["swapouts"] as? NSNumber)?.intValue ?? 0,
+                                thermal: (obj["thermal"] as? String) ?? "nominal",
+                                nodeLabel: nodeLabel
+                            )
+                            let fastData = (obj["fast_jpeg_b64"] as? String).flatMap { Data(base64Encoded: $0) }
+                            let pngUrl = obj["png_url"] as? String
+                            onDone(stats, fastData, pngUrl)
+                        case "error":
+                            let msg = (obj["message"] as? String) ?? "Remote generation error"
+                            onError(msg)
+                            return
+                        default:
+                            break
+                        }
+                    }
+                }
+                if !receivedDone && !Task.isCancelled {
+                    onError("Connection to \(nodeLabel) closed before completion.")
+                }
+            } catch {
+                if !Task.isCancelled {
+                    onError("Remote error: \(error.localizedDescription)")
+                }
+            }
+        }
+        self.activeRemoteTask = task
+    }
+
+    // MARK: - Local Bare-Metal Generation
+
+    private func generateLocal(prompt: String) {
+        guard let bundle = activeBundle else {
+            errorMessage = "No complete local .udit bundle found yet. Switch to a Remote Node (e.g. Mac Studio) or add a local .udit folder."
             return
         }
         guard let binURL = Self.resolveDitBinary(), let shaderURL = Self.resolveDitShader() else {
@@ -333,15 +850,9 @@ final class ImageStudioViewModel: ObservableObject {
             "--out", outPath,
             "--json-events"
         ]
-        if let ref = capturedRef, !ref.isEmpty {
-            args.append(contentsOf: ["--ref", ref])
-        }
-        if freezePeriod > 0 {
-            args.append(contentsOf: ["--freeze-cond", "\(freezePeriod)"])
-        }
-        if livePrev {
-            args.append(contentsOf: ["--live-preview", prevPath])
-        }
+        if let ref = capturedRef, !ref.isEmpty { args.append(contentsOf: ["--ref", ref]) }
+        if freezePeriod > 0 { args.append(contentsOf: ["--freeze-cond", "\(freezePeriod)"]) }
+        if livePrev { args.append(contentsOf: ["--live-preview", prevPath]) }
 
         let proc = Process()
         proc.executableURL = binURL
@@ -395,6 +906,7 @@ final class ImageStudioViewModel: ObservableObject {
                     self.history.insert(rec, at: 0)
                     self.selectedRecordId = rec.id
                     self.livePreviewImage = nil
+                    self.imageRefreshToken = UUID()
                     self.saveHistory()
                 } else if exitCode != 15 && exitCode != 2 {
                     let trimmed = errCopy.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -405,13 +917,10 @@ final class ImageStudioViewModel: ObservableObject {
 
         Task.detached(priority: .userInitiated) {
             var finalStats = ImageGenTelemetry()
-            var stderrText = ""
-
             let errTask = Task.detached { () -> String in
                 let d = errPipe.fileHandleForReading.readDataToEndOfFile()
                 return String(data: d, encoding: .utf8) ?? ""
             }
-
             do {
                 try proc.run()
             } catch {
@@ -451,7 +960,8 @@ final class ImageStudioViewModel: ObservableObject {
                                     msPerLayer: msL,
                                     peakFootprintGiB: (obj["peak_fp_gib"] as? NSNumber)?.doubleValue ?? fp,
                                     swapouts: (obj["swapouts"] as? NSNumber)?.intValue ?? 0,
-                                    thermal: therm
+                                    thermal: therm,
+                                    nodeLabel: "Local"
                                 )
                             }
 
@@ -464,14 +974,13 @@ final class ImageStudioViewModel: ObservableObject {
                     }
                 }
             }
-
             proc.waitUntilExit()
-            stderrText = await errTask.value
+            let stderrText = await errTask.value
             finishGen(proc.terminationStatus, finalStats, stderrText)
         }
     }
 
-    // MARK: - Bundle & Binary Discovery
+    // MARK: - Local Discovery Helpers
 
     static func resolveDitBinary() -> URL? {
         if let res = Bundle.main.resourceURL?.appendingPathComponent("undertow_dit"),
@@ -495,7 +1004,7 @@ final class ImageStudioViewModel: ObservableObject {
         return nil
     }
 
-    static func inspectBundle(at url: URL) -> ImageBundle? {
+    static func inspectLocalBundle(at url: URL) -> ImageBundle? {
         let fm = FileManager.default
         let manifest = url.appendingPathComponent("manifest.json")
         let ditBin = url.appendingPathComponent("dit_layers.bin")
@@ -532,27 +1041,26 @@ final class ImageStudioViewModel: ObservableObject {
             path: url.standardizedFileURL.path,
             diskGiB: Double(totalBytes) / 1_073_741_824.0,
             ditLayers: ditL,
-            textLayers: txtL
+            textLayers: txtL,
+            isRemote: false
         )
     }
 
-    static func discoverBundles(extraPaths: [String]) -> [ImageBundle] {
+    static func discoverLocalBundles(extraPaths: [String]) -> [ImageBundle] {
         let fm = FileManager.default
         var candidates: [URL] = []
         let root = fm.homeDirectoryForCurrentUser.appendingPathComponent("undertow-data", isDirectory: true)
         if let items = try? fm.contentsOfDirectory(at: root, includingPropertiesForKeys: [.isDirectoryKey]) {
             candidates.append(contentsOf: items)
         }
-        for p in extraPaths {
-            candidates.append(URL(fileURLWithPath: p))
-        }
+        for p in extraPaths { candidates.append(URL(fileURLWithPath: p)) }
         var seen = Set<String>()
         var out: [ImageBundle] = []
         for c in candidates {
             let k = c.standardizedFileURL.path
             if seen.contains(k) { continue }
             seen.insert(k)
-            if let b = inspectBundle(at: c) { out.append(b) }
+            if let b = inspectLocalBundle(at: c) { out.append(b) }
         }
         return out
     }

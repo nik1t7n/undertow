@@ -504,11 +504,93 @@ kernel void mv_bf16_t2(
 struct MoeExpertParams {
     uint slots[8];
     float weights[8];
+    uint fmt[8]; // 0 = hot Q4, 1 = cold Hadamard-128 Q2 gu + Q3 down
     uint expert_stride;
     uint gw_off, gs_off, gb_off;
     uint uw_off, us_off, ub_off;
     uint dw_off, ds_off, db_off;
+    uint c_gw_off, c_gs_off, c_gb_off;
+    uint c_uw_off, c_us_off, c_ub_off;
+    uint c_dw_off, c_ds_off, c_db_off;
 };
+
+inline void unpack_q2_16(uint wv, thread float4 &f0, thread float4 &f1, thread float4 &f2, thread float4 &f3) {
+    f0 = float4(float(wv & 3u), float((wv >> 2) & 3u), float((wv >> 4) & 3u), float((wv >> 6) & 3u));
+    f1 = float4(float((wv >> 8) & 3u), float((wv >> 10) & 3u), float((wv >> 12) & 3u), float((wv >> 14) & 3u));
+    f2 = float4(float((wv >> 16) & 3u), float((wv >> 18) & 3u), float((wv >> 20) & 3u), float((wv >> 22) & 3u));
+    f3 = float4(float((wv >> 24) & 3u), float((wv >> 26) & 3u), float((wv >> 28) & 3u), float((wv >> 30) & 3u));
+}
+
+inline void unpack_q3_16(uint u0, uint u1, uint u2, thread float4 &f0, thread float4 &f1, thread float4 &f2, thread float4 &f3) {
+    f0 = float4(float(u0 & 7u), float((u0 >> 3) & 7u), float((u0 >> 6) & 7u), float((u0 >> 9) & 7u));
+    f1 = float4(float((u0 >> 12) & 7u), float(((u0 >> 15) | (u1 << 1)) & 7u), float((u1 >> 2) & 7u), float((u1 >> 5) & 7u));
+    f2 = float4(float((u1 >> 8) & 7u), float((u1 >> 11) & 7u), float(((u1 >> 14) | (u2 << 2)) & 7u), float((u2 >> 1) & 7u));
+    f3 = float4(float((u2 >> 4) & 7u), float((u2 >> 7) & 7u), float((u2 >> 10) & 7u), float((u2 >> 13) & 7u));
+}
+
+// Normalized 128-wide Walsh-Hadamard transform: y = x @ H128 (grid = (num_blocks_128, 1, 1), TPB = 128)
+kernel void hadamard128_rotate(
+    device const float *src [[buffer(0)]],
+    device float       *dst [[buffer(1)]],
+    uint tgid               [[threadgroup_position_in_grid]],
+    uint tid                [[thread_index_in_threadgroup]],
+    uint lane               [[thread_index_in_simdgroup]]
+) {
+    threadgroup float sm[128];
+    const uint base = tgid * 128u;
+    float v = src[base + tid];
+    for (uint s = 1u; s <= 16u; s <<= 1) {
+        float other = simd_shuffle_xor(v, s);
+        v = ((lane & s) == 0u) ? (v + other) : (other - v);
+    }
+    sm[tid] = v;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    {
+        float other = sm[tid ^ 32u];
+        v = ((tid & 32u) == 0u) ? (v + other) : (other - v);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    sm[tid] = v;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    {
+        float other = sm[tid ^ 64u];
+        v = ((tid & 64u) == 0u) ? (v + other) : (other - v);
+    }
+    dst[base + tid] = v * 0.08838834764831845f;
+}
+
+// In-place H128 rotation of h_all for cold experts (T=1): grid = (4, 8, 1), TPB = 128
+kernel void hadamard128_rotate_h_t1(
+    device float             *h_all [[buffer(0)]],
+    constant MoeExpertParams &p     [[buffer(1)]],
+    uint3 tgid                      [[threadgroup_position_in_grid]],
+    uint tid                        [[thread_index_in_threadgroup]],
+    uint lane                       [[thread_index_in_simdgroup]]
+) {
+    const uint k = tgid.y;
+    if (p.fmt[k] == 0u) return;
+    threadgroup float sm[128];
+    const uint base = k * 512u + tgid.x * 128u;
+    float v = h_all[base + tid];
+    for (uint s = 1u; s <= 16u; s <<= 1) {
+        float other = simd_shuffle_xor(v, s);
+        v = ((lane & s) == 0u) ? (v + other) : (other - v);
+    }
+    sm[tid] = v;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    {
+        float other = sm[tid ^ 32u];
+        v = ((tid & 32u) == 0u) ? (v + other) : (other - v);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    sm[tid] = v;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    {
+        float other = sm[tid ^ 64u];
+        v = ((tid & 64u) == 0u) ? (v + other) : (other - v);
+    }
+    h_all[base + tid] = v * 0.08838834764831845f;
+}
 
 struct MoeExpertParamsT2 {
     uint slots[16];     // [0..7] for t0, [8..15] for t1
@@ -524,47 +606,73 @@ kernel void moe_experts_gate_up_swiglu(
     device const uchar       *exp_pool [[buffer(1)]],
     device float             *h_all    [[buffer(2)]],
     constant MoeExpertParams &p        [[buffer(3)]],
+    device const float       *x_had    [[buffer(4)]],
     uint3 tgid                         [[threadgroup_position_in_grid]],
     uint sg_id                         [[simdgroup_index_in_threadgroup]],
     uint lane                          [[thread_index_in_simdgroup]]
 ) {
     const uint k = tgid.y;
+    if (p.weights[k] == 0.0f) return;
     const uint row = tgid.x * 4u + sg_id;
     if (row >= 512u) return;
 
+    const bool is_cold = (p.fmt[k] != 0u);
     device const uchar *ebase = exp_pool + ulong(p.slots[k]) * ulong(p.expert_stride);
-    device const uint2  *gw = reinterpret_cast<device const uint2 *>(ebase + p.gw_off) + ulong(row) * 128u;
-    device const ushort *gs = reinterpret_cast<device const ushort *>(ebase + p.gs_off) + ulong(row) * 32u;
-    device const ushort *gb = reinterpret_cast<device const ushort *>(ebase + p.gb_off) + ulong(row) * 32u;
-
-    device const uint2  *uw = reinterpret_cast<device const uint2 *>(ebase + p.uw_off) + ulong(row) * 128u;
-    device const ushort *us = reinterpret_cast<device const ushort *>(ebase + p.us_off) + ulong(row) * 32u;
-    device const ushort *ub = reinterpret_cast<device const ushort *>(ebase + p.ub_off) + ulong(row) * 32u;
-
-    device const float4 *x4 = reinterpret_cast<device const float4 *>(x);
+    device const float4 *x4 = reinterpret_cast<device const float4 *>(is_cold ? x_had : x);
     const uint g_off = lane >> 2;
     const uint sub = lane & 3u;
     float acc_g = 0.0f, acc_u = 0.0f;
-    for (uint g = g_off; g < 32u; g += 8u) {
-        const uint k4 = (g << 4) + (sub << 2);
-        const uint widx = (g << 2) + sub;
-        const float4 a0 = x4[k4], a1 = x4[k4 + 1u], a2 = x4[k4 + 2u], a3 = x4[k4 + 3u];
-        const float4 sv = a0 + a1 + a2 + a3;
-        const float xsum = (sv.x + sv.y) + (sv.z + sv.w);
 
-        uint2 bg = gw[widx];
-        float4 g0 = float4(float(bg.x & 0xFu), float((bg.x >> 4) & 0xFu), float((bg.x >> 8) & 0xFu), float((bg.x >> 12) & 0xFu));
-        float4 g1 = float4(float((bg.x >> 16) & 0xFu), float((bg.x >> 20) & 0xFu), float((bg.x >> 24) & 0xFu), float((bg.x >> 28) & 0xFu));
-        float4 g2 = float4(float(bg.y & 0xFu), float((bg.y >> 4) & 0xFu), float((bg.y >> 8) & 0xFu), float((bg.y >> 12) & 0xFu));
-        float4 g3 = float4(float((bg.y >> 16) & 0xFu), float((bg.y >> 20) & 0xFu), float((bg.y >> 24) & 0xFu), float((bg.y >> 28) & 0xFu));
-        acc_g = fma(dot(a0, g0) + dot(a1, g1) + dot(a2, g2) + dot(a3, g3), bf16_to_f32(gs[g]), fma(xsum, bf16_to_f32(gb[g]), acc_g));
+    if (!is_cold) {
+        device const uint2  *gw = reinterpret_cast<device const uint2 *>(ebase + p.gw_off) + ulong(row) * 128u;
+        device const ushort *gs = reinterpret_cast<device const ushort *>(ebase + p.gs_off) + ulong(row) * 32u;
+        device const ushort *gb = reinterpret_cast<device const ushort *>(ebase + p.gb_off) + ulong(row) * 32u;
+        device const uint2  *uw = reinterpret_cast<device const uint2 *>(ebase + p.uw_off) + ulong(row) * 128u;
+        device const ushort *us = reinterpret_cast<device const ushort *>(ebase + p.us_off) + ulong(row) * 32u;
+        device const ushort *ub = reinterpret_cast<device const ushort *>(ebase + p.ub_off) + ulong(row) * 32u;
 
-        uint2 bu = uw[widx];
-        float4 u0 = float4(float(bu.x & 0xFu), float((bu.x >> 4) & 0xFu), float((bu.x >> 8) & 0xFu), float((bu.x >> 12) & 0xFu));
-        float4 u1 = float4(float((bu.x >> 16) & 0xFu), float((bu.x >> 20) & 0xFu), float((bu.x >> 24) & 0xFu), float((bu.x >> 28) & 0xFu));
-        float4 u2 = float4(float(bu.y & 0xFu), float((bu.y >> 4) & 0xFu), float((bu.y >> 8) & 0xFu), float((bu.y >> 12) & 0xFu));
-        float4 u3 = float4(float((bu.y >> 16) & 0xFu), float((bu.y >> 20) & 0xFu), float((bu.y >> 24) & 0xFu), float((bu.y >> 28) & 0xFu));
-        acc_u = fma(dot(a0, u0) + dot(a1, u1) + dot(a2, u2) + dot(a3, u3), bf16_to_f32(us[g]), fma(xsum, bf16_to_f32(ub[g]), acc_u));
+        for (uint g = g_off; g < 32u; g += 8u) {
+            const uint k4 = (g << 4) + (sub << 2);
+            const uint widx = (g << 2) + sub;
+            const float4 a0 = x4[k4], a1 = x4[k4 + 1u], a2 = x4[k4 + 2u], a3 = x4[k4 + 3u];
+            const float4 sv = a0 + a1 + a2 + a3;
+            const float xsum = (sv.x + sv.y) + (sv.z + sv.w);
+
+            uint2 bg = gw[widx];
+            float4 g0 = float4(float(bg.x & 0xFu), float((bg.x >> 4) & 0xFu), float((bg.x >> 8) & 0xFu), float((bg.x >> 12) & 0xFu));
+            float4 g1 = float4(float((bg.x >> 16) & 0xFu), float((bg.x >> 20) & 0xFu), float((bg.x >> 24) & 0xFu), float((bg.x >> 28) & 0xFu));
+            float4 g2 = float4(float(bg.y & 0xFu), float((bg.y >> 4) & 0xFu), float((bg.y >> 8) & 0xFu), float((bg.y >> 12) & 0xFu));
+            float4 g3 = float4(float((bg.y >> 16) & 0xFu), float((bg.y >> 20) & 0xFu), float((bg.y >> 24) & 0xFu), float((bg.y >> 28) & 0xFu));
+            acc_g = fma(dot(a0, g0) + dot(a1, g1) + dot(a2, g2) + dot(a3, g3), bf16_to_f32(gs[g]), fma(xsum, bf16_to_f32(gb[g]), acc_g));
+
+            uint2 bu = uw[widx];
+            float4 u0 = float4(float(bu.x & 0xFu), float((bu.x >> 4) & 0xFu), float((bu.x >> 8) & 0xFu), float((bu.x >> 12) & 0xFu));
+            float4 u1 = float4(float((bu.x >> 16) & 0xFu), float((bu.x >> 20) & 0xFu), float((bu.x >> 24) & 0xFu), float((bu.x >> 28) & 0xFu));
+            float4 u2 = float4(float(bu.y & 0xFu), float((bu.y >> 4) & 0xFu), float((bu.y >> 8) & 0xFu), float((bu.y >> 12) & 0xFu));
+            float4 u3 = float4(float((bu.y >> 16) & 0xFu), float((bu.y >> 20) & 0xFu), float((bu.y >> 24) & 0xFu), float((bu.y >> 28) & 0xFu));
+            acc_u = fma(dot(a0, u0) + dot(a1, u1) + dot(a2, u2) + dot(a3, u3), bf16_to_f32(us[g]), fma(xsum, bf16_to_f32(ub[g]), acc_u));
+        }
+    } else {
+        device const uint   *gw = reinterpret_cast<device const uint *>(ebase + p.c_gw_off) + ulong(row) * 128u;
+        device const ushort *gs = reinterpret_cast<device const ushort *>(ebase + p.c_gs_off) + ulong(row) * 32u;
+        device const ushort *gb = reinterpret_cast<device const ushort *>(ebase + p.c_gb_off) + ulong(row) * 32u;
+        device const uint   *uw = reinterpret_cast<device const uint *>(ebase + p.c_uw_off) + ulong(row) * 128u;
+        device const ushort *us = reinterpret_cast<device const ushort *>(ebase + p.c_us_off) + ulong(row) * 32u;
+        device const ushort *ub = reinterpret_cast<device const ushort *>(ebase + p.c_ub_off) + ulong(row) * 32u;
+
+        for (uint g = g_off; g < 32u; g += 8u) {
+            const uint k4 = (g << 4) + (sub << 2);
+            const uint widx = (g << 2) + sub;
+            const float4 a0 = x4[k4], a1 = x4[k4 + 1u], a2 = x4[k4 + 2u], a3 = x4[k4 + 3u];
+            const float4 sv = a0 + a1 + a2 + a3;
+            const float xsum = (sv.x + sv.y) + (sv.z + sv.w);
+
+            float4 g0, g1, g2, g3, u0, u1, u2, u3;
+            unpack_q2_16(gw[widx], g0, g1, g2, g3);
+            acc_g = fma(dot(a0, g0) + dot(a1, g1) + dot(a2, g2) + dot(a3, g3), bf16_to_f32(gs[g]), fma(xsum, bf16_to_f32(gb[g]), acc_g));
+            unpack_q2_16(uw[widx], u0, u1, u2, u3);
+            acc_u = fma(dot(a0, u0) + dot(a1, u1) + dot(a2, u2) + dot(a3, u3), bf16_to_f32(us[g]), fma(xsum, bf16_to_f32(ub[g]), acc_u));
+        }
     }
     acc_g = simd_sum(acc_g);
     acc_u = simd_sum(acc_u);
@@ -595,34 +703,55 @@ kernel void moe_experts_down_accum(
 
     float tot0 = 0.0f, tot1 = 0.0f;
     for (uint k = 0; k < 8u; ++k) {
+        const float wk = p.weights[k];
+        if (wk == 0.0f) continue;
         device const uchar *ebase = exp_pool + ulong(p.slots[k]) * ulong(p.expert_stride);
-        device const uint2  *dw = reinterpret_cast<device const uint2 *>(ebase + p.dw_off);
-        device const ushort *ds = reinterpret_cast<device const ushort *>(ebase + p.ds_off);
-        device const ushort *db = reinterpret_cast<device const ushort *>(ebase + p.db_off);
-
         const uint h_base = k * 128u + k4;
         const float4 a0 = h4[h_base], a1 = h4[h_base + 1u], a2 = h4[h_base + 2u], a3 = h4[h_base + 3u];
         const float4 sv = a0 + a1 + a2 + a3;
         const float hs = (sv.x + sv.y) + (sv.z + sv.w);
-        const float wk = p.weights[k];
 
-        {
-            uint2 bd = dw[ulong(r0) * 32u + widx];
-            float4 f0 = float4(float(bd.x & 0xFu), float((bd.x >> 4) & 0xFu), float((bd.x >> 8) & 0xFu), float((bd.x >> 12) & 0xFu));
-            float4 f1 = float4(float((bd.x >> 16) & 0xFu), float((bd.x >> 20) & 0xFu), float((bd.x >> 24) & 0xFu), float((bd.x >> 28) & 0xFu));
-            float4 f2 = float4(float(bd.y & 0xFu), float((bd.y >> 4) & 0xFu), float((bd.y >> 8) & 0xFu), float((bd.y >> 12) & 0xFu));
-            float4 f3 = float4(float((bd.y >> 16) & 0xFu), float((bd.y >> 20) & 0xFu), float((bd.y >> 24) & 0xFu), float((bd.y >> 28) & 0xFu));
-            float acc = fma(dot(a0, f0) + dot(a1, f1) + dot(a2, f2) + dot(a3, f3), bf16_to_f32(ds[r0 * 8u + g]), hs * bf16_to_f32(db[r0 * 8u + g]));
-            tot0 = fma(acc, wk, tot0);
-        }
-        {
-            uint2 bd = dw[ulong(r1) * 32u + widx];
-            float4 f0 = float4(float(bd.x & 0xFu), float((bd.x >> 4) & 0xFu), float((bd.x >> 8) & 0xFu), float((bd.x >> 12) & 0xFu));
-            float4 f1 = float4(float((bd.x >> 16) & 0xFu), float((bd.x >> 20) & 0xFu), float((bd.x >> 24) & 0xFu), float((bd.x >> 28) & 0xFu));
-            float4 f2 = float4(float(bd.y & 0xFu), float((bd.y >> 4) & 0xFu), float((bd.y >> 8) & 0xFu), float((bd.y >> 12) & 0xFu));
-            float4 f3 = float4(float((bd.y >> 16) & 0xFu), float((bd.y >> 20) & 0xFu), float((bd.y >> 24) & 0xFu), float((bd.y >> 28) & 0xFu));
-            float acc = fma(dot(a0, f0) + dot(a1, f1) + dot(a2, f2) + dot(a3, f3), bf16_to_f32(ds[r1 * 8u + g]), hs * bf16_to_f32(db[r1 * 8u + g]));
-            tot1 = fma(acc, wk, tot1);
+        if (p.fmt[k] == 0u) {
+            device const uint2  *dw = reinterpret_cast<device const uint2 *>(ebase + p.dw_off);
+            device const ushort *ds = reinterpret_cast<device const ushort *>(ebase + p.ds_off);
+            device const ushort *db = reinterpret_cast<device const ushort *>(ebase + p.db_off);
+            {
+                uint2 bd = dw[ulong(r0) * 32u + widx];
+                float4 f0 = float4(float(bd.x & 0xFu), float((bd.x >> 4) & 0xFu), float((bd.x >> 8) & 0xFu), float((bd.x >> 12) & 0xFu));
+                float4 f1 = float4(float((bd.x >> 16) & 0xFu), float((bd.x >> 20) & 0xFu), float((bd.x >> 24) & 0xFu), float((bd.x >> 28) & 0xFu));
+                float4 f2 = float4(float(bd.y & 0xFu), float((bd.y >> 4) & 0xFu), float((bd.y >> 8) & 0xFu), float((bd.y >> 12) & 0xFu));
+                float4 f3 = float4(float((bd.y >> 16) & 0xFu), float((bd.y >> 20) & 0xFu), float((bd.y >> 24) & 0xFu), float((bd.y >> 28) & 0xFu));
+                float acc = fma(dot(a0, f0) + dot(a1, f1) + dot(a2, f2) + dot(a3, f3), bf16_to_f32(ds[r0 * 8u + g]), hs * bf16_to_f32(db[r0 * 8u + g]));
+                tot0 = fma(acc, wk, tot0);
+            }
+            {
+                uint2 bd = dw[ulong(r1) * 32u + widx];
+                float4 f0 = float4(float(bd.x & 0xFu), float((bd.x >> 4) & 0xFu), float((bd.x >> 8) & 0xFu), float((bd.x >> 12) & 0xFu));
+                float4 f1 = float4(float((bd.x >> 16) & 0xFu), float((bd.x >> 20) & 0xFu), float((bd.x >> 24) & 0xFu), float((bd.x >> 28) & 0xFu));
+                float4 f2 = float4(float(bd.y & 0xFu), float((bd.y >> 4) & 0xFu), float((bd.y >> 8) & 0xFu), float((bd.y >> 12) & 0xFu));
+                float4 f3 = float4(float((bd.y >> 16) & 0xFu), float((bd.y >> 20) & 0xFu), float((bd.y >> 24) & 0xFu), float((bd.y >> 28) & 0xFu));
+                float acc = fma(dot(a0, f0) + dot(a1, f1) + dot(a2, f2) + dot(a3, f3), bf16_to_f32(ds[r1 * 8u + g]), hs * bf16_to_f32(db[r1 * 8u + g]));
+                tot1 = fma(acc, wk, tot1);
+            }
+        } else {
+            device const ushort *dw = reinterpret_cast<device const ushort *>(ebase + p.c_dw_off);
+            device const ushort *ds = reinterpret_cast<device const ushort *>(ebase + p.c_ds_off);
+            device const ushort *db = reinterpret_cast<device const ushort *>(ebase + p.c_db_off);
+            const uint uoff = g * 12u + sub * 3u;
+            {
+                ulong off0 = ulong(r0) * 96u + uoff;
+                float4 f0, f1, f2, f3;
+                unpack_q3_16(dw[off0], dw[off0 + 1u], dw[off0 + 2u], f0, f1, f2, f3);
+                float acc = fma(dot(a0, f0) + dot(a1, f1) + dot(a2, f2) + dot(a3, f3), bf16_to_f32(ds[r0 * 8u + g]), hs * bf16_to_f32(db[r0 * 8u + g]));
+                tot0 = fma(acc, wk, tot0);
+            }
+            {
+                ulong off1 = ulong(r1) * 96u + uoff;
+                float4 f0, f1, f2, f3;
+                unpack_q3_16(dw[off1], dw[off1 + 1u], dw[off1 + 2u], f0, f1, f2, f3);
+                float acc = fma(dot(a0, f0) + dot(a1, f1) + dot(a2, f2) + dot(a3, f3), bf16_to_f32(ds[r1 * 8u + g]), hs * bf16_to_f32(db[r1 * 8u + g]));
+                tot1 = fma(acc, wk, tot1);
+            }
         }
     }
     tot0 = simd_sum(tot0);
@@ -2048,75 +2177,155 @@ struct MoeExpertParamsTN {
     uint uniq_slots[32];
     uint uniq_tok_mask[32];
     float uniq_tok_w[128]; // [u * 4 + b]
+    uint uniq_fmt[32];     // 0 = hot Q4, 1 = cold Hadamard-128 Q2 gu + Q3 down
     uint expert_stride;
     uint gw_off, gs_off, gb_off;
     uint uw_off, us_off, ub_off;
     uint dw_off, ds_off, db_off;
+    uint c_gw_off, c_gs_off, c_gb_off;
+    uint c_uw_off, c_us_off, c_ub_off;
+    uint c_dw_off, c_ds_off, c_db_off;
+    uint u_begin;
+    uint u_end;
+    uint accum_mode; // 0 = branch = shared + sum, 1 = branch += sum
 };
 
-// Stage 4C: Specialized T=2 Deduplicated Gate+Up+SwiGLU (8-byte uint2 coalesced loads, 4 iters/row, 118 GB/s!)
+// In-place H128 rotation of h_all for cold experts (T>=2): grid = (4, num_unique, T), TPB = 128
+kernel void hadamard128_rotate_h_tn(
+    device float               *h_all [[buffer(0)]],
+    constant MoeExpertParamsTN &p     [[buffer(1)]],
+    uint3 tgid                        [[threadgroup_position_in_grid]],
+    uint tid                          [[thread_index_in_threadgroup]],
+    uint lane                         [[thread_index_in_simdgroup]]
+) {
+    const uint u = p.u_begin + tgid.y;
+    const uint b = tgid.z;
+    if (u >= p.u_end || p.uniq_fmt[u] == 0u) return;
+    if ((p.uniq_tok_mask[u] & (1u << b)) == 0u) return;
+    threadgroup float sm[128];
+    const uint base = (u * 4u + b) * 512u + tgid.x * 128u;
+    float v = h_all[base + tid];
+    for (uint s = 1u; s <= 16u; s <<= 1) {
+        float other = simd_shuffle_xor(v, s);
+        v = ((lane & s) == 0u) ? (v + other) : (other - v);
+    }
+    sm[tid] = v;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    {
+        float other = sm[tid ^ 32u];
+        v = ((tid & 32u) == 0u) ? (v + other) : (other - v);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    sm[tid] = v;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    {
+        float other = sm[tid ^ 64u];
+        v = ((tid & 64u) == 0u) ? (v + other) : (other - v);
+    }
+    h_all[base + tid] = v * 0.08838834764831845f;
+}
+
+// Stage 4C: Specialized T=2 Deduplicated Gate+Up+SwiGLU (Hot Q4 + Cold Hadamard-128 Q2)
 kernel void moe_experts_gate_up_swiglu_t2_fast(
     device const float         *x        [[buffer(0)]], // [2, 2048]
     device const uchar         *exp_pool [[buffer(1)]],
     device float               *h_all    [[buffer(2)]], // [num_unique * 4, 512]
     constant MoeExpertParamsTN &p        [[buffer(3)]],
+    device const float         *x_had    [[buffer(4)]], // [2, 2048] H128-rotated x
     uint3 tgid                           [[threadgroup_position_in_grid]],
     uint sg_id                           [[simdgroup_index_in_threadgroup]],
     uint lane                            [[thread_index_in_simdgroup]]
 ) {
-    const uint u = tgid.y;
+    const uint u = p.u_begin + tgid.y;
+    if (u >= p.u_end) return;
     const uint mask = p.uniq_tok_mask[u];
     const uint row = tgid.x * 4u + sg_id;
     if (row >= 512u) return;
     const bool m0 = (mask & 1u) != 0u;
     const bool m1 = (mask & 2u) != 0u;
+    const bool is_cold = (p.uniq_fmt[u] != 0u);
 
     device const uchar *ebase = exp_pool + ulong(p.uniq_slots[u]) * ulong(p.expert_stride);
-    device const uint2  *gw = reinterpret_cast<device const uint2 *>(ebase + p.gw_off) + ulong(row) * 128u;
-    device const ushort *gs = reinterpret_cast<device const ushort *>(ebase + p.gs_off) + ulong(row) * 32u;
-    device const ushort *gb = reinterpret_cast<device const ushort *>(ebase + p.gb_off) + ulong(row) * 32u;
-    device const uint2  *uw = reinterpret_cast<device const uint2 *>(ebase + p.uw_off) + ulong(row) * 128u;
-    device const ushort *us = reinterpret_cast<device const ushort *>(ebase + p.us_off) + ulong(row) * 32u;
-    device const ushort *ub = reinterpret_cast<device const ushort *>(ebase + p.ub_off) + ulong(row) * 32u;
-
-    device const float4 *x4 = reinterpret_cast<device const float4 *>(x);
+    device const float4 *x4 = reinterpret_cast<device const float4 *>(is_cold ? x_had : x);
     const uint g_off = lane >> 2;
     const uint sub = lane & 3u;
     float2 acc_g = float2(0.0f);
     float2 acc_u = float2(0.0f);
 
-    for (uint g = g_off; g < 32u; g += 8u) {
-        const uint k4 = (g << 4) + (sub << 2);
-        const uint widx = (g << 2) + sub;
+    if (!is_cold) {
+        device const uint2  *gw = reinterpret_cast<device const uint2 *>(ebase + p.gw_off) + ulong(row) * 128u;
+        device const ushort *gs = reinterpret_cast<device const ushort *>(ebase + p.gs_off) + ulong(row) * 32u;
+        device const ushort *gb = reinterpret_cast<device const ushort *>(ebase + p.gb_off) + ulong(row) * 32u;
+        device const uint2  *uw = reinterpret_cast<device const uint2 *>(ebase + p.uw_off) + ulong(row) * 128u;
+        device const ushort *us = reinterpret_cast<device const ushort *>(ebase + p.us_off) + ulong(row) * 32u;
+        device const ushort *ub = reinterpret_cast<device const ushort *>(ebase + p.ub_off) + ulong(row) * 32u;
 
-        uint2 bg = gw[widx];
-        uint2 bu = uw[widx];
-        float gsc = bf16_to_f32(gs[g]), gbi = bf16_to_f32(gb[g]);
-        float usc = bf16_to_f32(us[g]), ubi = bf16_to_f32(ub[g]);
+        for (uint g = g_off; g < 32u; g += 8u) {
+            const uint k4 = (g << 4) + (sub << 2);
+            const uint widx = (g << 2) + sub;
 
-        float4 g0 = float4(float(bg.x & 0xFu), float((bg.x >> 4) & 0xFu), float((bg.x >> 8) & 0xFu), float((bg.x >> 12) & 0xFu));
-        float4 g1 = float4(float((bg.x >> 16) & 0xFu), float((bg.x >> 20) & 0xFu), float((bg.x >> 24) & 0xFu), float((bg.x >> 28) & 0xFu));
-        float4 g2 = float4(float(bg.y & 0xFu), float((bg.y >> 4) & 0xFu), float((bg.y >> 8) & 0xFu), float((bg.y >> 12) & 0xFu));
-        float4 g3 = float4(float((bg.y >> 16) & 0xFu), float((bg.y >> 20) & 0xFu), float((bg.y >> 24) & 0xFu), float((bg.y >> 28) & 0xFu));
+            uint2 bg = gw[widx];
+            uint2 bu = uw[widx];
+            float gsc = bf16_to_f32(gs[g]), gbi = bf16_to_f32(gb[g]);
+            float usc = bf16_to_f32(us[g]), ubi = bf16_to_f32(ub[g]);
 
-        float4 u0 = float4(float(bu.x & 0xFu), float((bu.x >> 4) & 0xFu), float((bu.x >> 8) & 0xFu), float((bu.x >> 12) & 0xFu));
-        float4 u1 = float4(float((bu.x >> 16) & 0xFu), float((bu.x >> 20) & 0xFu), float((bu.x >> 24) & 0xFu), float((bu.x >> 28) & 0xFu));
-        float4 u2 = float4(float(bu.y & 0xFu), float((bu.y >> 4) & 0xFu), float((bu.y >> 8) & 0xFu), float((bu.y >> 12) & 0xFu));
-        float4 u3 = float4(float((bu.y >> 16) & 0xFu), float((bu.y >> 20) & 0xFu), float((bu.y >> 24) & 0xFu), float((bu.y >> 28) & 0xFu));
+            float4 g0 = float4(float(bg.x & 0xFu), float((bg.x >> 4) & 0xFu), float((bg.x >> 8) & 0xFu), float((bg.x >> 12) & 0xFu));
+            float4 g1 = float4(float((bg.x >> 16) & 0xFu), float((bg.x >> 20) & 0xFu), float((bg.x >> 24) & 0xFu), float((bg.x >> 28) & 0xFu));
+            float4 g2 = float4(float(bg.y & 0xFu), float((bg.y >> 4) & 0xFu), float((bg.y >> 8) & 0xFu), float((bg.y >> 12) & 0xFu));
+            float4 g3 = float4(float((bg.y >> 16) & 0xFu), float((bg.y >> 20) & 0xFu), float((bg.y >> 24) & 0xFu), float((bg.y >> 28) & 0xFu));
 
-        if (m0) {
-            float4 a0 = x4[k4], a1 = x4[k4 + 1u], a2 = x4[k4 + 2u], a3 = x4[k4 + 3u];
-            float4 sv = a0 + a1 + a2 + a3;
-            float s = (sv.x + sv.y) + (sv.z + sv.w);
-            acc_g.x = fma(dot(a0, g0) + dot(a1, g1) + dot(a2, g2) + dot(a3, g3), gsc, fma(s, gbi, acc_g.x));
-            acc_u.x = fma(dot(a0, u0) + dot(a1, u1) + dot(a2, u2) + dot(a3, u3), usc, fma(s, ubi, acc_u.x));
+            float4 u0 = float4(float(bu.x & 0xFu), float((bu.x >> 4) & 0xFu), float((bu.x >> 8) & 0xFu), float((bu.x >> 12) & 0xFu));
+            float4 u1 = float4(float((bu.x >> 16) & 0xFu), float((bu.x >> 20) & 0xFu), float((bu.x >> 24) & 0xFu), float((bu.x >> 28) & 0xFu));
+            float4 u2 = float4(float(bu.y & 0xFu), float((bu.y >> 4) & 0xFu), float((bu.y >> 8) & 0xFu), float((bu.y >> 12) & 0xFu));
+            float4 u3 = float4(float((bu.y >> 16) & 0xFu), float((bu.y >> 20) & 0xFu), float((bu.y >> 24) & 0xFu), float((bu.y >> 28) & 0xFu));
+
+            if (m0) {
+                float4 a0 = x4[k4], a1 = x4[k4 + 1u], a2 = x4[k4 + 2u], a3 = x4[k4 + 3u];
+                float4 sv = a0 + a1 + a2 + a3;
+                float s = (sv.x + sv.y) + (sv.z + sv.w);
+                acc_g.x = fma(dot(a0, g0) + dot(a1, g1) + dot(a2, g2) + dot(a3, g3), gsc, fma(s, gbi, acc_g.x));
+                acc_u.x = fma(dot(a0, u0) + dot(a1, u1) + dot(a2, u2) + dot(a3, u3), usc, fma(s, ubi, acc_u.x));
+            }
+            if (m1) {
+                float4 a0 = x4[512u + k4], a1 = x4[512u + k4 + 1u], a2 = x4[512u + k4 + 2u], a3 = x4[512u + k4 + 3u];
+                float4 sv = a0 + a1 + a2 + a3;
+                float s = (sv.x + sv.y) + (sv.z + sv.w);
+                acc_g.y = fma(dot(a0, g0) + dot(a1, g1) + dot(a2, g2) + dot(a3, g3), gsc, fma(s, gbi, acc_g.y));
+                acc_u.y = fma(dot(a0, u0) + dot(a1, u1) + dot(a2, u2) + dot(a3, u3), usc, fma(s, ubi, acc_u.y));
+            }
         }
-        if (m1) {
-            float4 a0 = x4[512u + k4], a1 = x4[512u + k4 + 1u], a2 = x4[512u + k4 + 2u], a3 = x4[512u + k4 + 3u];
-            float4 sv = a0 + a1 + a2 + a3;
-            float s = (sv.x + sv.y) + (sv.z + sv.w);
-            acc_g.y = fma(dot(a0, g0) + dot(a1, g1) + dot(a2, g2) + dot(a3, g3), gsc, fma(s, gbi, acc_g.y));
-            acc_u.y = fma(dot(a0, u0) + dot(a1, u1) + dot(a2, u2) + dot(a3, u3), usc, fma(s, ubi, acc_u.y));
+    } else {
+        device const uint   *gw = reinterpret_cast<device const uint *>(ebase + p.c_gw_off) + ulong(row) * 128u;
+        device const ushort *gs = reinterpret_cast<device const ushort *>(ebase + p.c_gs_off) + ulong(row) * 32u;
+        device const ushort *gb = reinterpret_cast<device const ushort *>(ebase + p.c_gb_off) + ulong(row) * 32u;
+        device const uint   *uw = reinterpret_cast<device const uint *>(ebase + p.c_uw_off) + ulong(row) * 128u;
+        device const ushort *us = reinterpret_cast<device const ushort *>(ebase + p.c_us_off) + ulong(row) * 32u;
+        device const ushort *ub = reinterpret_cast<device const ushort *>(ebase + p.c_ub_off) + ulong(row) * 32u;
+
+        for (uint g = g_off; g < 32u; g += 8u) {
+            const uint k4 = (g << 4) + (sub << 2);
+            const uint widx = (g << 2) + sub;
+
+            float4 g0, g1, g2, g3, u0, u1, u2, u3;
+            unpack_q2_16(gw[widx], g0, g1, g2, g3);
+            unpack_q2_16(uw[widx], u0, u1, u2, u3);
+            float gsc = bf16_to_f32(gs[g]), gbi = bf16_to_f32(gb[g]);
+            float usc = bf16_to_f32(us[g]), ubi = bf16_to_f32(ub[g]);
+
+            if (m0) {
+                float4 a0 = x4[k4], a1 = x4[k4 + 1u], a2 = x4[k4 + 2u], a3 = x4[k4 + 3u];
+                float4 sv = a0 + a1 + a2 + a3;
+                float s = (sv.x + sv.y) + (sv.z + sv.w);
+                acc_g.x = fma(dot(a0, g0) + dot(a1, g1) + dot(a2, g2) + dot(a3, g3), gsc, fma(s, gbi, acc_g.x));
+                acc_u.x = fma(dot(a0, u0) + dot(a1, u1) + dot(a2, u2) + dot(a3, u3), usc, fma(s, ubi, acc_u.x));
+            }
+            if (m1) {
+                float4 a0 = x4[512u + k4], a1 = x4[512u + k4 + 1u], a2 = x4[512u + k4 + 2u], a3 = x4[512u + k4 + 3u];
+                float4 sv = a0 + a1 + a2 + a3;
+                float s = (sv.x + sv.y) + (sv.z + sv.w);
+                acc_g.y = fma(dot(a0, g0) + dot(a1, g1) + dot(a2, g2) + dot(a3, g3), gsc, fma(s, gbi, acc_g.y));
+                acc_u.y = fma(dot(a0, u0) + dot(a1, u1) + dot(a2, u2) + dot(a3, u3), usc, fma(s, ubi, acc_u.y));
+            }
         }
     }
 
@@ -2144,6 +2353,7 @@ kernel void moe_experts_down_accum_t2_fast(
     const uint r0 = (tgid * 4u + sg_id) * 2u;
     const uint r1 = r0 + 1u;
     if (r0 >= 2048u) return;
+    if (p.accum_mode != 0u && p.u_begin >= p.u_end) return;
 
     device const float4 *h4 = reinterpret_cast<device const float4 *>(h_all);
     const uint g = lane >> 2;       // 0..7 -> covers ALL 8 groups of 64 = 512 in ONE pass!
@@ -2154,14 +2364,11 @@ kernel void moe_experts_down_accum_t2_fast(
     float2 tot0 = float2(0.0f);
     float2 tot1 = float2(0.0f);
 
-    for (uint u = 0; u < p.num_unique; ++u) {
+    for (uint u = p.u_begin; u < p.u_end; ++u) {
         const uint mask = p.uniq_tok_mask[u];
         const bool m0 = (mask & 1u) != 0u;
         const bool m1 = (mask & 2u) != 0u;
         device const uchar *ebase = exp_pool + ulong(p.uniq_slots[u]) * ulong(p.expert_stride);
-        device const uint2  *dw = reinterpret_cast<device const uint2 *>(ebase + p.dw_off);
-        device const ushort *ds = reinterpret_cast<device const ushort *>(ebase + p.ds_off);
-        device const ushort *db = reinterpret_cast<device const ushort *>(ebase + p.db_off);
 
         float4 a0, a1, a2, a3, b0, b1, b2, b3;
         float sa = 0.0f, sb = 0.0f;
@@ -2178,111 +2385,163 @@ kernel void moe_experts_down_accum_t2_fast(
         const float w0 = p.uniq_tok_w[u * 4u + 0u];
         const float w1 = p.uniq_tok_w[u * 4u + 1u];
 
-        // Row r0
-        {
-            uint2 bd = dw[ulong(r0) * 32u + widx];
-            float dsc = bf16_to_f32(ds[r0 * 8u + g]);
-            float dbi = bf16_to_f32(db[r0 * 8u + g]);
-            float4 f0 = float4(float(bd.x & 0xFu), float((bd.x >> 4) & 0xFu), float((bd.x >> 8) & 0xFu), float((bd.x >> 12) & 0xFu));
-            float4 f1 = float4(float((bd.x >> 16) & 0xFu), float((bd.x >> 20) & 0xFu), float((bd.x >> 24) & 0xFu), float((bd.x >> 28) & 0xFu));
-            float4 f2 = float4(float(bd.y & 0xFu), float((bd.y >> 4) & 0xFu), float((bd.y >> 8) & 0xFu), float((bd.y >> 12) & 0xFu));
-            float4 f3 = float4(float((bd.y >> 16) & 0xFu), float((bd.y >> 20) & 0xFu), float((bd.y >> 24) & 0xFu), float((bd.y >> 28) & 0xFu));
-            if (m0) tot0.x = fma(fma(dot(a0, f0) + dot(a1, f1) + dot(a2, f2) + dot(a3, f3), dsc, sa * dbi), w0, tot0.x);
-            if (m1) tot0.y = fma(fma(dot(b0, f0) + dot(b1, f1) + dot(b2, f2) + dot(b3, f3), dsc, sb * dbi), w1, tot0.y);
-        }
-        // Row r1
-        {
-            uint2 bd = dw[ulong(r1) * 32u + widx];
-            float dsc = bf16_to_f32(ds[r1 * 8u + g]);
-            float dbi = bf16_to_f32(db[r1 * 8u + g]);
-            float4 f0 = float4(float(bd.x & 0xFu), float((bd.x >> 4) & 0xFu), float((bd.x >> 8) & 0xFu), float((bd.x >> 12) & 0xFu));
-            float4 f1 = float4(float((bd.x >> 16) & 0xFu), float((bd.x >> 20) & 0xFu), float((bd.x >> 24) & 0xFu), float((bd.x >> 28) & 0xFu));
-            float4 f2 = float4(float(bd.y & 0xFu), float((bd.y >> 4) & 0xFu), float((bd.y >> 8) & 0xFu), float((bd.y >> 12) & 0xFu));
-            float4 f3 = float4(float((bd.y >> 16) & 0xFu), float((bd.y >> 20) & 0xFu), float((bd.y >> 24) & 0xFu), float((bd.y >> 28) & 0xFu));
-            if (m0) tot1.x = fma(fma(dot(a0, f0) + dot(a1, f1) + dot(a2, f2) + dot(a3, f3), dsc, sa * dbi), w0, tot1.x);
-            if (m1) tot1.y = fma(fma(dot(b0, f0) + dot(b1, f1) + dot(b2, f2) + dot(b3, f3), dsc, sb * dbi), w1, tot1.y);
+        if (p.uniq_fmt[u] == 0u) {
+            device const uint2  *dw = reinterpret_cast<device const uint2 *>(ebase + p.dw_off);
+            device const ushort *ds = reinterpret_cast<device const ushort *>(ebase + p.ds_off);
+            device const ushort *db = reinterpret_cast<device const ushort *>(ebase + p.db_off);
+            {
+                uint2 bd = dw[ulong(r0) * 32u + widx];
+                float dsc = bf16_to_f32(ds[r0 * 8u + g]);
+                float dbi = bf16_to_f32(db[r0 * 8u + g]);
+                float4 f0 = float4(float(bd.x & 0xFu), float((bd.x >> 4) & 0xFu), float((bd.x >> 8) & 0xFu), float((bd.x >> 12) & 0xFu));
+                float4 f1 = float4(float((bd.x >> 16) & 0xFu), float((bd.x >> 20) & 0xFu), float((bd.x >> 24) & 0xFu), float((bd.x >> 28) & 0xFu));
+                float4 f2 = float4(float(bd.y & 0xFu), float((bd.y >> 4) & 0xFu), float((bd.y >> 8) & 0xFu), float((bd.y >> 12) & 0xFu));
+                float4 f3 = float4(float((bd.y >> 16) & 0xFu), float((bd.y >> 20) & 0xFu), float((bd.y >> 24) & 0xFu), float((bd.y >> 28) & 0xFu));
+                if (m0) tot0.x = fma(fma(dot(a0, f0) + dot(a1, f1) + dot(a2, f2) + dot(a3, f3), dsc, sa * dbi), w0, tot0.x);
+                if (m1) tot0.y = fma(fma(dot(b0, f0) + dot(b1, f1) + dot(b2, f2) + dot(b3, f3), dsc, sb * dbi), w1, tot0.y);
+            }
+            {
+                uint2 bd = dw[ulong(r1) * 32u + widx];
+                float dsc = bf16_to_f32(ds[r1 * 8u + g]);
+                float dbi = bf16_to_f32(db[r1 * 8u + g]);
+                float4 f0 = float4(float(bd.x & 0xFu), float((bd.x >> 4) & 0xFu), float((bd.x >> 8) & 0xFu), float((bd.x >> 12) & 0xFu));
+                float4 f1 = float4(float((bd.x >> 16) & 0xFu), float((bd.x >> 20) & 0xFu), float((bd.x >> 24) & 0xFu), float((bd.x >> 28) & 0xFu));
+                float4 f2 = float4(float(bd.y & 0xFu), float((bd.y >> 4) & 0xFu), float((bd.y >> 8) & 0xFu), float((bd.y >> 12) & 0xFu));
+                float4 f3 = float4(float((bd.y >> 16) & 0xFu), float((bd.y >> 20) & 0xFu), float((bd.y >> 24) & 0xFu), float((bd.y >> 28) & 0xFu));
+                if (m0) tot1.x = fma(fma(dot(a0, f0) + dot(a1, f1) + dot(a2, f2) + dot(a3, f3), dsc, sa * dbi), w0, tot1.x);
+                if (m1) tot1.y = fma(fma(dot(b0, f0) + dot(b1, f1) + dot(b2, f2) + dot(b3, f3), dsc, sb * dbi), w1, tot1.y);
+            }
+        } else {
+            device const ushort *dw = reinterpret_cast<device const ushort *>(ebase + p.c_dw_off);
+            device const ushort *ds = reinterpret_cast<device const ushort *>(ebase + p.c_ds_off);
+            device const ushort *db = reinterpret_cast<device const ushort *>(ebase + p.c_db_off);
+            const uint uoff = g * 12u + sub * 3u;
+            {
+                ulong off0 = ulong(r0) * 96u + uoff;
+                float4 f0, f1, f2, f3;
+                unpack_q3_16(dw[off0], dw[off0 + 1u], dw[off0 + 2u], f0, f1, f2, f3);
+                float dsc = bf16_to_f32(ds[r0 * 8u + g]);
+                float dbi = bf16_to_f32(db[r0 * 8u + g]);
+                if (m0) tot0.x = fma(fma(dot(a0, f0) + dot(a1, f1) + dot(a2, f2) + dot(a3, f3), dsc, sa * dbi), w0, tot0.x);
+                if (m1) tot0.y = fma(fma(dot(b0, f0) + dot(b1, f1) + dot(b2, f2) + dot(b3, f3), dsc, sb * dbi), w1, tot0.y);
+            }
+            {
+                ulong off1 = ulong(r1) * 96u + uoff;
+                float4 f0, f1, f2, f3;
+                unpack_q3_16(dw[off1], dw[off1 + 1u], dw[off1 + 2u], f0, f1, f2, f3);
+                float dsc = bf16_to_f32(ds[r1 * 8u + g]);
+                float dbi = bf16_to_f32(db[r1 * 8u + g]);
+                if (m0) tot1.x = fma(fma(dot(a0, f0) + dot(a1, f1) + dot(a2, f2) + dot(a3, f3), dsc, sa * dbi), w0, tot1.x);
+                if (m1) tot1.y = fma(fma(dot(b0, f0) + dot(b1, f1) + dot(b2, f2) + dot(b3, f3), dsc, sb * dbi), w1, tot1.y);
+            }
         }
     }
 
     tot0 = simd_sum(tot0);
     tot1 = simd_sum(tot1);
     if (lane == 0u) {
-        float sg0 = sigmoid_f(shared_gate[0]);
-        float sg1 = sigmoid_f(shared_gate[1]);
-        branch[0u * 2048u + r0] = fma(shared_y[0u * 2048u + r0], sg0, tot0.x);
-        branch[1u * 2048u + r0] = fma(shared_y[1u * 2048u + r0], sg1, tot0.y);
-        branch[0u * 2048u + r1] = fma(shared_y[0u * 2048u + r1], sg0, tot1.x);
-        branch[1u * 2048u + r1] = fma(shared_y[1u * 2048u + r1], sg1, tot1.y);
+        if (p.accum_mode == 0u) {
+            float sg0 = sigmoid_f(shared_gate[0]);
+            float sg1 = sigmoid_f(shared_gate[1]);
+            branch[0u * 2048u + r0] = fma(shared_y[0u * 2048u + r0], sg0, tot0.x);
+            branch[1u * 2048u + r0] = fma(shared_y[1u * 2048u + r0], sg1, tot0.y);
+            branch[0u * 2048u + r1] = fma(shared_y[0u * 2048u + r1], sg0, tot1.x);
+            branch[1u * 2048u + r1] = fma(shared_y[1u * 2048u + r1], sg1, tot1.y);
+        } else {
+            branch[0u * 2048u + r0] += tot0.x;
+            branch[1u * 2048u + r0] += tot0.y;
+            branch[0u * 2048u + r1] += tot1.x;
+            branch[1u * 2048u + r1] += tot1.y;
+        }
     }
 }
 
-// Zero-barrier L1-direct Unique-Expert Gate+Up+SwiGLU for T in {3, 4}: Grid = (512 / 4, num_unique, 1), TPB = 128
+// Zero-barrier L1-direct Unique-Expert Gate+Up+SwiGLU for T in {3, 4}: Hot Q4 + Cold Hadamard-128 Q2
 kernel void moe_experts_gate_up_swiglu_tn(
     device const float         *x        [[buffer(0)]], // [T, 2048]
     device const uchar         *exp_pool [[buffer(1)]],
     device float               *h_all    [[buffer(2)]], // [num_unique * 4, 512]
     constant MoeExpertParamsTN &p        [[buffer(3)]],
+    device const float         *x_had    [[buffer(4)]], // [T, 2048]
     uint3 tgid                           [[threadgroup_position_in_grid]],
     uint sg_id                           [[simdgroup_index_in_threadgroup]],
     uint lane                            [[thread_index_in_simdgroup]]
 ) {
-    const uint u = tgid.y;
+    const uint u = p.u_begin + tgid.y;
+    if (u >= p.u_end) return;
     const uint mask = p.uniq_tok_mask[u];
     const uint row = tgid.x * 4u + sg_id;
     if (row >= 512u) return;
+    const bool is_cold = (p.uniq_fmt[u] != 0u);
 
     device const uchar *ebase = exp_pool + ulong(p.uniq_slots[u]) * ulong(p.expert_stride);
-    device const ushort *gw2 = reinterpret_cast<device const ushort *>(ebase + p.gw_off) + ulong(row) * 512u;
-    device const ushort *gs  = reinterpret_cast<device const ushort *>(ebase + p.gs_off) + ulong(row) * 32u;
-    device const ushort *gb  = reinterpret_cast<device const ushort *>(ebase + p.gb_off) + ulong(row) * 32u;
-    device const ushort *uw2 = reinterpret_cast<device const ushort *>(ebase + p.uw_off) + ulong(row) * 512u;
-    device const ushort *us  = reinterpret_cast<device const ushort *>(ebase + p.us_off) + ulong(row) * 32u;
-    device const ushort *ub  = reinterpret_cast<device const ushort *>(ebase + p.ub_off) + ulong(row) * 32u;
-
-    device const float4 *x4 = reinterpret_cast<device const float4 *>(x);
-    const uint half_g = lane >> 4;
-    const uint j4 = lane & 15u;
-
+    device const float4 *x4 = reinterpret_cast<device const float4 *>(is_cold ? x_had : x);
+    const uint g_off = lane >> 2;
+    const uint sub = lane & 3u;
     float4 acc_g = float4(0.0f);
     float4 acc_u = float4(0.0f);
 
-    for (uint g2 = 0; g2 < 32u; g2 += 2u) {
-        const uint g = g2 + half_g;
-        const uint idx = g * 16u + j4;
+    if (!is_cold) {
+        device const uint2  *gw = reinterpret_cast<device const uint2 *>(ebase + p.gw_off) + ulong(row) * 128u;
+        device const ushort *gs = reinterpret_cast<device const ushort *>(ebase + p.gs_off) + ulong(row) * 32u;
+        device const ushort *gb = reinterpret_cast<device const ushort *>(ebase + p.gb_off) + ulong(row) * 32u;
+        device const uint2  *uw = reinterpret_cast<device const uint2 *>(ebase + p.uw_off) + ulong(row) * 128u;
+        device const ushort *us = reinterpret_cast<device const ushort *>(ebase + p.us_off) + ulong(row) * 32u;
+        device const ushort *ub = reinterpret_cast<device const ushort *>(ebase + p.ub_off) + ulong(row) * 32u;
 
-        uint bg = uint(gw2[idx]);
-        float4 wgf = float4(float(bg & 0xFu), float((bg >> 4) & 0xFu), float((bg >> 8) & 0xFu), float((bg >> 12) & 0xFu));
-        float gsc = bf16_to_f32(gs[g]);
-        float gbi = bf16_to_f32(gb[g]);
+        for (uint g = g_off; g < 32u; g += 8u) {
+            const uint k4 = (g << 4) + (sub << 2);
+            const uint widx = (g << 2) + sub;
+            uint2 bg = gw[widx], bu = uw[widx];
+            float gsc = bf16_to_f32(gs[g]), gbi = bf16_to_f32(gb[g]);
+            float usc = bf16_to_f32(us[g]), ubi = bf16_to_f32(ub[g]);
+            float4 g0 = float4(float(bg.x & 0xFu), float((bg.x >> 4) & 0xFu), float((bg.x >> 8) & 0xFu), float((bg.x >> 12) & 0xFu));
+            float4 g1 = float4(float((bg.x >> 16) & 0xFu), float((bg.x >> 20) & 0xFu), float((bg.x >> 24) & 0xFu), float((bg.x >> 28) & 0xFu));
+            float4 g2 = float4(float(bg.y & 0xFu), float((bg.y >> 4) & 0xFu), float((bg.y >> 8) & 0xFu), float((bg.y >> 12) & 0xFu));
+            float4 g3 = float4(float((bg.y >> 16) & 0xFu), float((bg.y >> 20) & 0xFu), float((bg.y >> 24) & 0xFu), float((bg.y >> 28) & 0xFu));
+            float4 u0 = float4(float(bu.x & 0xFu), float((bu.x >> 4) & 0xFu), float((bu.x >> 8) & 0xFu), float((bu.x >> 12) & 0xFu));
+            float4 u1 = float4(float((bu.x >> 16) & 0xFu), float((bu.x >> 20) & 0xFu), float((bu.x >> 24) & 0xFu), float((bu.x >> 28) & 0xFu));
+            float4 u2 = float4(float(bu.y & 0xFu), float((bu.y >> 4) & 0xFu), float((bu.y >> 8) & 0xFu), float((bu.y >> 12) & 0xFu));
+            float4 u3 = float4(float((bu.y >> 16) & 0xFu), float((bu.y >> 20) & 0xFu), float((bu.y >> 24) & 0xFu), float((bu.y >> 28) & 0xFu));
 
-        uint bu = uint(uw2[idx]);
-        float4 wuf = float4(float(bu & 0xFu), float((bu >> 4) & 0xFu), float((bu >> 8) & 0xFu), float((bu >> 12) & 0xFu));
-        float usc = bf16_to_f32(us[g]);
-        float ubi = bf16_to_f32(ub[g]);
+            for (uint b = 0u; b < 4u; ++b) {
+                if (mask & (1u << b)) {
+                    uint off = b * 512u + k4;
+                    float4 a0 = x4[off], a1 = x4[off + 1u], a2 = x4[off + 2u], a3 = x4[off + 3u];
+                    float4 sv = a0 + a1 + a2 + a3;
+                    float s = (sv.x + sv.y) + (sv.z + sv.w);
+                    acc_g[b] = fma(dot(a0, g0) + dot(a1, g1) + dot(a2, g2) + dot(a3, g3), gsc, fma(s, gbi, acc_g[b]));
+                    acc_u[b] = fma(dot(a0, u0) + dot(a1, u1) + dot(a2, u2) + dot(a3, u3), usc, fma(s, ubi, acc_u[b]));
+                }
+            }
+        }
+    } else {
+        device const uint   *gw = reinterpret_cast<device const uint *>(ebase + p.c_gw_off) + ulong(row) * 128u;
+        device const ushort *gs = reinterpret_cast<device const ushort *>(ebase + p.c_gs_off) + ulong(row) * 32u;
+        device const ushort *gb = reinterpret_cast<device const ushort *>(ebase + p.c_gb_off) + ulong(row) * 32u;
+        device const uint   *uw = reinterpret_cast<device const uint *>(ebase + p.c_uw_off) + ulong(row) * 128u;
+        device const ushort *us = reinterpret_cast<device const ushort *>(ebase + p.c_us_off) + ulong(row) * 32u;
+        device const ushort *ub = reinterpret_cast<device const ushort *>(ebase + p.c_ub_off) + ulong(row) * 32u;
 
-        if (mask & 1u) {
-            float4 xv = x4[0u * 512u + idx];
-            float s = (xv.x + xv.y) + (xv.z + xv.w);
-            acc_g.x = fma(dot(xv, wgf), gsc, fma(s, gbi, acc_g.x));
-            acc_u.x = fma(dot(xv, wuf), usc, fma(s, ubi, acc_u.x));
-        }
-        if (mask & 2u) {
-            float4 xv = x4[1u * 512u + idx];
-            float s = (xv.x + xv.y) + (xv.z + xv.w);
-            acc_g.y = fma(dot(xv, wgf), gsc, fma(s, gbi, acc_g.y));
-            acc_u.y = fma(dot(xv, wuf), usc, fma(s, ubi, acc_u.y));
-        }
-        if (mask & 4u) {
-            float4 xv = x4[2u * 512u + idx];
-            float s = (xv.x + xv.y) + (xv.z + xv.w);
-            acc_g.z = fma(dot(xv, wgf), gsc, fma(s, gbi, acc_g.z));
-            acc_u.z = fma(dot(xv, wuf), usc, fma(s, ubi, acc_u.z));
-        }
-        if (mask & 8u) {
-            float4 xv = x4[3u * 512u + idx];
-            float s = (xv.x + xv.y) + (xv.z + xv.w);
-            acc_g.w = fma(dot(xv, wgf), gsc, fma(s, gbi, acc_g.w));
-            acc_u.w = fma(dot(xv, wuf), usc, fma(s, ubi, acc_u.w));
+        for (uint g = g_off; g < 32u; g += 8u) {
+            const uint k4 = (g << 4) + (sub << 2);
+            const uint widx = (g << 2) + sub;
+            float4 g0, g1, g2, g3, u0, u1, u2, u3;
+            unpack_q2_16(gw[widx], g0, g1, g2, g3);
+            unpack_q2_16(uw[widx], u0, u1, u2, u3);
+            float gsc = bf16_to_f32(gs[g]), gbi = bf16_to_f32(gb[g]);
+            float usc = bf16_to_f32(us[g]), ubi = bf16_to_f32(ub[g]);
+
+            for (uint b = 0u; b < 4u; ++b) {
+                if (mask & (1u << b)) {
+                    uint off = b * 512u + k4;
+                    float4 a0 = x4[off], a1 = x4[off + 1u], a2 = x4[off + 2u], a3 = x4[off + 3u];
+                    float4 sv = a0 + a1 + a2 + a3;
+                    float s = (sv.x + sv.y) + (sv.z + sv.w);
+                    acc_g[b] = fma(dot(a0, g0) + dot(a1, g1) + dot(a2, g2) + dot(a3, g3), gsc, fma(s, gbi, acc_g[b]));
+                    acc_u[b] = fma(dot(a0, u0) + dot(a1, u1) + dot(a2, u2) + dot(a3, u3), usc, fma(s, ubi, acc_u[b]));
+                }
+            }
         }
     }
 
@@ -2296,7 +2555,7 @@ kernel void moe_experts_gate_up_swiglu_tn(
     }
 }
 
-// Grid = (2048 / 4, 1, 1), TPB = 128 -> reads each unique expert down_proj ONCE across all T tokens!
+// Grid = (2048 / 4, 1, 1), TPB = 128 -> reads each unique expert down_proj ONCE across all T tokens (Hot Q4 + Cold Hadamard-128 Q3)!
 kernel void moe_experts_down_accum_tn(
     device const float         *h_all       [[buffer(0)]], // [num_unique * 4, 512]
     device const uchar         *exp_pool    [[buffer(1)]],
@@ -2310,61 +2569,67 @@ kernel void moe_experts_down_accum_tn(
 ) {
     const uint row = tgid * 4u + sg_id;
     if (row >= 2048u) return;
+    if (p.accum_mode != 0u && p.u_begin >= p.u_end) return;
 
     device const float4 *h4 = reinterpret_cast<device const float4 *>(h_all);
-    const uint half_g = lane >> 4;
-    const uint j4 = lane & 15u;
+    const uint g = lane >> 2;
+    const uint sub = lane & 3u;
+    const uint k4 = (g << 4) + (sub << 2);
+    const uint widx = (g << 2) + sub;
+    const uint uoff = g * 12u + sub * 3u;
     float4 total = float4(0.0f);
 
-    for (uint u = 0; u < p.num_unique; ++u) {
+    for (uint u = p.u_begin; u < p.u_end; ++u) {
         const uint mask = p.uniq_tok_mask[u];
         device const uchar *ebase = exp_pool + ulong(p.uniq_slots[u]) * ulong(p.expert_stride);
-        device const ushort *dw2 = reinterpret_cast<device const ushort *>(ebase + p.dw_off) + ulong(row) * 128u;
-        device const ushort *ds  = reinterpret_cast<device const ushort *>(ebase + p.ds_off) + ulong(row) * 8u;
-        device const ushort *db  = reinterpret_cast<device const ushort *>(ebase + p.db_off) + ulong(row) * 8u;
+        float4 f0, f1, f2, f3;
+        float dsc, dbi;
+        if (p.uniq_fmt[u] == 0u) {
+            device const uint2  *dw = reinterpret_cast<device const uint2 *>(ebase + p.dw_off);
+            device const ushort *ds = reinterpret_cast<device const ushort *>(ebase + p.ds_off);
+            device const ushort *db = reinterpret_cast<device const ushort *>(ebase + p.db_off);
+            uint2 bd = dw[ulong(row) * 32u + widx];
+            f0 = float4(float(bd.x & 0xFu), float((bd.x >> 4) & 0xFu), float((bd.x >> 8) & 0xFu), float((bd.x >> 12) & 0xFu));
+            f1 = float4(float((bd.x >> 16) & 0xFu), float((bd.x >> 20) & 0xFu), float((bd.x >> 24) & 0xFu), float((bd.x >> 28) & 0xFu));
+            f2 = float4(float(bd.y & 0xFu), float((bd.y >> 4) & 0xFu), float((bd.y >> 8) & 0xFu), float((bd.y >> 12) & 0xFu));
+            f3 = float4(float((bd.y >> 16) & 0xFu), float((bd.y >> 20) & 0xFu), float((bd.y >> 24) & 0xFu), float((bd.y >> 28) & 0xFu));
+            dsc = bf16_to_f32(ds[row * 8u + g]);
+            dbi = bf16_to_f32(db[row * 8u + g]);
+        } else {
+            device const ushort *dw = reinterpret_cast<device const ushort *>(ebase + p.c_dw_off);
+            device const ushort *ds = reinterpret_cast<device const ushort *>(ebase + p.c_ds_off);
+            device const ushort *db = reinterpret_cast<device const ushort *>(ebase + p.c_db_off);
+            ulong off = ulong(row) * 96u + uoff;
+            unpack_q3_16(dw[off], dw[off + 1u], dw[off + 2u], f0, f1, f2, f3);
+            dsc = bf16_to_f32(ds[row * 8u + g]);
+            dbi = bf16_to_f32(db[row * 8u + g]);
+        }
 
-        float4 acc_u = float4(0.0f);
-        for (uint g2 = 0; g2 < 8u; g2 += 2u) {
-            const uint g = g2 + half_g;
-            const uint idx16 = g * 16u + j4;
-            uint bd = uint(dw2[idx16]);
-            float4 wdf = float4(float(bd & 0xFu), float((bd >> 4) & 0xFu), float((bd >> 8) & 0xFu), float((bd >> 12) & 0xFu));
-            float dsc = bf16_to_f32(ds[g]);
-            float dbi = bf16_to_f32(db[g]);
-
-            if (mask & 1u) {
-                float4 hv = h4[(u * 4u + 0u) * 128u + idx16];
-                float hs = (hv.x + hv.y) + (hv.z + hv.w);
-                acc_u.x = fma(dot(hv, wdf), dsc, fma(hs, dbi, acc_u.x));
-            }
-            if (mask & 2u) {
-                float4 hv = h4[(u * 4u + 1u) * 128u + idx16];
-                float hs = (hv.x + hv.y) + (hv.z + hv.w);
-                acc_u.y = fma(dot(hv, wdf), dsc, fma(hs, dbi, acc_u.y));
-            }
-            if (mask & 4u) {
-                float4 hv = h4[(u * 4u + 2u) * 128u + idx16];
-                float hs = (hv.x + hv.y) + (hv.z + hv.w);
-                acc_u.z = fma(dot(hv, wdf), dsc, fma(hs, dbi, acc_u.z));
-            }
-            if (mask & 8u) {
-                float4 hv = h4[(u * 4u + 3u) * 128u + idx16];
-                float hs = (hv.x + hv.y) + (hv.z + hv.w);
-                acc_u.w = fma(dot(hv, wdf), dsc, fma(hs, dbi, acc_u.w));
+        for (uint b = 0u; b < 4u; ++b) {
+            if (mask & (1u << b)) {
+                uint hb = (u * 4u + b) * 128u + k4;
+                float4 a0 = h4[hb], a1 = h4[hb + 1u], a2 = h4[hb + 2u], a3 = h4[hb + 3u];
+                float4 sv = a0 + a1 + a2 + a3;
+                float hs = (sv.x + sv.y) + (sv.z + sv.w);
+                float acc = fma(dot(a0, f0) + dot(a1, f1) + dot(a2, f2) + dot(a3, f3), dsc, hs * dbi);
+                total[b] = fma(acc, p.uniq_tok_w[u * 4u + b], total[b]);
             }
         }
-        if (mask & 1u) total.x = fma(acc_u.x, p.uniq_tok_w[u * 4u + 0u], total.x);
-        if (mask & 2u) total.y = fma(acc_u.y, p.uniq_tok_w[u * 4u + 1u], total.y);
-        if (mask & 4u) total.z = fma(acc_u.z, p.uniq_tok_w[u * 4u + 2u], total.z);
-        if (mask & 8u) total.w = fma(acc_u.w, p.uniq_tok_w[u * 4u + 3u], total.w);
     }
 
     total = simd_sum(total);
     if (lane == 0) {
-        branch[0u * 2048u + row] = fma(shared_y[0u * 2048u + row], sigmoid_f(shared_gate[0]), total.x);
-        if (p.T > 1u) branch[1u * 2048u + row] = fma(shared_y[1u * 2048u + row], sigmoid_f(shared_gate[1]), total.y);
-        if (p.T > 2u) branch[2u * 2048u + row] = fma(shared_y[2u * 2048u + row], sigmoid_f(shared_gate[2]), total.z);
-        if (p.T > 3u) branch[3u * 2048u + row] = fma(shared_y[3u * 2048u + row], sigmoid_f(shared_gate[3]), total.w);
+        if (p.accum_mode == 0u) {
+            branch[0u * 2048u + row] = fma(shared_y[0u * 2048u + row], sigmoid_f(shared_gate[0]), total.x);
+            if (p.T > 1u) branch[1u * 2048u + row] = fma(shared_y[1u * 2048u + row], sigmoid_f(shared_gate[1]), total.y);
+            if (p.T > 2u) branch[2u * 2048u + row] = fma(shared_y[2u * 2048u + row], sigmoid_f(shared_gate[2]), total.z);
+            if (p.T > 3u) branch[3u * 2048u + row] = fma(shared_y[3u * 2048u + row], sigmoid_f(shared_gate[3]), total.w);
+        } else {
+            branch[0u * 2048u + row] += total.x;
+            if (p.T > 1u) branch[1u * 2048u + row] += total.y;
+            if (p.T > 2u) branch[2u * 2048u + row] += total.z;
+            if (p.T > 3u) branch[3u * 2048u + row] += total.w;
+        }
     }
 }
 

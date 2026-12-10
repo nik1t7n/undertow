@@ -87,10 +87,11 @@ struct LocalModel: Identifiable, Codable, Equatable {
 struct EngineSettings: Codable, Equatable {
     var autoTune: Bool = true          // OnlineTuner 2*SE (max_drafts=0, prefetch_k=-1)
     var mtpEnabled: Bool = true
+    var turboTailSkip: Bool = false    // Opt-in Turbo: skip missed rank >= 6 tail experts on decode (renorm=0)
     var manualDrafts: Int = 1          // 1..3 when autoTune == false
     var manualPrefetchK: Int = 8       // 0..12 when autoTune == false
     var governorEnabled: Bool = true   // UNDERTOW_RAM_GOVERNOR=1
-    var cacheCapSlots: Int = 768       // ~2.8 GiB total on Lite resident bundle
+    var cacheCapSlots: Int = 768       // ~2.8 GiB total on Lite/Turbo resident bundle
     var maxSeq: Int = 4096             // KV context limit
     var maxNewTokens: Int = 1024
     var memoryEnabled: Bool = true
@@ -98,6 +99,26 @@ struct EngineSettings: Codable, Equatable {
     var systemPrompt: String = ""
     var theme: AppTheme = .system
     var selectedModelPath: String = ""
+
+    init() {}
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        autoTune = try c.decodeIfPresent(Bool.self, forKey: .autoTune) ?? true
+        mtpEnabled = try c.decodeIfPresent(Bool.self, forKey: .mtpEnabled) ?? true
+        turboTailSkip = try c.decodeIfPresent(Bool.self, forKey: .turboTailSkip) ?? false
+        manualDrafts = try c.decodeIfPresent(Int.self, forKey: .manualDrafts) ?? 1
+        manualPrefetchK = try c.decodeIfPresent(Int.self, forKey: .manualPrefetchK) ?? 8
+        governorEnabled = try c.decodeIfPresent(Bool.self, forKey: .governorEnabled) ?? true
+        cacheCapSlots = try c.decodeIfPresent(Int.self, forKey: .cacheCapSlots) ?? 768
+        maxSeq = try c.decodeIfPresent(Int.self, forKey: .maxSeq) ?? 4096
+        maxNewTokens = try c.decodeIfPresent(Int.self, forKey: .maxNewTokens) ?? 1024
+        memoryEnabled = try c.decodeIfPresent(Bool.self, forKey: .memoryEnabled) ?? true
+        reasoningEnabled = try c.decodeIfPresent(Bool.self, forKey: .reasoningEnabled) ?? false
+        systemPrompt = try c.decodeIfPresent(String.self, forKey: .systemPrompt) ?? ""
+        theme = try c.decodeIfPresent(AppTheme.self, forKey: .theme) ?? .system
+        selectedModelPath = try c.decodeIfPresent(String.self, forKey: .selectedModelPath) ?? ""
+    }
 }
 
 enum InspectorTab: String, CaseIterable {
@@ -168,6 +189,7 @@ enum PersistenceStore {
         let hasMtp = tensors?.keys.contains(where: { $0.hasPrefix("mtp.") }) ?? false
 
         let hasCompression = (json["resident_compression"] as? [String: Any]) != nil
+        let hasColdExperts = (expMeta?["index_file"] as? String) != nil
 
         // Friendly model display name from folder
         let prettyName: String = {
@@ -178,6 +200,8 @@ enum PersistenceStore {
             let lower = base.lowercased()
             if lower == "qwen4-35b-a3b" { return "Qwen4 35B-A3B" }
             if lower == "qwen4-35b-a3b-lite" { return "Qwen4 35B-A3B Lite" }
+            if lower == "qwen4-35b-a3b-turbo" { return "Qwen4 35B-A3B Turbo" }
+            if hasColdExperts && !lower.contains("turbo") { return "\(base) Turbo" }
             return hasCompression && !lower.contains("lite") ? "\(base) Lite" : base
         }()
 
@@ -220,7 +244,7 @@ enum PersistenceStore {
             if abs($0.residentGiB - $1.residentGiB) > 0.1 {
                 return $0.residentGiB < $1.residentGiB
             }
-            return $0.diskGiB > $1.diskGiB
+            return $0.diskGiB < $1.diskGiB
         }
         return found
     }

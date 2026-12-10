@@ -57,6 +57,8 @@ int utow_load(UtowEngineHandle* h,
 
 void utow_reset(UtowEngineHandle* h);
 void utow_set_prefetch_k(UtowEngineHandle* h, int k);
+void utow_set_tail_skip_rank(UtowEngineHandle* h, int rank);
+void utow_save_expert_profile(UtowEngineHandle* h);
 
 int32_t utow_step(UtowEngineHandle* h,
                   int32_t token_id,

@@ -378,6 +378,28 @@ struct InspectorView: View {
                     .labelsHidden()
                     .controlSize(.small)
                 }
+
+                Rectangle().fill(pal.hairline).frame(height: 0.5)
+
+                HStack {
+                    HStack(spacing: 5) {
+                        Text("Turbo Tail Skip")
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundStyle(pal.textPrimary)
+                        InfoTip(
+                            title: "Turbo Tail Skip (Decode-Only)",
+                            explanation: "Skips SSD reads for missed low-rank tail experts (ranks 7 and 8) during decode without renormalizing weights. Boosts speed ~20-25% with minimal KL impact; turn off for 100% exact routing."
+                        )
+                    }
+                    Spacer()
+                    Toggle("", isOn: Binding(
+                        get: { vm.settings.turboTailSkip },
+                        set: { vm.settings.turboTailSkip = $0; vm.saveSettings() }
+                    ))
+                    .toggleStyle(.switch)
+                    .labelsHidden()
+                    .controlSize(.small)
+                }
             }
 
             // Memory Governor Card

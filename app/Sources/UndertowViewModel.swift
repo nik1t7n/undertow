@@ -219,7 +219,9 @@ final class UndertowViewModel: ObservableObject {
     func applyLiveTuningKnobs() {
         guard let eb = engineBox else { return }
         let prefK: Int32 = settings.autoTune ? -1 : Int32(settings.manualPrefetchK)
+        let tailSkipRank: Int32 = settings.turboTailSkip ? 6 : 8
         utow_set_prefetch_k(eb.ptr, prefK)
+        utow_set_tail_skip_rank(eb.ptr, tailSkipRank)
     }
 
     private func metalShaderPath() -> String? {
@@ -255,6 +257,7 @@ final class UndertowViewModel: ObservableObject {
             maxSeq: settings.maxSeq
         )
         let prefK: Int32 = settings.autoTune ? -1 : Int32(settings.manualPrefetchK)
+        let tailSkipRank: Int32 = settings.turboTailSkip ? 6 : 8
 
         isLoadingModel = true
         loadError = nil
@@ -304,6 +307,7 @@ final class UndertowViewModel: ObservableObject {
             }
 
             utow_set_prefetch_k(eb.ptr, prefK)
+            utow_set_tail_skip_rank(eb.ptr, tailSkipRank)
             var st = UtowEngineState()
             utow_get_state(eb.ptr, &st)
             let dt = CFAbsoluteTimeGetCurrent() - t0
@@ -531,6 +535,7 @@ final class UndertowViewModel: ObservableObject {
         let useMtp = settings.mtpEnabled && (loadedSig?.mtpEnabled ?? false)
         let maxDrafts: Int32 = settings.autoTune ? 0 : Int32(settings.manualDrafts)
         let prefK: Int32 = settings.autoTune ? -1 : Int32(settings.manualPrefetchK)
+        let tailSkipRank: Int32 = settings.turboTailSkip ? 6 : 8
         let maxNew = settings.maxNewTokens
 
         isGenerating = true
@@ -538,6 +543,7 @@ final class UndertowViewModel: ObservableObject {
 
         runTask = Task.detached(priority: .userInitiated) {
             utow_set_prefetch_k(eb.ptr, prefK)
+            utow_set_tail_skip_rank(eb.ptr, tailSkipRank)
 
             // Build prompt token IDs
             var promptIds: [Int32] = []
@@ -746,6 +752,7 @@ final class UndertowViewModel: ObservableObject {
             utow_get_state(eb.ptr, &finalEngSt)
             let savedPending: Int32 = isStop(curTok) ? 248046 : curTok
 
+            utow_save_expert_profile(eb.ptr)
             await MainActor.run {
                 self.applyEngineState(finalEngSt)
                 self.updateAssistantMessage(threadId: threadId, msgId: assistantId, text: finalAns, thinking: finalTh, stats: finalStats)

@@ -82,6 +82,14 @@ void utow_set_prefetch_k(UtowEngineHandle* h, int k) {
     if (h) h->engine.set_prefetch_k(k);
 }
 
+void utow_set_tail_skip_rank(UtowEngineHandle* h, int rank) {
+    if (h) h->engine.set_tail_skip_rank(rank);
+}
+
+void utow_save_expert_profile(UtowEngineHandle* h) {
+    if (h) h->engine.save_expert_profile();
+}
+
 int32_t utow_step(UtowEngineHandle* h,
                   int32_t token_id,
                   int compute_logits,

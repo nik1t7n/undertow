@@ -55,10 +55,14 @@ struct QMVParams {
 struct MoeExpertParams {
     uint32_t slots[8];
     float weights[8];
+    uint32_t fmt[8];
     uint32_t expert_stride;
     uint32_t gw_off, gs_off, gb_off;
     uint32_t uw_off, us_off, ub_off;
     uint32_t dw_off, ds_off, db_off;
+    uint32_t c_gw_off, c_gs_off, c_gb_off;
+    uint32_t c_uw_off, c_us_off, c_ub_off;
+    uint32_t c_dw_off, c_ds_off, c_db_off;
 };
 
 struct MoeExpertParamsTN {
@@ -67,10 +71,23 @@ struct MoeExpertParamsTN {
     uint32_t uniq_slots[32];
     uint32_t uniq_tok_mask[32];
     float uniq_tok_w[128];
+    uint32_t uniq_fmt[32];
     uint32_t expert_stride;
     uint32_t gw_off, gs_off, gb_off;
     uint32_t uw_off, us_off, ub_off;
     uint32_t dw_off, ds_off, db_off;
+    uint32_t c_gw_off, c_gs_off, c_gb_off;
+    uint32_t c_uw_off, c_us_off, c_ub_off;
+    uint32_t c_dw_off, c_ds_off, c_db_off;
+    uint32_t u_begin;
+    uint32_t u_end;
+    uint32_t accum_mode;
+};
+
+struct ExpertIndexEntry {
+    uint64_t offset;
+    uint32_t nbytes;
+    uint32_t fmt;
 };
 
 struct NormParams {
@@ -331,12 +348,16 @@ struct Engine::Impl {
     // ready_event before the routed experts; the CPU (or the miss IO) signals ready_event after resolving slots.
     // Command buffers are encoded one layer ahead, so the GPU never idles while the CPU encodes.
     id<MTLSharedEvent> router_event = nil;
+    id<MTLSharedEvent> hits_event = nil;
     id<MTLSharedEvent> ready_event = nil;
     uint64_t route_seq = 0;
     static constexpr size_t kRouteStride = 1024;  // per-layer MoE params slot (constant-buffer offsets: 256-aligned)
-    id<MTLBuffer> b_route_params = nil;           // (kLayers + 1) x kRouteStride
-    id<MTLBuffer> b_route_indirect = nil;         // (kLayers + 1) x 16 B threadgroup counts for the gate/up dispatch
+    id<MTLBuffer> b_route_params = nil;           // (kLayers + 1) * 2 x kRouteStride (phase 0 hits + phase 1 misses)
+    id<MTLBuffer> b_route_indirect = nil;         // (kLayers + 1) * 2 x 16 B threadgroup counts for gate/up dispatch
     bool pipelined = true;                        // UNDERTOW_SYNC=1 selects the synchronous per-layer path
+    bool split_moe = true;                        // UNDERTOW_NO_SPLIT_MOE=1 disables Phase 0/1 Hit+Miss overlap
+    int tail_skip_rank = kTopK;                   // 8 = off (exact); 6 or 7 = Turbo skip missed tail experts (renorm=0)
+    bool allow_draft_zero = true;                 // UNDERTOW_NO_SPEC_GOV=1 locks drafts >= 1
     std::atomic<uint64_t> io_lat_us{0};           // miss-IO latency (issue -> completion), overlaps GPU work
     int prefetch_mode = 0; // 0=chained waitForEvent (measured fastest: 29.09 tok/s on Studio!)
     float prefetch_tau = 0.0f;
@@ -359,6 +380,9 @@ struct Engine::Impl {
     id<MTLComputePipelineState> p_moe_down_t2_fast = nil;
     id<MTLComputePipelineState> p_moe_gu_tn = nil;
     id<MTLComputePipelineState> p_moe_down_tn = nil;
+    id<MTLComputePipelineState> p_had128 = nil;
+    id<MTLComputePipelineState> p_had128_h_t1 = nil;
+    id<MTLComputePipelineState> p_had128_h_tn = nil;
     id<MTLComputePipelineState> p_rms_grouped = nil;
     id<MTLComputePipelineState> p_silu_scale = nil;
     id<MTLComputePipelineState> p_hc_mix = nil;
@@ -393,6 +417,28 @@ struct Engine::Impl {
     uint64_t expert_bytes = 0, experts_total_slots = 1;
     int expert_num = kExperts;
     ExpertField ef[9];
+    ExpertField cf[9]; // Cold Hadamard-128 Q2/Q3 layout offsets (fmt==1)
+    bool has_expert_index = false;
+    std::vector<ExpertIndexEntry> expert_index;
+
+    uint32_t expert_fmt(uint64_t file_slot) const {
+        if (has_expert_index && file_slot < expert_index.size()) return expert_index[file_slot].fmt;
+        return 0u;
+    }
+
+    void load_expert_io(id<MTLIOCommandBuffer> iocb, uint32_t dst_slot, uint64_t file_slot) const {
+        uint64_t src_off = file_slot * expert_bytes;
+        uint64_t len = expert_bytes;
+        if (has_expert_index && file_slot < expert_index.size()) {
+            src_off = expert_index[file_slot].offset;
+            len = expert_index[file_slot].nbytes;
+        }
+        [iocb loadBuffer:b_exp_pool
+                  offset:size_t(dst_slot) * expert_bytes
+                    size:len
+            sourceHandle:experts_handle
+      sourceHandleOffset:src_off];
+    }
 
     // Scan-Resistant Frequency-Admitted Zero-Copy Expert Cache
     // Slots [0 .. cache_slots-1]: persistent hot cache
@@ -408,14 +454,18 @@ struct Engine::Impl {
     int cur_prefk() const { return prefetch_k >= 0 ? std::min(prefetch_k, int(kPrefMax)) : tuner.value(knob_prefk); }
     void ensure_knobs(bool auto_drafts) {
         if (prefetch_k < 0 && knob_prefk < 0) knob_prefk = tuner.add(1, kPrefMax, kTopK);
-        if (auto_drafts && mtp.enabled && knob_drafts < 0) knob_drafts = tuner.add(1, 3, 1);
+        if (auto_drafts && mtp.enabled && knob_drafts < 0) knob_drafts = tuner.add(allow_draft_zero ? 0 : 1, 3, 1);
     }
     id<MTLBuffer> b_exp_pool = nil;
     std::vector<int32_t> slot_key;
     std::array<int16_t, kTotalLayerSlots * kExperts> key_to_slot;
     std::array<uint16_t, kTotalLayerSlots * kExperts> key_freq;
+    std::array<uint32_t, kTotalLayerSlots * kExperts> session_freq;
     std::array<uint32_t, kTotalLayerSlots * kExperts> key_last_tok;
     uint32_t total_steps_seen = 0;
+    std::string profile_path;
+    int warm_loaded_slots = 0;
+    double warm_load_ms = 0.0;
     // Stage 1 cache policy. A decode step touches its working set of distinct (layer, expert) pairs in cyclic
     // order: kLayers*kTopK = 320 at T=1, ~700 with MTP verifying 4 tokens. Below the working set any recency policy
     // thrashes to 0% (Belady), so the pool must be frequency-admitted (LFU, the iPhone regime). At or above it
@@ -526,6 +576,7 @@ struct Engine::Impl {
     id<MTLBuffer> b_mix_up = nil;     // [4, 8192]
     id<MTLBuffer> b_inj = nil;        // [4, 4]
     id<MTLBuffer> b_mixed = nil;      // [4, 2048]
+    id<MTLBuffer> b_mixed_had = nil;  // [4, 2048] H128-rotated b_mixed for cold experts
     id<MTLBuffer> b_branch = nil;     // [4, 2048]
     id<MTLBuffer> b_ple_emb = nil;    // [4, 2048]
     id<MTLBuffer> b_ple_k = nil;      // [4, 8192]
@@ -569,8 +620,107 @@ struct Engine::Impl {
     id<MTLBuffer> b_saved_hyper = nil;// [4, 8192]
 
     ~Impl() {
+        save_expert_profile();
         if (embed_fd >= 0) close(embed_fd);
         if (ple_fd >= 0) close(ple_fd);
+    }
+
+    struct ProfileHeader {
+        uint32_t magic;
+        uint32_t num_keys;
+        uint32_t sessions;
+        uint32_t reserved;
+    };
+    static constexpr uint32_t kProfileMagic = 0x55545031u; // "UTP1"
+
+    void save_expert_profile() {
+        if (profile_path.empty() || total_steps_seen < 8 || getenv("UNDERTOW_NO_PROFILE_SAVE")) return;
+        constexpr uint32_t kNumKeys = kTotalLayerSlots * kExperts;
+        std::vector<float> scores(kNumKeys, 0.0f);
+        uint32_t sessions = 0;
+        if (FILE* fp = fopen(profile_path.c_str(), "rb")) {
+            ProfileHeader hdr{};
+            if (fread(&hdr, sizeof(hdr), 1, fp) == 1 && hdr.magic == kProfileMagic && hdr.num_keys == kNumKeys) {
+                if (fread(scores.data(), sizeof(float), kNumKeys, fp) == kNumKeys) {
+                    sessions = hdr.sessions;
+                }
+            }
+            fclose(fp);
+        }
+        bool any = false;
+        for (uint32_t k = 0; k < kNumKeys; ++k) {
+            if (session_freq[k] > 0) any = true;
+            scores[k] = scores[k] * 0.75f + float(session_freq[k]);
+        }
+        if (!any) return;
+        std::string tmp = profile_path + ".tmp";
+        if (FILE* fp = fopen(tmp.c_str(), "wb")) {
+            ProfileHeader hdr{kProfileMagic, kNumKeys, sessions + 1, 0};
+            bool ok = (fwrite(&hdr, sizeof(hdr), 1, fp) == 1) &&
+                      (fwrite(scores.data(), sizeof(float), kNumKeys, fp) == kNumKeys);
+            fclose(fp);
+            if (ok) rename(tmp.c_str(), profile_path.c_str());
+            else remove(tmp.c_str());
+        }
+        session_freq.fill(0);
+    }
+
+    void warm_start_from_profile() {
+        warm_loaded_slots = 0;
+        warm_load_ms = 0.0;
+        if (profile_path.empty() || active_slots <= 0 || !experts_handle || !io_queue || getenv("UNDERTOW_NO_WARMSTART")) return;
+        constexpr uint32_t kNumKeys = kTotalLayerSlots * kExperts;
+        std::vector<float> scores(kNumKeys, 0.0f);
+        FILE* fp = fopen(profile_path.c_str(), "rb");
+        if (!fp) return;
+        ProfileHeader hdr{};
+        bool ok = (fread(&hdr, sizeof(hdr), 1, fp) == 1 && hdr.magic == kProfileMagic && hdr.num_keys == kNumKeys &&
+                   fread(scores.data(), sizeof(float), kNumKeys, fp) == kNumKeys);
+        fclose(fp);
+        if (!ok) return;
+
+        std::vector<std::pair<float, int32_t>> ranked;
+        ranked.reserve(kNumKeys);
+        uint64_t limit = std::min<uint64_t>(kNumKeys, experts_total_slots);
+        for (uint64_t k = 0; k < limit; ++k) {
+            if (scores[k] > 0.0f) ranked.emplace_back(scores[k], int32_t(k));
+        }
+        if (ranked.empty()) return;
+        int n = std::min<int>(active_slots, int(ranked.size()));
+        std::partial_sort(ranked.begin(), ranked.begin() + n, ranked.end(),
+                          [](const auto& a, const auto& b) { return a.first > b.first; });
+
+        double t0 = now_ms();
+        // Batch async NVMe reads via MTLIOCommandQueue in 64-expert chunks
+        constexpr int kChunk = 64;
+        std::vector<id<MTLIOCommandBuffer>> pending;
+        pending.reserve((n + kChunk - 1) / kChunk);
+        for (int start = 0; start < n; start += kChunk) {
+            int end = std::min(n, start + kChunk);
+            id<MTLIOCommandBuffer> iocb = [io_queue commandBuffer];
+            for (int s = start; s < end; ++s) {
+                uint64_t key = uint64_t(ranked[s].second);
+                load_expert_io(iocb, uint32_t(s), key);
+            }
+            [iocb commit];
+            pending.push_back(iocb);
+        }
+        for (id<MTLIOCommandBuffer> iocb : pending) {
+            [iocb waitUntilCompleted];
+        }
+
+        // Populate metadata: hottest experts get highest LRU stamp and gentle LFU prior [1..8]
+        float max_s = ranked[0].first;
+        for (int s = n - 1; s >= 0; --s) {
+            int32_t key = ranked[s].second;
+            slot_key[s] = key;
+            key_to_slot[key] = int16_t(s);
+            slot_stamp[s] = ++access_clock;
+            float norm = (max_s > 0.0f) ? (ranked[s].first / max_s) : 0.0f;
+            key_freq[key] = uint16_t(1 + int(norm * 7.0f));
+        }
+        warm_loaded_slots = n;
+        warm_load_ms = now_ms() - t0;
     }
 
     TensorLoc must_loc(const std::string& name) {
@@ -917,7 +1067,10 @@ struct Engine::Impl {
                                  int double_buf_bank = -1,
                                  PrefetchState* pref = nullptr,
                                  int* out_pref_hits = nullptr,
-                                 bool* out_need_wait_pref = nullptr) {
+                                 bool* out_need_wait_pref = nullptr,
+                                 int* out_ready_count = nullptr,
+                                 float* mut_req_w = nullptr,
+                                 bool allow_tail_skip = false) {
         if (out_pref_hits) *out_pref_hits = 0;
         // undertow stage0: routing trace hook (env UNDERTOW_TRACE=path). Record: u8 layer, u8 T, T*8 u8 ids, T*8 f32 weights.
         static FILE* sw_trace = []() -> FILE* { const char* p = getenv("UNDERTOW_TRACE"); return p ? fopen(p, "wb") : nullptr; }();
@@ -931,6 +1084,7 @@ struct Engine::Impl {
         const int n_req = T * kTopK;
         int uniq_exp[32];
         int req_to_uniq[32];
+        int uniq_min_rank[32];
         uint32_t uniq_mask[32] = {};
         float uniq_w[128] = {};
         unique_count = 0;
@@ -945,8 +1099,12 @@ struct Engine::Impl {
                 }
                 if (found < 0) {
                     found = unique_count;
-                    uniq_exp[unique_count++] = e;
+                    uniq_exp[unique_count] = e;
+                    uniq_min_rank[unique_count] = k;
+                    unique_count++;
                     step_ws++;
+                } else if (k < uniq_min_rank[found]) {
+                    uniq_min_rank[found] = k;
                 }
                 req_to_uniq[i] = found;
                 uniq_mask[found] |= (1u << b);
@@ -959,15 +1117,19 @@ struct Engine::Impl {
             int key = layer_slot * kExperts + uniq_exp[u];
             keys[u] = key;
             if (key_freq[key] < 65000) key_freq[key] += 1;
+            session_freq[key] += 1;
             key_last_tok[key] = total_steps_seen;
         }
 
         uint32_t uniq_slots[32] = {};
         bool pinned_u[32] = {};
+        bool ready_now[32] = {};
+        bool skipped_u[32] = {};
         bool pref_used[16] = {};
         hit_count = 0;
         int pref_hits = 0;
         bool has_pref = (pref != nullptr && pref->layer == layer_slot && pref->count > 0);
+        bool pref_done = (!has_pref || pref->event_val == 0 || pref_event.signaledValue >= pref->event_val);
 
         for (int u = 0; u < unique_count; ++u) {
             int16_t s = key_to_slot[keys[u]];
@@ -981,11 +1143,16 @@ struct Engine::Impl {
                         if (pref->slots[j] == uint32_t(s)) { pending = true; pref_used[j] = true; break; }
                     }
                 }
-                if (pending) {  // prefetched straight into the cache; its DMA may still be in flight
+                if (pending) {  // prefetched straight into the cache; check if DMA already finished!
                     pref_hits++;
-                    if (out_need_wait_pref) *out_need_wait_pref = true;
+                    if (pref_done) {
+                        ready_now[u] = true;
+                    } else if (out_need_wait_pref) {
+                        *out_need_wait_pref = true;
+                    }
                 } else {
                     hit_count++;
+                    ready_now[u] = true;
                 }
             } else if (has_pref) {
                 for (int j = 0; j < pref->count; ++j) {
@@ -994,13 +1161,28 @@ struct Engine::Impl {
                         pinned_u[u] = true;
                         pref_used[j] = true;
                         pref_hits++;
-                        if (out_need_wait_pref) *out_need_wait_pref = true;
+                        if (pref_done) {
+                            ready_now[u] = true;
+                        } else if (out_need_wait_pref) {
+                            *out_need_wait_pref = true;
+                        }
                         break;
                     }
                 }
             }
         }
         if (out_pref_hits) *out_pref_hits = pref_hits;
+
+        // Opt-in Turbo Mode (route-tail-skip-missed-experts, renorm=0):
+        // Decode-only (never corrupt KV/GDN during prefill!), never skip MTP, never skip hits/prefetches, never skip ranks 0..3.
+        if (allow_tail_skip && layer_slot < kLayers && tail_skip_rank < kTopK) {
+            int min_keep = std::max(4, tail_skip_rank);
+            for (int u = 0; u < unique_count; ++u) {
+                if (!pinned_u[u] && uniq_min_rank[u] >= min_keep) {
+                    skipped_u[u] = true;
+                }
+            }
+        }
 
         // Build safe staging slot list for transient misses
         int bank_base = (double_buf_bank >= 0) ? (cache_slots + double_buf_bank * 16) : cache_slots;
@@ -1012,15 +1194,16 @@ struct Engine::Impl {
             stage_pool[stage_n++] = bank_base + i;
         }
 
-        // Count how many unpinned experts remain (worst-case staging need)
+        // Count how many unpinned non-skipped experts remain (worst-case staging need)
         int unpinned = 0;
-        for (int u = 0; u < unique_count; ++u) if (!pinned_u[u]) unpinned++;
+        for (int u = 0; u < unique_count; ++u) if (!pinned_u[u] && !skipped_u[u]) unpinned++;
         if (has_pref && unpinned > stage_n) {
             // Rare case: wait for pref->iocb so we can safely recycle wasted prefetch slots in this bank!
             if (pref->iocb != nil) {
                 [pref->iocb waitUntilCompleted];
                 pref->iocb = nil;
                 if (out_need_wait_pref) *out_need_wait_pref = false;
+                for (int u = 0; u < unique_count; ++u) if (pinned_u[u]) ready_now[u] = true;
             }
             for (int j = 0; j < pref->count; ++j) {
                 // only staging-bank slots may be recycled; a prefetch admitted to the cache keeps its slot
@@ -1031,7 +1214,7 @@ struct Engine::Impl {
         miss_count = 0;
         int stage_cursor = 0;
         for (int u = 0; u < unique_count; ++u) {
-            if (pinned_u[u]) continue;
+            if (pinned_u[u] || skipped_u[u]) continue;
             int key = keys[u];
             int chosen = -1;
 
@@ -1039,7 +1222,7 @@ struct Engine::Impl {
                 uint32_t busy[48];
                 int n_busy = 0;
                 for (int j = 0; j < unique_count; ++j)
-                    if (pinned_u[j] || j < u) busy[n_busy++] = uniq_slots[j];
+                    if (!skipped_u[j] && (pinned_u[j] || j < u)) busy[n_busy++] = uniq_slots[j];
                 if (has_pref) for (int j = 0; j < pref->count; ++j) busy[n_busy++] = pref->slots[j];  // DMA may be in flight
                 chosen = admit_to_cache(key, busy, n_busy);
             }
@@ -1053,24 +1236,49 @@ struct Engine::Impl {
         }
 
         if (out_slots) {
+            uint32_t fallback_slot = uniq_slots[0];
             for (int i = 0; i < n_req; ++i) {
-                out_slots[i] = uniq_slots[req_to_uniq[i]];
+                int u = req_to_uniq[i];
+                if (skipped_u[u]) {
+                    out_slots[i] = fallback_slot;
+                    if (mut_req_w) mut_req_w[i] = 0.0f;
+                } else {
+                    out_slots[i] = uniq_slots[u];
+                }
             }
         }
+        int n_ready = 0;
+        int kept = 0;
         if (out_mp) {
             std::memset(out_mp, 0, sizeof(MoeExpertParamsTN));
             out_mp->T = uint32_t(T);
-            out_mp->num_unique = uint32_t(unique_count);
-            for (int u = 0; u < unique_count; ++u) {
-                out_mp->uniq_slots[u] = uniq_slots[u];
-                out_mp->uniq_tok_mask[u] = uniq_mask[u];
-                for (int b = 0; b < 4; ++b) out_mp->uniq_tok_w[u * 4 + b] = uniq_w[u * 4 + b];
+            // Partition: immediately ready RAM hits FIRST [0..n_ready), in-flight misses/prefetches AFTER [n_ready..kept)
+            for (int pass = 0; pass < 2; ++pass) {
+                for (int u = 0; u < unique_count; ++u) {
+                    if (skipped_u[u]) continue;
+                    bool is_r = ready_now[u];
+                    if ((pass == 0 && !is_r) || (pass == 1 && is_r)) continue;
+                    out_mp->uniq_slots[kept] = uniq_slots[u];
+                    out_mp->uniq_tok_mask[kept] = uniq_mask[u];
+                    out_mp->uniq_fmt[kept] = expert_fmt(uint64_t(keys[u]) % experts_total_slots);
+                    for (int b = 0; b < 4; ++b) out_mp->uniq_tok_w[kept * 4 + b] = uniq_w[u * 4 + b];
+                    kept++;
+                    if (pass == 0) n_ready++;
+                }
             }
+            out_mp->num_unique = uint32_t(kept);
+            out_mp->u_begin = 0;
+            out_mp->u_end = uint32_t(kept);
+            out_mp->accum_mode = 0;
             out_mp->expert_stride = uint32_t(expert_bytes);
             out_mp->gw_off = uint32_t(ef[0].offset); out_mp->gs_off = uint32_t(ef[1].offset); out_mp->gb_off = uint32_t(ef[2].offset);
             out_mp->uw_off = uint32_t(ef[3].offset); out_mp->us_off = uint32_t(ef[4].offset); out_mp->ub_off = uint32_t(ef[5].offset);
             out_mp->dw_off = uint32_t(ef[6].offset); out_mp->ds_off = uint32_t(ef[7].offset); out_mp->db_off = uint32_t(ef[8].offset);
+            out_mp->c_gw_off = uint32_t(cf[0].offset); out_mp->c_gs_off = uint32_t(cf[1].offset); out_mp->c_gb_off = uint32_t(cf[2].offset);
+            out_mp->c_uw_off = uint32_t(cf[3].offset); out_mp->c_us_off = uint32_t(cf[4].offset); out_mp->c_ub_off = uint32_t(cf[5].offset);
+            out_mp->c_dw_off = uint32_t(cf[6].offset); out_mp->c_ds_off = uint32_t(cf[7].offset); out_mp->c_db_off = uint32_t(cf[8].offset);
         }
+        if (out_ready_count) *out_ready_count = n_ready;
     }
 
     // Zero-Extra-RAM Partial-Accept Replay: advances cur_bank (S_before_t0) by `steps` (1..3) in <0.4 ms!
@@ -1281,11 +1489,7 @@ struct Engine::Impl {
                 iocb = [io_queue commandBuffer];
                 for (int m = 0; m < miss_count; ++m) {
                     uint64_t file_slot = (uint64_t(kMtpLayerSlot) * expert_num + uint64_t(miss_exp[m])) % experts_total_slots;
-                    [iocb loadBuffer:b_exp_pool
-                              offset:size_t(miss_slots[m]) * expert_bytes
-                                size:expert_bytes
-                        sourceHandle:experts_handle
-                  sourceHandleOffset:file_slot * expert_bytes];
+                    load_expert_io(iocb, miss_slots[m], file_slot);
                 }
                 wait_ev = ++io_event_val;
                 [iocb signalEvent:io_event value:wait_ev];
@@ -1323,6 +1527,7 @@ struct Engine::Impl {
                 [enc2 setBuffer:b_exp_pool offset:0 atIndex:1];
                 [enc2 setBuffer:b_ex_h_all offset:0 atIndex:2];
                 [enc2 setBytes:&mp length:sizeof(mp) atIndex:3];
+                [enc2 setBuffer:b_mixed offset:last_mixed_off atIndex:4];
                 [enc2 dispatchThreadgroups:MTLSizeMake(kMoeInter / 4, kTopK, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
                 [enc2 setComputePipelineState:p_moe_down];
@@ -1435,21 +1640,44 @@ struct Engine::Impl {
     }
 
     // Routed-expert parameters live in a buffer (not setBytes) so a command buffer can be encoded before routing.
-    void write_route(int l, int T, const uint32_t* slots, const float* req_w, const MoeExpertParamsTN& mp_tn, int uniq) {
-        uint8_t* dst = static_cast<uint8_t*>([b_route_params contents]) + size_t(l) * kRouteStride;
+    // Slot (2*l) = Phase 0 (all ready RAM hits, accum_mode=0); Slot (2*l+1) = Phase 1 (misses/prefetches, accum_mode=1).
+    void write_route(int l, int T, const int* req_exp, const uint32_t* slots, const float* req_w, const MoeExpertParamsTN& mp_tn, int uniq, int n_ready, bool use_split) {
+        uint8_t* dst0 = static_cast<uint8_t*>([b_route_params contents]) + size_t(2 * l) * kRouteStride;
+        uint32_t* ind0 = static_cast<uint32_t*>([b_route_indirect contents]) + size_t(2 * l) * 4;
         if (T == 1) {
             MoeExpertParams mp{};
-            for (int k = 0; k < kTopK; ++k) { mp.slots[k] = slots[k]; mp.weights[k] = req_w[k]; }
+            for (int k = 0; k < kTopK; ++k) {
+                mp.slots[k] = slots[k];
+                mp.weights[k] = req_w[k];
+                uint64_t fs = (uint64_t(l) * expert_num + uint64_t(req_exp[k])) % experts_total_slots;
+                mp.fmt[k] = (req_w[k] == 0.0f) ? 0u : expert_fmt(fs);
+            }
             mp.expert_stride = uint32_t(expert_bytes);
             mp.gw_off = uint32_t(ef[0].offset); mp.gs_off = uint32_t(ef[1].offset); mp.gb_off = uint32_t(ef[2].offset);
             mp.uw_off = uint32_t(ef[3].offset); mp.us_off = uint32_t(ef[4].offset); mp.ub_off = uint32_t(ef[5].offset);
             mp.dw_off = uint32_t(ef[6].offset); mp.ds_off = uint32_t(ef[7].offset); mp.db_off = uint32_t(ef[8].offset);
-            std::memcpy(dst, &mp, sizeof(mp));
+            mp.c_gw_off = uint32_t(cf[0].offset); mp.c_gs_off = uint32_t(cf[1].offset); mp.c_gb_off = uint32_t(cf[2].offset);
+            mp.c_uw_off = uint32_t(cf[3].offset); mp.c_us_off = uint32_t(cf[4].offset); mp.c_ub_off = uint32_t(cf[5].offset);
+            mp.c_dw_off = uint32_t(cf[6].offset); mp.c_ds_off = uint32_t(cf[7].offset); mp.c_db_off = uint32_t(cf[8].offset);
+            std::memcpy(dst0, &mp, sizeof(mp));
+            ind0[0] = kMoeInter / 4; ind0[1] = uint32_t(kTopK); ind0[2] = 1;
+        } else if (!use_split) {
+            std::memcpy(dst0, &mp_tn, sizeof(mp_tn));
+            ind0[0] = kMoeInter / 4; ind0[1] = mp_tn.num_unique; ind0[2] = 1;
         } else {
-            std::memcpy(dst, &mp_tn, sizeof(mp_tn));
+            int kept = int(mp_tn.num_unique);
+            MoeExpertParamsTN p0 = mp_tn;
+            p0.u_begin = 0; p0.u_end = uint32_t(n_ready); p0.accum_mode = 0;
+            std::memcpy(dst0, &p0, sizeof(p0));
+            ind0[0] = kMoeInter / 4; ind0[1] = uint32_t(n_ready); ind0[2] = 1;
+
+            uint8_t* dst1 = dst0 + kRouteStride;
+            uint32_t* ind1 = ind0 + 4;
+            MoeExpertParamsTN p1 = mp_tn;
+            p1.u_begin = uint32_t(n_ready); p1.u_end = uint32_t(kept); p1.accum_mode = 1;
+            std::memcpy(dst1, &p1, sizeof(p1));
+            ind1[0] = kMoeInter / 4; ind1[1] = uint32_t(kept - n_ready); ind1[2] = 1;
         }
-        uint32_t* ind = static_cast<uint32_t*>([b_route_indirect contents]) + size_t(l) * 4;
-        ind[0] = kMoeInter / 4; ind[1] = uint32_t(T == 1 ? kTopK : uniq); ind[2] = 1;
     }
 
     void encode_shared_expert(id<MTLComputeCommandEncoder> enc, const LayerWeights& lw, int T) {
@@ -1466,8 +1694,16 @@ struct Engine::Impl {
         encode_qmv(enc, lw.moe.shared_expert_gate, b_mixed, b_sh_gate, T);
     }
 
-    void encode_routed_experts(id<MTLComputeCommandEncoder> enc, int l, int T) {
-        const size_t off = size_t(l) * kRouteStride;
+    void encode_routed_experts_phase(id<MTLComputeCommandEncoder> enc, int l, int T, int phase) {
+        const size_t slot = size_t(2 * l + phase);
+        const size_t off = slot * kRouteStride;
+        if (has_expert_index && phase == 0) {
+            [enc setComputePipelineState:p_had128];
+            [enc setBuffer:b_mixed offset:0 atIndex:0];
+            [enc setBuffer:b_mixed_had offset:0 atIndex:1];
+            [enc dispatchThreadgroups:MTLSizeMake(uint32_t(T * (kHidden / 128)), 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        }
         id<MTLComputePipelineState> gu = T == 1 ? p_moe_gu : (T == 2 ? p_moe_gu_t2_fast : p_moe_gu_tn);
         id<MTLComputePipelineState> dn = T == 1 ? p_moe_down : (T == 2 ? p_moe_down_t2_fast : p_moe_down_tn);
         [enc setComputePipelineState:gu];
@@ -1475,8 +1711,24 @@ struct Engine::Impl {
         [enc setBuffer:b_exp_pool offset:0 atIndex:1];
         [enc setBuffer:b_ex_h_all offset:0 atIndex:2];
         [enc setBuffer:b_route_params offset:off atIndex:3];
-        [enc dispatchThreadgroupsWithIndirectBuffer:b_route_indirect indirectBufferOffset:size_t(l) * 16
+        [enc setBuffer:(has_expert_index ? b_mixed_had : b_mixed) offset:0 atIndex:4];
+        [enc dispatchThreadgroupsWithIndirectBuffer:b_route_indirect indirectBufferOffset:slot * 16
                               threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        if (has_expert_index) {
+            if (T == 1) {
+                [enc setComputePipelineState:p_had128_h_t1];
+                [enc setBuffer:b_ex_h_all offset:0 atIndex:0];
+                [enc setBuffer:b_route_params offset:off atIndex:1];
+                [enc dispatchThreadgroups:MTLSizeMake(kMoeInter / 128, kTopK, 1)
+                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            } else {
+                [enc setComputePipelineState:p_had128_h_tn];
+                [enc setBuffer:b_ex_h_all offset:0 atIndex:0];
+                [enc setBuffer:b_route_params offset:off atIndex:1];
+                [enc dispatchThreadgroups:MTLSizeMake(kMoeInter / 128, 32, uint32_t(T))
+                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            }
+        }
         [enc setComputePipelineState:dn];
         [enc setBuffer:b_ex_h_all offset:0 atIndex:0];
         [enc setBuffer:b_exp_pool offset:0 atIndex:1];
@@ -1530,6 +1782,7 @@ struct Engine::Impl {
                 encode_layer_partA(enc, layers[nl], gdn_idx[nl], ai >= 0 ? k_caches[ai] : nil, ai >= 0 ? v_caches[ai] : nil,
                                    b_hyper, pos, T, pred_after);
             };
+            const bool use_split = split_moe && (T >= 2);
             std::vector<id<MTLCommandBuffer>> cbs;
             cbs.reserve(kLayers);
             auto encode_layer = [&](int l) {
@@ -1543,9 +1796,21 @@ struct Engine::Impl {
                 }
                 encode_shared_expert(enc, layers[l], T);
                 [enc endEncoding];
-                [cb encodeWaitForEvent:ready_event value:base + l + 1];
-                enc = [cb computeCommandEncoder];
-                encode_routed_experts(enc, l, T);
+                if (use_split) {
+                    // Phase 0: immediately compute all RAM-hit experts WHILE NVMe streams misses in parallel!
+                    [cb encodeWaitForEvent:hits_event value:base + l + 1];
+                    enc = [cb computeCommandEncoder];
+                    encode_routed_experts_phase(enc, l, T, 0);
+                    [enc endEncoding];
+                    // Phase 1: wait for miss IO, then accumulate remaining miss/prefetch experts into branch
+                    [cb encodeWaitForEvent:ready_event value:base + l + 1];
+                    enc = [cb computeCommandEncoder];
+                    encode_routed_experts_phase(enc, l, T, 1);
+                } else {
+                    [cb encodeWaitForEvent:ready_event value:base + l + 1];
+                    enc = [cb computeCommandEncoder];
+                    encode_routed_experts_phase(enc, l, T, 0);
+                }
                 encode_hc_write(enc, b_hyper, b_branch, b_inj, T);
                 if (fused(l)) {
                     partA(enc, l + 1);
@@ -1602,13 +1867,14 @@ struct Engine::Impl {
                     MoeExpertParamsTN mp_tn{};
                     int miss_exp[32] = {};
                     uint32_t miss_slots[32] = {};
-                    int miss_count = 0, hit_count = 0, uniq_count = 0, pref_hits_l = 0;
+                    int miss_count = 0, hit_count = 0, uniq_count = 0, pref_hits_l = 0, n_ready = 0;
                     bool need_wait_pref = false;
                     resolve_expert_slots_tn(l, req_exp, req_w, T, slots, (T >= 2 ? &mp_tn : nullptr),
                                             miss_exp, miss_slots, miss_count, hit_count, uniq_count,
                                             use_prefetch ? (l & 1) : -1, use_prefetch ? &pref : nullptr,
-                                            &pref_hits_l, &need_wait_pref);
-                    write_route(l, T, slots, req_w, mp_tn, uniq_count);
+                                            &pref_hits_l, &need_wait_pref, &n_ready, (T == 1 ? req_w : nullptr),
+                                            /*allow_tail_skip=*/(compute_logits && T <= 2));
+                    write_route(l, T, req_exp, slots, req_w, mp_tn, uniq_count, n_ready, use_split);
                     sw_route += now_ms() - sw_r0;
                     total_hits += hit_count; total_lookups += uniq_count; total_uniq += uniq_count;
                     total_pref_hits += pref_hits_l;
@@ -1622,8 +1888,7 @@ struct Engine::Impl {
                         id<MTLIOCommandBuffer> iocb = [io_queue commandBuffer];
                         for (int m = 0; m < miss_count; ++m) {
                             uint64_t file_slot = (uint64_t(l) * expert_num + uint64_t(miss_exp[m])) % experts_total_slots;
-                            [iocb loadBuffer:b_exp_pool offset:size_t(miss_slots[m]) * expert_bytes size:expert_bytes
-                                sourceHandle:experts_handle sourceHandleOffset:file_slot * expert_bytes];
+                            load_expert_io(iocb, miss_slots[m], file_slot);
                         }
                         if (miss_count > 0) [iocb signalEvent:io_event value:(miss_ev = ++io_event_val)];
                         if (wait_pref) [iocb waitForEvent:pref_event value:pref.event_val];
@@ -1634,8 +1899,10 @@ struct Engine::Impl {
                             lat->fetch_add(uint64_t((now_ms() - t_issue) * 1000.0));
                         }];
                         [iocb commit];
+                        if (use_split) hits_event.signaledValue = rv;  // GPU starts Hit experts IMMEDIATELY while NVMe streams misses!
                         prev_io = true;
                     } else {
+                        if (use_split) hits_event.signaledValue = rv;
                         ready_event.signaledValue = rv;
                         prev_io = false;
                     }
@@ -1668,8 +1935,7 @@ struct Engine::Impl {
                             if (prefetch_mode == 0 && miss_ev > 0) [iocb_p waitForEvent:io_event value:miss_ev];
                             for (int j = 0; j < np; ++j) {
                                 uint64_t file_slot = (uint64_t(nl) * expert_num + uint64_t(next_pref.exp_ids[j])) % experts_total_slots;
-                                [iocb_p loadBuffer:b_exp_pool offset:size_t(next_pref.slots[j]) * expert_bytes size:expert_bytes
-                                      sourceHandle:experts_handle sourceHandleOffset:file_slot * expert_bytes];
+                                load_expert_io(iocb_p, next_pref.slots[j], file_slot);
                             }
                             next_pref.event_val = ++pref_event_val;
                             [iocb_p signalEvent:pref_event value:next_pref.event_val];
@@ -1815,18 +2081,14 @@ struct Engine::Impl {
                         iocb = [io_queue commandBuffer];
                         for (int m = 0; m < miss_count; ++m) {
                             uint64_t file_slot = (uint64_t(l) * expert_num + uint64_t(miss_exp[m])) % experts_total_slots;
-                            [iocb loadBuffer:b_exp_pool
-                                      offset:size_t(miss_slots[m]) * expert_bytes
-                                        size:expert_bytes
-                                sourceHandle:experts_handle
-                          sourceHandleOffset:file_slot * expert_bytes];
+                            load_expert_io(iocb, miss_slots[m], file_slot);
                         }
                         wait_ev = ++io_event_val;
                         [iocb signalEvent:io_event value:wait_ev];
                         [iocb commit];
                     }
 
-                    write_route(l, T, slots, req_w, mp_tn, uniq_count);
+                    write_route(l, T, req_exp, slots, req_w, mp_tn, uniq_count, 0, false);
                     id<MTLCommandBuffer> cb = [queue commandBuffer];
                     id<MTLComputeCommandEncoder> enc_sh = [cb computeCommandEncoder];
                     encode_shared_expert(enc_sh, lw, T);
@@ -1836,7 +2098,7 @@ struct Engine::Impl {
                     if (wait_ev > 0) [cb encodeWaitForEvent:io_event value:wait_ev];
 
                     id<MTLComputeCommandEncoder> enc2 = [cb computeCommandEncoder];
-                    encode_routed_experts(enc2, l, T);
+                    encode_routed_experts_phase(enc2, l, T, 0);
 
                     encode_hc_write(enc2, b_hyper, b_branch, b_inj, T);
 
@@ -1887,11 +2149,7 @@ struct Engine::Impl {
                             if (prefetch_mode == 0 && wait_ev > 0) [iocb_p waitForEvent:io_event value:wait_ev];
                             for (int j = 0; j < np; ++j) {
                                 uint64_t file_slot = (uint64_t(nl) * expert_num + uint64_t(next_pref.exp_ids[j])) % experts_total_slots;
-                                [iocb_p loadBuffer:b_exp_pool
-                                            offset:size_t(next_pref.slots[j]) * expert_bytes
-                                              size:expert_bytes
-                                      sourceHandle:experts_handle
-                                sourceHandleOffset:file_slot * expert_bytes];
+                                load_expert_io(iocb_p, next_pref.slots[j], file_slot);
                             }
                             next_pref.event_val = ++pref_event_val;
                             [iocb_p signalEvent:pref_event value:next_pref.event_val];
@@ -2035,10 +2293,16 @@ bool Engine::load(const std::string& bundle_dir,
             impl_->io_event_val = 0;
             impl_->pref_event = [impl_->device newSharedEvent];
             impl_->router_event = [impl_->device newSharedEvent];
+            impl_->hits_event = [impl_->device newSharedEvent];
             impl_->ready_event = [impl_->device newSharedEvent];
-            impl_->b_route_params = impl_->make_shared((kLayers + 1) * Impl::kRouteStride);
-            impl_->b_route_indirect = impl_->make_shared((kLayers + 1) * 16);
+            impl_->b_route_params = impl_->make_shared((kLayers + 1) * 2 * Impl::kRouteStride);
+            impl_->b_route_indirect = impl_->make_shared((kLayers + 1) * 2 * 16);
             impl_->pipelined = getenv("UNDERTOW_SYNC") == nullptr;
+            impl_->split_moe = getenv("UNDERTOW_SPLIT_MOE") != nullptr; // opt-in: measured -4.7% on M5 due to extra event/launch overhead
+            impl_->allow_draft_zero = getenv("UNDERTOW_NO_SPEC_GOV") == nullptr;
+            if (const char* tsr = getenv("UNDERTOW_TAIL_SKIP_RANK")) {
+                impl_->tail_skip_rank = std::max(4, std::min(kTopK, atoi(tsr)));
+            }
             static_assert(sizeof(MoeExpertParamsTN) <= Impl::kRouteStride, "route params slot too small");
             impl_->pref_event_val = 0;
 
@@ -2076,6 +2340,9 @@ bool Engine::load(const std::string& bundle_dir,
             impl_->p_moe_down_t2_fast= make_pipe("moe_experts_down_accum_t2_fast");
             impl_->p_moe_gu_tn       = make_pipe("moe_experts_gate_up_swiglu_tn");
             impl_->p_moe_down_tn     = make_pipe("moe_experts_down_accum_tn");
+            impl_->p_had128          = make_pipe("hadamard128_rotate");
+            impl_->p_had128_h_t1     = make_pipe("hadamard128_rotate_h_t1");
+            impl_->p_had128_h_tn     = make_pipe("hadamard128_rotate_h_tn");
             impl_->p_rms_grouped     = make_pipe("rms_norm_grouped");
             impl_->p_silu_scale      = make_pipe("silu_div_scale");
             impl_->p_hc_mix          = make_pipe("hc_mix_streams");
@@ -2185,6 +2452,32 @@ bool Engine::load(const std::string& bundle_dir,
             }
             NSString* xpath = [@(bundle_dir.c_str()) stringByAppendingPathComponent:@"experts.bin"];
             { struct stat st{}; if (stat(xpath.UTF8String, &st) == 0) impl_->experts_total_slots = std::max<uint64_t>(1, uint64_t(st.st_size) / impl_->expert_bytes); }
+            impl_->has_expert_index = false;
+            impl_->expert_index.clear();
+            if (NSString* idx_name = xm[@"index_file"]) {
+                NSString* idx_path = [@(bundle_dir.c_str()) stringByAppendingPathComponent:idx_name];
+                if (FILE* fidx = fopen(idx_path.UTF8String, "rb")) {
+                    fseek(fidx, 0, SEEK_END);
+                    long fsz = ftell(fidx);
+                    fseek(fidx, 0, SEEK_SET);
+                    size_t n_ent = size_t(fsz) / sizeof(ExpertIndexEntry);
+                    if (n_ent > 0) {
+                        impl_->expert_index.resize(n_ent);
+                        if (fread(impl_->expert_index.data(), sizeof(ExpertIndexEntry), n_ent, fidx) == n_ent) {
+                            impl_->has_expert_index = true;
+                            impl_->experts_total_slots = uint64_t(n_ent);
+                        }
+                    }
+                    fclose(fidx);
+                }
+                if (NSDictionary* cf_dict = xm[@"cold_format"]) {
+                    NSArray* cfields = cf_dict[@"fields"];
+                    for (int i = 0; i < 9 && i < (int)[cfields count]; ++i) {
+                        impl_->cf[i].offset = [cfields[i][@"offset"] unsignedLongLongValue];
+                        impl_->cf[i].nbytes = [cfields[i][@"nbytes"] unsignedLongLongValue];
+                    }
+                }
+            }
             // undertow stage0: on macOS MTLIO reads fill the unified buffer cache unless the file is marked
             // F_GLOBAL_NOCACHE (measured: +2.1 GiB page cache per 60 GB read without it, 0 with it, same GB/s).
             if (!getenv("UNDERTOW_PAGECACHE")) { int gfd = open(xpath.UTF8String, O_RDONLY); if (gfd >= 0) fcntl(gfd, F_GLOBAL_NOCACHE, 1); }
@@ -2323,6 +2616,7 @@ bool Engine::load(const std::string& bundle_dir,
             impl_->b_mix_up = impl_->make_shared(kMaxT * kHCWidth * 4);
             impl_->b_inj = impl_->make_shared(kMaxT * kHC * 4);
             impl_->b_mixed = impl_->make_shared(kMaxT * kHidden * 4);
+            impl_->b_mixed_had = impl_->make_shared(kMaxT * kHidden * 4);
             impl_->b_branch = impl_->make_shared(kMaxT * kHidden * 4);
             impl_->b_ple_emb = impl_->make_shared(kMaxT * kHidden * 4);
             impl_->b_ple_k = impl_->make_shared(kMaxT * kHCWidth * 4);
@@ -2397,8 +2691,15 @@ bool Engine::load(const std::string& bundle_dir,
             impl_->choose_policy();
             impl_->key_to_slot.fill(-1);
             impl_->key_freq.fill(0);
+            impl_->session_freq.fill(0);
             impl_->key_last_tok.fill(0);
             impl_->total_steps_seen = 0;
+            if (const char* ep = getenv("UNDERTOW_PROFILE_PATH")) {
+                impl_->profile_path = ep;
+            } else {
+                impl_->profile_path = bundle_dir + "/expert_profile.bin";
+            }
+            impl_->warm_start_from_profile();
 
             reset_state();
             return true;
@@ -2546,6 +2847,21 @@ int Engine::step_mtp_n(int32_t cur_tok,
 
     if (!impl_->mtp.enabled || !drafts || clamped_d <= 0) {
         out_toks[0] = step(cur_tok, true, nullptr, timing);
+        if (impl_->mtp.enabled && out_toks[0] >= 0) {
+            // Keep MTP KV cache synced via MoE-free PartA pass; if tuner wants drafts>=1 next step, also draft now!
+            std::memcpy([impl_->b_saved_hyper contents], [impl_->b_hyper contents], kHCWidth * sizeof(float));
+            const float* sh = static_cast<const float*>([impl_->b_saved_hyper contents]);
+            double mtp_ms = 0.0;
+            float conf0 = 0.0f;
+            bool is_end = (out_toks[0] == 248046 || out_toks[0] == impl_->eos_id);
+            bool want_draft = !is_end && (max_drafts > 0) && (impl_->pos + 2 < impl_->max_seq);
+            int32_t d0 = impl_->run_mtp(sh, out_toks, 1, /*advance_pos=*/true, /*pos_offset=*/0, want_draft, conf0, mtp_ms);
+            if (want_draft && d0 >= 0) {
+                impl_->extend_drafts(out_toks[0], d0, conf0, max_drafts, out_next_drafts, out_next_num_drafts, mtp_ms);
+            }
+            if (timing) { timing->mtp_ms += mtp_ms; timing->total_ms += mtp_ms; }
+        }
+        impl_->tuner.record(1, now_ms() - t_step0);
         return 1;
     }
 
@@ -2609,6 +2925,26 @@ void Engine::set_prefetch_k(int k) {
 
 int Engine::prefetch_k() const {
     return impl_->prefetch_k;
+}
+
+void Engine::set_tail_skip_rank(int rank) {
+    impl_->tail_skip_rank = std::max(4, std::min(kTopK, rank));
+}
+
+int Engine::tail_skip_rank() const {
+    return impl_->tail_skip_rank;
+}
+
+void Engine::save_expert_profile() {
+    impl_->save_expert_profile();
+}
+
+int Engine::warm_loaded_slots() const {
+    return impl_->warm_loaded_slots;
+}
+
+double Engine::warm_load_ms() const {
+    return impl_->warm_load_ms;
 }
 
 bool Engine::has_mtp() const {

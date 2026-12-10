@@ -97,6 +97,11 @@ public:
 
     void set_prefetch_k(int k);
     int prefetch_k() const;
+    void set_tail_skip_rank(int rank); // 8 = off (exact), 6 or 7 = Turbo (skip missed tail experts, renorm=0)
+    int tail_skip_rank() const;
+    void save_expert_profile();
+    int warm_loaded_slots() const;
+    double warm_load_ms() const;
 
     bool has_mtp() const;
     int pos() const;

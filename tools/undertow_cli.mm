@@ -37,7 +37,7 @@ int main(int argc, char** argv) {
     @autoreleasepool {
         if (argc < 2) { fprintf(stderr, "usage: undertow_cli BUNDLE [options]\n"); return 2; }
         std::string bundle = argv[1], metal = "engine/q4mob_kernels.metal", prompt_file, ids_arg, json_out;
-        int max_new = 128, cache = 1024, max_drafts = 0, prefk = -1;  // 0 / -1 = online-tuned
+        int max_new = 128, cache = 1024, max_drafts = 0, prefk = -1, tail_skip = 8;  // 0 / -1 = online-tuned; 8 = exact
         bool mtp = false;
         for (int i = 2; i < argc; ++i) {
             std::string a = argv[i];
@@ -50,6 +50,7 @@ int main(int argc, char** argv) {
             else if (a == "--mtp") mtp = true;
             else if (a == "--max-drafts") max_drafts = atoi(next().c_str());
             else if (a == "--prefetch") prefk = atoi(next().c_str());
+            else if (a == "--turbo") tail_skip = atoi(next().c_str());
             else if (a == "--json") json_out = next();
         }
         std::string err;
@@ -68,8 +69,9 @@ int main(int argc, char** argv) {
         double tl = CFAbsoluteTimeGetCurrent();
         if (!eng.load(bundle, metal, int(prompt.size()) + max_new + 16, err, cache, mtp)) { fprintf(stderr, "load: %s\n", err.c_str()); return 1; }
         eng.set_prefetch_k(prefk);
-        printf("loaded %.2fs prompt=%zu cache=%d (active %d) mtp=%d prefK=%d fp=%.3f GiB\n", CFAbsoluteTimeGetCurrent() - tl,
-               prompt.size(), cache, eng.cache_active_slots(), mtp, prefk, eng.footprint_gib());
+        if (tail_skip < 8) eng.set_tail_skip_rank(tail_skip);
+        printf("loaded %.2fs prompt=%zu cache=%d (active %d warm=%d %.0fms) mtp=%d prefK=%d fp=%.3f GiB\n", CFAbsoluteTimeGetCurrent() - tl,
+               prompt.size(), cache, eng.cache_active_slots(), eng.warm_loaded_slots(), eng.warm_load_ms(), mtp, prefk, eng.footprint_gib());
         fflush(stdout);
 
         std::vector<int32_t> gen;

@@ -221,3 +221,48 @@ Verification (M5, MTP on, 160-token mixed EN+Code prompt, alternating A/B, nomin
   matching decode speed (14.20 vs 14.54; 16.19 vs 16.26) and speeding up prefill (+10.5% at 1024) and MTP (-11%).
 - Spot tests on Lite @ 768 (2.81-2.85 GiB): RU 18.12 tok/s (56.3% hit), Code 15.51 tok/s (94.1% accept); EN T=1 vs MTP
   matched token-for-token at 512 slots (2.33-2.44 GiB).
+
+## D11. Five inference-optimization techniques evaluated individually and combined
+
+Evaluated 5 techniques from `lxe/inference-optimization` on M5 (Lite `1.42 GiB` resident, `<= 2.85 GiB` RAM, 0 swapouts,
+nominal thermal) and Studio MLX, keeping every winner generalized and turning off any regression:
+
+1. **Persisted hot-expert warm-start (`expert_profile.bin`, 41 KiB, EWMA 0.75 decay):**
+   - Preloads top-`active_slots` experts via `MTLIOCommandQueue` in 135-210 ms.
+   - Result: +6-10% prefill/TTFT on cold start (`13.36 -> 14.64 tok/s` code, `14.02 -> 14.84` EN@512), 100% token-exact
+     parity, ~0% steady-state decode delta after a 50-token prefill flushes 768 LRU slots. Kept on by default (and feeds
+     #4's hotness ranking).
+
+2. **Split Hit/Miss GPU+SSD overlap inside each layer (`UNDERTOW_SPLIT_MOE=1`):**
+   - Partitioned `MoeExpertParamsTN` into Phase 0 (RAM hits on `hits_event`) and Phase 1 (misses/prefetches on
+     `ready_event`, `accum_mode=1`).
+   - Result on M5: prefill +3.8% (`14.96 -> 15.53`), decode **-4.7%** (`16.38 -> 15.61 tok/s`, io `35.8 -> 39.8 ms/tok`).
+     Extra per-layer event sync + second encoder + second `down_accum` launch (+40/tok) and GPU/NVMe unified fabric
+     contention cost more than the overlap saved. **Kept opt-in (`UNDERTOW_SPLIT_MOE=1`), OFF by default.**
+
+3. **Decode-only Route Tail Skip (`--turbo 6`, opt-in Turbo Mode in `Undertow.app`):**
+   - Studio MLX worst-case (100% miss) ablation proved `renorm=0` beats `renorm=1` by 2x KL (`rank >= 6, renorm=0`:
+     `dPPL -0.20, KL 0.085` vs `renorm=1`: `dPPL +0.29, KL 0.173`). Real cache only skips missed tail ranks `>= 6`, and
+     only during decode (`compute_logits && T <= 2`) so prefill KV/GDN states stay exact.
+   - Fixed an IEEE-754 `NaN * 0.0f` hazard at `T=1` when a skipped expert fell back to a cold-format slot (`weights[k]==0`
+     early-out in `moe_experts_gate_up_swiglu` and `moe_experts_down_accum`).
+   - Result on M5 (`768` slots, `2.85 GiB`): Lite `15.88 -> 18.26 tok/s` (+15.0% decode-only; up to `24.03 tok/s` on RU).
+
+4. **Hotness-Split + Hadamard-128 Cold Experts (`tools/repack_experts.py`, `expert_index.bin`):**
+   - Studio MLX calibration on disjoint unseen EN+RU+Code text: top 35% hot experts per layer capture **76.4%** of unseen
+     hits. Keeping 35% hot experts (and 100% of MTP experts) bit-exact Q4 (`1.69 MiB`) and rotating the 65% cold tail with
+     normalized 128-wide Walsh-Hadamard (`H128`) + Q2 gate/up + Q3 down (`1.0625 MiB`, **-37.3% NVMe bytes/miss**) gave
+     unseen `dPPL +0.111, KL 0.0694, top1 91.5%` and shrank `experts.bin` from `17.30 -> 13.24 GiB` (`-4.05 GiB`).
+   - Metal kernels (`hadamard128_rotate`, `hadamard128_rotate_h_t1/tn`, `unpack_q2_16`, `unpack_q3_16`) add ~3 us/layer.
+   - Result on M5 (`2.85 GiB`, 768 slots, exact routing): EN+Code `15.88 -> 18.59 tok/s` (+17.1%, io `38.0 -> 29.2 ms`),
+     RU **`23.81 tok/s`**, Code **`20.10 tok/s`**.
+
+5. **Speculation On/Off Governor (`drafts in {0, 1, 2, 3}` in `OnlineTuner`):**
+   - Allows `OnlineTuner` to probe `drafts = 0` (`T=1`) when low draft acceptance makes MTP slower on SSD, keeping MTP KV
+     cache synced via MoE-free `run_mtp(..., compute_draft=false)`.
+
+**Combined winning stack on M5 (`<= 2.85 GiB` RAM, 0 swapouts, nominal thermal, verified clean EN/RU/Code text):**
+- Start of day (`Full @ 256`, `2.84 GiB`): `12.55 tok/s` (io `47.2 ms/tok`).
+- `Turbo bundle` (Lite res + Hotness-Split Hadamard-128, exact routing, `2.85 GiB`): **`18.59 tok/s` EN+Code / `23.81 tok/s` RU / `20.10 tok/s` Code** (+48% at same RAM).
+- `Turbo bundle + Decode-Only Turbo6` (`2.85 GiB`): **`22.82 tok/s` EN+Code (+82%!) / `29.35 tok/s` RU / `19.79 tok/s` Code** (io `11.7-19.4 ms/tok`).
+- Ultra-light `512` slots (`2.44 GiB` RAM, `Turbo bundle + Turbo6`): **`19.43 tok/s`** EN+Code.

@@ -327,8 +327,13 @@ final class ImageStudioViewModel: ObservableObject {
             refreshBundles()
             return
         }
-        let remoteBundles = await Self.fetchRemoteModels(baseURL: node.normalizedURL, token: node.token)
+        let (remoteBundles, err) = await Self.fetchRemoteModels(baseURL: node.normalizedURL, token: node.token)
         bundles = remoteBundles
+        if let err, remoteBundles.isEmpty {
+            errorMessage = "Could not load models from \(activeNodeDisplayName): \(err)"
+        } else {
+            errorMessage = nil
+        }
         if settings.selectedBundlePath.isEmpty || !bundles.contains(where: { $0.path == settings.selectedBundlePath }) {
             settings.selectedBundlePath = bundles.first?.path ?? ""
             saveSettings()
@@ -379,16 +384,17 @@ final class ImageStudioViewModel: ObservableObject {
         }
     }
 
-    private static func fetchRemoteModels(baseURL: String, token: String) async -> [ImageBundle] {
-        guard let url = URL(string: "\(baseURL)/v1/models") else { return [] }
+    private static func fetchRemoteModels(baseURL: String, token: String) async -> ([ImageBundle], String?) {
+        guard let url = URL(string: "\(baseURL)/v1/models") else { return ([], "Invalid URL") }
         let req = makeRequest(url: url, token: token, timeout: 6.0)
         do {
             let (data, resp) = try await URLSession.shared.data(for: req)
-            guard let http = resp as? HTTPURLResponse, http.statusCode == 200,
-                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+            guard let http = resp as? HTTPURLResponse else { return ([], "Invalid response") }
+            guard http.statusCode == 200 else { return ([], "HTTP \(http.statusCode)") }
+            guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                   let arr = obj["models"] as? [[String: Any]]
-            else { return [] }
-            return arr.compactMap { m in
+            else { return ([], "Bad JSON") }
+            let list = arr.compactMap { m -> ImageBundle? in
                 guard let id = m["id"] as? String, let name = m["name"] as? String else { return nil }
                 return ImageBundle(
                     name: name,
@@ -399,8 +405,9 @@ final class ImageStudioViewModel: ObservableObject {
                     isRemote: true
                 )
             }
+            return (list, nil)
         } catch {
-            return []
+            return ([], error.localizedDescription)
         }
     }
 

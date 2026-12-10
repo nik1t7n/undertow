@@ -11,6 +11,8 @@ struct ContentView: View {
     @FocusState private var searchFocused: Bool
     @FocusState private var composerFocused: Bool
     @State private var showModelPopover = false
+    @State private var showNodePopover = false
+    @State private var showDitModelPopover = false
     @State private var hoveredThreadId: UUID? = nil
     @State private var hoveredTrashThreadId: UUID? = nil
     @State private var hoveredMsgId: UUID? = nil
@@ -412,38 +414,16 @@ struct ContentView: View {
 
                 workspaceModeSwitcher
 
-                // Compute Node Switcher (Local Apple Silicon or any Remote undertowd node)
-                Menu {
-                    Button {
-                        imgVM.selectLocalNode()
-                    } label: {
-                        Label("This Mac (Local)", systemImage: imgVM.activeNode == nil ? "checkmark" : "laptopcomputer")
-                    }
-                    if !imgVM.settings.remoteNodes.isEmpty {
-                        Divider()
-                        ForEach(imgVM.settings.remoteNodes) { node in
-                            let h = imgVM.nodeHealth[node.id]
-                            let suffix = (h?.online == true) ? " · \(h!.latencyMs) ms" : ""
-                            Button {
-                                imgVM.selectRemoteNode(node)
-                            } label: {
-                                Label("\(node.name)\(suffix)", systemImage: imgVM.activeNode?.id == node.id ? "checkmark" : "server.rack")
-                            }
-                        }
-                    }
-                    Divider()
-                    Button {
-                        imgVM.showAddNodeSheet = true
-                    } label: {
-                        Label("Add Remote Node...", systemImage: "plus")
-                    }
+                // Compute Node Switcher Pill (Local Apple Silicon or any Remote undertowd node)
+                MacPillButton(height: 31, horizontalPadding: 11, filledIdle: true) {
+                    showNodePopover.toggle()
                 } label: {
                     HStack(spacing: 6) {
                         Image(systemName: imgVM.activeNode == nil ? "laptopcomputer" : "server.rack")
-                            .font(.system(size: 10.5, weight: .semibold))
+                            .font(.system(size: 11, weight: .semibold))
                             .foregroundStyle(imgVM.activeNode == nil ? pal.textSecondary : (imgVM.activeNodeHealth?.online == true ? pal.green : pal.amber))
                         Text(imgVM.activeNodeDisplayName)
-                            .font(.system(size: 12, weight: .semibold))
+                            .font(.system(size: 12.5, weight: .semibold))
                             .foregroundStyle(pal.textPrimary)
                         if let h = imgVM.activeNodeHealth, h.online {
                             Text("\(h.latencyMs)ms")
@@ -451,42 +431,97 @@ struct ContentView: View {
                                 .foregroundStyle(pal.textTertiary)
                         }
                         Image(systemName: "chevron.down")
-                            .font(.system(size: 8.5, weight: .bold))
+                            .font(.system(size: 9, weight: .bold))
                             .foregroundStyle(pal.textTertiary)
                     }
-                    .padding(.horizontal, 10)
-                    .frame(height: 30)
-                    .background(Capsule().fill(pal.subtle))
-                    .overlay(Capsule().stroke(pal.hairline, lineWidth: 0.6))
                 }
-                .menuStyle(.borderlessButton)
-                .menuIndicator(.hidden)
-                .fixedSize()
-
-                // Active .udit bundle chip
-                Menu {
-                    if imgVM.bundles.isEmpty {
-                        if imgVM.activeNode == nil {
-                            Button("Add Local .udit Bundle...") { imgVM.addBundleViaPanel() }
-                        } else {
-                            Button("Refresh Remote Models") { imgVM.refreshBundles() }
-                        }
-                    } else {
-                        ForEach(imgVM.bundles) { b in
-                            Button("\(b.name)  (\(b.specLine))") {
-                                imgVM.settings.selectedBundlePath = b.path
-                                imgVM.saveSettings()
+                .popover(isPresented: $showNodePopover, arrowEdge: .bottom) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Button {
+                            showNodePopover = false
+                            imgVM.selectLocalNode()
+                        } label: {
+                            HStack(spacing: 8) {
+                                Image(systemName: "laptopcomputer")
+                                    .foregroundStyle(pal.textSecondary)
+                                VStack(alignment: .leading, spacing: 1) {
+                                    Text("This Mac (Local)")
+                                        .font(.system(size: 13, weight: .semibold))
+                                        .foregroundStyle(pal.textPrimary)
+                                    Text("Direct Metal 3 + NVMe")
+                                        .font(.system(size: 11))
+                                        .foregroundStyle(pal.textSecondary)
+                                }
+                                Spacer()
+                                if imgVM.activeNode == nil {
+                                    Image(systemName: "checkmark").font(.system(size: 11, weight: .bold)).foregroundStyle(pal.accent)
+                                }
                             }
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 7)
+                            .background(RoundedRectangle(cornerRadius: 8).fill(imgVM.activeNode == nil ? pal.accentSoft : Color.clear))
                         }
-                        Divider()
-                        if imgVM.activeNode == nil {
-                            Button("Add Local .udit Bundle...") { imgVM.addBundleViaPanel() }
-                        } else {
-                            Button("Refresh Remote Models") { imgVM.refreshBundles() }
+                        .buttonStyle(.plain)
+
+                        ForEach(imgVM.settings.remoteNodes) { node in
+                            let sel = imgVM.activeNode?.id == node.id
+                            let h = imgVM.nodeHealth[node.id]
+                            Button {
+                                showNodePopover = false
+                                imgVM.selectRemoteNode(node)
+                            } label: {
+                                HStack(spacing: 8) {
+                                    Circle()
+                                        .fill(h?.online == true ? pal.green : pal.amber)
+                                        .frame(width: 7, height: 7)
+                                    VStack(alignment: .leading, spacing: 1) {
+                                        Text(node.name)
+                                            .font(.system(size: 13, weight: .semibold))
+                                            .foregroundStyle(pal.textPrimary)
+                                        Text(h?.online == true ? "\(h!.chip) · \(h!.latencyMs) ms" : node.baseURL)
+                                            .font(.system(size: 11).monospacedDigit())
+                                            .foregroundStyle(pal.textSecondary)
+                                    }
+                                    Spacer()
+                                    if sel {
+                                        Image(systemName: "checkmark").font(.system(size: 11, weight: .bold)).foregroundStyle(pal.accent)
+                                    }
+                                }
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 7)
+                                .background(RoundedRectangle(cornerRadius: 8).fill(sel ? pal.accentSoft : Color.clear))
+                            }
+                            .buttonStyle(.plain)
                         }
+
+                        Divider().overlay(pal.hairline).padding(.vertical, 2)
+
+                        Button {
+                            showNodePopover = false
+                            imgVM.showAddNodeSheet = true
+                        } label: {
+                            HStack(spacing: 7) {
+                                Image(systemName: "plus.circle").foregroundStyle(pal.accent)
+                                Text("Add Remote Node...")
+                                    .font(.system(size: 12.5, weight: .medium))
+                                    .foregroundStyle(pal.accent)
+                                Spacer()
+                            }
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                        }
+                        .buttonStyle(.plain)
                     }
+                    .padding(8)
+                    .frame(width: 260)
+                    .background(pal.elevated)
+                }
+
+                // Active .udit Model Switcher Pill
+                MacPillButton(height: 31, horizontalPadding: 11, filledIdle: true) {
+                    showDitModelPopover.toggle()
                 } label: {
-                    HStack(spacing: 6) {
+                    HStack(spacing: 7) {
                         Circle()
                             .fill(imgVM.isGenerating ? pal.accent : (imgVM.activeBundle != nil ? pal.green : pal.amber))
                             .frame(width: 7, height: 7)
@@ -494,17 +529,70 @@ struct ContentView: View {
                             .font(.system(size: 12.5, weight: .semibold))
                             .foregroundStyle(pal.textPrimary)
                         Image(systemName: "chevron.down")
-                            .font(.system(size: 8.5, weight: .bold))
+                            .font(.system(size: 9, weight: .bold))
                             .foregroundStyle(pal.textTertiary)
                     }
-                    .padding(.horizontal, 10)
-                    .frame(height: 30)
-                    .background(Capsule().fill(pal.subtle))
-                    .overlay(Capsule().stroke(pal.hairline, lineWidth: 0.6))
                 }
-                .menuStyle(.borderlessButton)
-                .menuIndicator(.hidden)
-                .fixedSize()
+                .popover(isPresented: $showDitModelPopover, arrowEdge: .bottom) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        if imgVM.bundles.isEmpty {
+                            Text("No .udit bundles found")
+                                .font(.system(size: 12))
+                                .foregroundStyle(pal.textSecondary)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 6)
+                        } else {
+                            ForEach(imgVM.bundles) { b in
+                                let sel = imgVM.activeBundle?.id == b.id
+                                Button {
+                                    showDitModelPopover = false
+                                    imgVM.settings.selectedBundlePath = b.path
+                                    imgVM.saveSettings()
+                                } label: {
+                                    HStack {
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            Text(b.name)
+                                                .font(.system(size: 13, weight: .semibold))
+                                                .foregroundStyle(pal.textPrimary)
+                                            Text(b.specLine)
+                                                .font(.system(size: 11).monospacedDigit())
+                                                .foregroundStyle(pal.textSecondary)
+                                        }
+                                        Spacer()
+                                        if sel {
+                                            Image(systemName: "checkmark").font(.system(size: 11, weight: .bold)).foregroundStyle(pal.accent)
+                                        }
+                                    }
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 7)
+                                    .background(RoundedRectangle(cornerRadius: 8).fill(sel ? pal.accentSoft : Color.clear))
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+
+                        Divider().overlay(pal.hairline).padding(.vertical, 2)
+
+                        Button {
+                            showDitModelPopover = false
+                            imgVM.refreshBundles()
+                        } label: {
+                            HStack(spacing: 7) {
+                                Image(systemName: "arrow.clockwise").foregroundStyle(pal.accent)
+                                Text(imgVM.activeNode == nil ? "Rescan Local Bundles" : "Refresh Remote Models")
+                                    .font(.system(size: 12.5, weight: .medium))
+                                    .foregroundStyle(pal.accent)
+                                Spacer()
+                            }
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .padding(8)
+                    .frame(width: 260)
+                    .background(pal.elevated)
+                }
 
                 Spacer()
 

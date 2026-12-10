@@ -7,6 +7,7 @@
 
 #include "uloop_engine.h"
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <algorithm>
 #include <cmath>
@@ -413,13 +414,176 @@ struct UloopEngine::Impl {
     id<MTLComputePipelineState> pso_q4_t1 = nil;
     id<MTLComputePipelineState> pso_q4_t4 = nil;
     id<MTLComputePipelineState> pso_q4_t8 = nil;
+    // One compute encoder per command buffer: every encoder boundary is a full GPU drain plus CPU encode cost,
+    // and the per-kernel encoders made ~13 per layer (Ouro: ~1250 per token). A serial encoder keeps the same
+    // ordering (hazard-tracked buffers), so results are unchanged (D17).
+    id resSet = nil;            // id<MTLResidencySet> (macOS 15+)
+    bool wired = false;
+    // Attention simdgroups per head (8 << pick), tuned at load for short and long contexts (tune_attn, D17):
+    // an M3 Ultra wants 32 everywhere, the M5 wants 8 on short contexts and 32 on long ones.
+    static constexpr uint32_t kAttnLongCtx = 1024;
+    id<MTLComputePipelineState> pso_attn_n[3] = {nil, nil, nil};
+    uint8_t attn_pick[2] = {0, 0};
+    void tune_attn() {
+        if (!pso_attn_n[0] || !pso_attn_n[1] || !pso_attn_n[2]) return;
+        const uint32_t ctxs[2] = {256u, 2048u};
+        {   // Fill the slot-0 positions the timing reads: untouched lazy KV pages map one shared zero page, which
+            // the GPU reads from cache and made long contexts look free (M5 picked 8 simdgroups, 32 was faster).
+            const size_t bytes = (size_t)std::min(ctxs[1], max_seq) * num_kv_heads * head_dim * 2;
+            id<MTLCommandBuffer> cb = [cmdQ commandBuffer];
+            id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
+            [bl fillBuffer:kCache range:NSMakeRange(0, bytes) value:0x3C];
+            [bl fillBuffer:vCache range:NSMakeRange(0, bytes) value:0x3C];
+            [bl endEncoding]; [cb commit]; [cb waitUntilCompleted];
+        }
+        for (int b = 0; b < 2; ++b) {
+            const uint32_t T = 1, pos0 = std::min(ctxs[b], max_seq) - 1, slot = 0;
+            double best = 1e30;
+            for (uint8_t k = 0; k < 3; ++k) {
+                double t_min = 1e30;
+                for (int rep = 0; rep < 3; ++rep) {
+                    id<MTLCommandBuffer> cb = [cmdQ commandBuffer];
+                    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                    for (int i = 0; i < 8; ++i) {
+                        [enc setComputePipelineState:pso_attn_n[k]];
+                        [enc setBuffer:qBuf offset:0 atIndex:0];
+                        [enc setBuffer:kCache offset:0 atIndex:1];
+                        [enc setBuffer:vCache offset:0 atIndex:2];
+                        [enc setBuffer:attnOut offset:0 atIndex:3];
+                        [enc setBytes:&T length:4 atIndex:4];
+                        [enc setBytes:&pos0 length:4 atIndex:5];
+                        [enc setBytes:&num_heads length:4 atIndex:6];
+                        [enc setBytes:&num_kv_heads length:4 atIndex:7];
+                        [enc setBytes:&slot length:4 atIndex:8];
+                        [enc setBytes:&max_seq length:4 atIndex:9];
+                        [enc dispatchThreadgroups:MTLSizeMake(T, num_heads, 1) threadsPerThreadgroup:MTLSizeMake(32u * (8u << k), 1, 1)];
+                    }
+                    [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+                    if (rep > 0) t_min = std::min(t_min, (cb.GPUEndTime - cb.GPUStartTime) / 8.0);
+                }
+                if (t_min < best) { best = t_min; attn_pick[b] = k; }
+            }
+            if (getenv("ULOOP_PROF")) fprintf(stderr, "TUNE attn ctx=%u -> %u simdgroups\n", ctxs[b], 8u << attn_pick[b]);
+        }
+    }
+    id<MTLCommandBuffer> encCb = nil;
+    id<MTLComputeCommandEncoder> encCur = nil;
+    // Concurrent encoder with explicit barriers: a barrier precedes every dispatch except the ones marked
+    // independent of the previous dispatch (k/v after q, up after gate), which then overlap on the GPU (D17).
+    bool enc_concurrent = getenv("ULOOP_SERIAL_ENC") == nullptr;
+    bool skip_barrier = false;
+    id<MTLComputeCommandEncoder> E(id<MTLCommandBuffer> cb) {
+        if (encCur == nil || encCb != cb) {
+            if (encCur != nil) [encCur endEncoding];
+            encCb = cb;
+            encCur = enc_concurrent ? [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent]
+                                    : [cb computeCommandEncoder];
+            skip_barrier = true;   // first dispatch of a command buffer: earlier buffers are already ordered
+        }
+        return encCur;
+    }
+    void B(id<MTLComputeCommandEncoder> enc) {
+        if (enc_concurrent && !skip_barrier) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        skip_barrier = false;
+    }
+    double gpu_ms = 0; uint64_t n_cb = 0;   // GPU busy time and command buffers since the last reset
+    void run(id<MTLCommandBuffer> cb) {
+        end_enc(); [cb commit]; [cb waitUntilCompleted];
+        gpu_ms += (cb.GPUEndTime - cb.GPUStartTime) * 1e3; ++n_cb;
+    }
+    void end_enc() { if (encCur != nil) { [encCur endEncoding]; encCur = nil; encCb = nil; } }
+    id<MTLComputePipelineState> pso_q4_mma = nil;
+    id<MTLComputePipelineState> pso_q4_sk = nil;
+    id<MTLComputePipelineState> pso_gateup_t1 = nil, pso_qkv_t1 = nil;
+    id<MTLComputePipelineState> pso_gather = nil, pso_copy = nil;
+    id<MTLBuffer> embBuf = nil;   // embed.bin mapped read-only (file-backed), for GPU-side draft chains
+    id<MTLBuffer> tokBuf = nil;   // int32 [16]: drafted token ids written by argmax, read by gather
+    void encode_gather(id<MTLCommandBuffer> cb, uint32_t tok_idx, uint32_t T, id<MTLBuffer> out) {
+        id<MTLComputeCommandEncoder> enc = E(cb);
+        [enc setComputePipelineState:pso_gather];
+        [enc setBuffer:embBuf offset:0 atIndex:0];
+        [enc setBuffer:tokBuf offset:(size_t)tok_idx * 4 atIndex:1];
+        [enc setBuffer:out offset:0 atIndex:2];
+        [enc setBytes:&hidden_size length:4 atIndex:3];
+        [enc setBytes:&vocab_size length:4 atIndex:4];
+        B(enc);
+        [enc dispatchThreads:MTLSizeMake(hidden_size, T, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    }
+    void encode_copy(id<MTLCommandBuffer> cb, id<MTLBuffer> src, size_t src_f, id<MTLBuffer> dst, size_t dst_f, uint32_t n) {
+        id<MTLComputeCommandEncoder> enc = E(cb);
+        [enc setComputePipelineState:pso_copy];
+        [enc setBuffer:src offset:src_f * 4 atIndex:0];
+        [enc setBuffer:dst offset:dst_f * 4 atIndex:1];
+        [enc setBytes:&n length:4 atIndex:2];
+        B(enc);
+        [enc dispatchThreads:MTLSizeMake(n, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    }
+    void encode_argmax_to(id<MTLCommandBuffer> cb, uint32_t T, id<MTLBuffer> out, size_t out_off) {
+        id<MTLComputeCommandEncoder> enc = E(cb);
+        [enc setComputePipelineState:pso_argmax];
+        [enc setBuffer:logitsBuf offset:0 atIndex:0];
+        [enc setBuffer:out offset:out_off atIndex:1];
+        [enc setBytes:&vocab_size length:4 atIndex:2];
+        B(enc);
+        [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    }
+    bool fuse_t1 = getenv("ULOOP_NO_FUSE") == nullptr;
+    // Batched GEMM kernel per (in_dim, out_dim): [width 2, width 3..4, width 5..8] -> 0 bit-exact rows4, 1 split-K MMA, 2 MMA
+    std::unordered_map<uint64_t, std::array<uint8_t, 3>> bpick;
+    uint8_t batched_pick(const Q4Ref& w, uint32_t T) const {
+        auto it = bpick.find(((uint64_t)w.in_dim << 32) | w.out_dim);
+        return it == bpick.end() ? 0 : it->second[T <= 2u ? 0 : (T <= 4u ? 1 : 2)];
+    }
+    // Time every candidate on every distinct shape at T=2, 4 and 8 with GPU timestamps (~0.1-0.5 s at load).
+    void tune_batched(const std::vector<Q4Ref>& shapes) {
+        if (!pso_q4_sk || !pso_q4_mma) return;
+        uint32_t max_in = 0, max_out = 0;
+        for (auto& w : shapes) { max_in = std::max(max_in, w.in_dim); max_out = std::max(max_out, w.out_dim); }
+        id<MTLBuffer> tx = [dev newBufferWithLength:(size_t)8 * max_in * 4 options:MTLResourceStorageModePrivate];
+        id<MTLBuffer> ty = [dev newBufferWithLength:(size_t)8 * max_out * 4 options:MTLResourceStorageModePrivate];
+        for (auto& w : shapes) {
+            const uint64_t key = ((uint64_t)w.in_dim << 32) | w.out_dim;
+            if (bpick.count(key)) continue;
+            std::array<uint8_t, 3> pick{0, 0, 0};
+            for (int cls = 0; cls < 3; ++cls) {
+                const uint32_t T = cls == 0 ? 2u : (cls == 1 ? 4u : 8u);
+                double best = 1e30;
+                for (uint8_t k = 0; k < 3; ++k) {
+                    id<MTLComputePipelineState> pso = (k == 1) ? pso_q4_sk : (k == 2) ? pso_q4_mma : (T <= 4u ? pso_q4_t4 : pso_q4_t8);
+                    const uint32_t tgs = (k == 1) ? (w.out_dim + 31u) / 32u : (k == 2) ? (w.out_dim + 127u) / 128u : (w.out_dim + 15u) / 16u;
+                    double t_min = 1e30;
+                    for (int rep = 0; rep < 3; ++rep) {
+                        id<MTLCommandBuffer> cb = [cmdQ commandBuffer];
+                        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                        for (int i = 0; i < 4; ++i) {
+                            [enc setComputePipelineState:pso];
+                            [enc setBuffer:tx offset:0 atIndex:0];
+                            [enc setBuffer:wBuf offset:w.q_off atIndex:1];
+                            [enc setBuffer:wBuf offset:w.s_off atIndex:2];
+                            [enc setBuffer:wBuf offset:w.b_off atIndex:3];
+                            [enc setBuffer:ty offset:0 atIndex:4];
+                            [enc setBytes:&w.out_dim length:4 atIndex:5];
+                            [enc setBytes:&w.in_dim length:4 atIndex:6];
+                            [enc setBytes:&T length:4 atIndex:7];
+                            [enc dispatchThreadgroups:MTLSizeMake(tgs, 1, 1) threadsPerThreadgroup:MTLSizeMake(k == 1 ? 256 : 128, 1, 1)];
+                        }
+                        [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+                        if (rep > 0) t_min = std::min(t_min, (cb.GPUEndTime - cb.GPUStartTime) / 4.0);   // rep 0 warms up
+                    }
+                    if (t_min < best) { best = t_min; pick[cls] = k; }
+                }
+            }
+            bpick[key] = pick;
+            if (getenv("ULOOP_PROF")) fprintf(stderr, "TUNE %ux%u -> T2:%u T4:%u T8:%u\n", w.in_dim, w.out_dim, pick[0], pick[1], pick[2]);
+        }
+    }
+    bool exact_batch = false;   // true: batched GEMM bit-identical to T=1 (slower); false: simdgroup-matrix GEMM
     id<MTLComputePipelineState> pso_argmax = nil;
     id<MTLComputePipelineState> pso_rmsnorm = nil;
     id<MTLComputePipelineState> pso_rmsnorm_add = nil;
     id<MTLComputePipelineState> pso_add = nil;
     id<MTLComputePipelineState> pso_silu_mul = nil;
     id<MTLComputePipelineState> pso_rope_kv = nil;
-    id<MTLComputePipelineState> pso_attn = nil;
 
     // Config
     uint32_t num_layers = 0;
@@ -485,7 +649,7 @@ struct UloopEngine::Impl {
     }
 
     void encode_q4_linear(id<MTLCommandBuffer> cb, id<MTLBuffer> x, const Q4Ref& w, id<MTLBuffer> y, uint32_t T) {
-        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        id<MTLComputeCommandEncoder> enc = E(cb);
         if (T == 1u) {
             [enc setComputePipelineState:pso_q4_t1];
             [enc setBuffer:x offset:0 atIndex:0];
@@ -496,9 +660,14 @@ struct UloopEngine::Impl {
             [enc setBytes:&w.out_dim length:4 atIndex:5];
             [enc setBytes:&w.in_dim length:4 atIndex:6];
             uint32_t tgs = (w.out_dim + 7u) / 8u;
+            B(enc);
             [enc dispatchThreadgroups:MTLSizeMake(tgs, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         } else {
-            id<MTLComputePipelineState> pso = (T <= 4u) ? pso_q4_t4 : pso_q4_t8;
+            // Batched kernel per matrix shape and width class, picked by measurement at load (tune_batched, D17):
+            // the fastest kernel differs between machines (split-K wins on an M3 Ultra almost everywhere, the
+            // 32-row MMA kernel on the M5's 166K-row vocabulary head). Exact mode always uses the bit-exact kernel.
+            const uint8_t k = exact_batch ? 0 : batched_pick(w, T);
+            id<MTLComputePipelineState> pso = (k == 1) ? pso_q4_sk : (k == 2) ? pso_q4_mma : ((T <= 4u) ? pso_q4_t4 : pso_q4_t8);
             [enc setComputePipelineState:pso];
             [enc setBuffer:x offset:0 atIndex:0];
             [enc setBuffer:wBuf offset:w.q_off atIndex:1];
@@ -508,55 +677,91 @@ struct UloopEngine::Impl {
             [enc setBytes:&w.out_dim length:4 atIndex:5];
             [enc setBytes:&w.in_dim length:4 atIndex:6];
             [enc setBytes:&T length:4 atIndex:7];
-            uint32_t tgs = (w.out_dim + 15u) / 16u;  // 4 simdgroups x 4 rows
-            [enc dispatchThreadgroups:MTLSizeMake(tgs, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            const uint32_t tgs = (k == 1) ? (w.out_dim + 31u) / 32u : (k == 2) ? (w.out_dim + 127u) / 128u
+                                                                         : (w.out_dim + 15u) / 16u;
+            B(enc);
+            [enc dispatchThreadgroups:MTLSizeMake(tgs, 1, 1) threadsPerThreadgroup:MTLSizeMake(k == 1 ? 256 : 128, 1, 1)];
         }
-        [enc endEncoding];
+    }
+
+    void set_q4(id<MTLComputeCommandEncoder> enc, const Q4Ref& w, uint32_t i0) {
+        [enc setBuffer:wBuf offset:w.q_off atIndex:i0];
+        [enc setBuffer:wBuf offset:w.s_off atIndex:i0 + 1];
+        [enc setBuffer:wBuf offset:w.b_off atIndex:i0 + 2];
+    }
+    void encode_gateup_silu_t1(id<MTLCommandBuffer> cb, const UloopLayerRef& lay) {
+        id<MTLComputeCommandEncoder> enc = E(cb);
+        [enc setComputePipelineState:pso_gateup_t1];
+        [enc setBuffer:xNorm offset:0 atIndex:0];
+        set_q4(enc, lay.gate_proj, 1);
+        set_q4(enc, lay.up_proj, 4);
+        [enc setBuffer:gateBuf offset:0 atIndex:7];
+        [enc setBytes:&lay.gate_proj.out_dim length:4 atIndex:8];
+        [enc setBytes:&lay.gate_proj.in_dim length:4 atIndex:9];
+        B(enc);
+        [enc dispatchThreadgroups:MTLSizeMake((lay.gate_proj.out_dim + 3u) / 4u, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    }
+    void encode_qkv_t1(id<MTLCommandBuffer> cb, const UloopLayerRef& lay) {
+        id<MTLComputeCommandEncoder> enc = E(cb);
+        [enc setComputePipelineState:pso_qkv_t1];
+        [enc setBuffer:xNorm offset:0 atIndex:0];
+        set_q4(enc, lay.q_proj, 1);
+        set_q4(enc, lay.k_proj, 4);
+        set_q4(enc, lay.v_proj, 7);
+        [enc setBuffer:qBuf offset:0 atIndex:10];
+        [enc setBuffer:kBuf offset:0 atIndex:11];
+        [enc setBuffer:vBuf offset:0 atIndex:12];
+        [enc setBytes:&lay.q_proj.out_dim length:4 atIndex:13];
+        [enc setBytes:&lay.k_proj.out_dim length:4 atIndex:14];
+        [enc setBytes:&lay.q_proj.in_dim length:4 atIndex:15];
+        const uint32_t total = lay.q_proj.out_dim + 2u * lay.k_proj.out_dim;
+        B(enc);
+        [enc dispatchThreadgroups:MTLSizeMake((total + 7u) / 8u, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
     }
 
     void encode_argmax(id<MTLCommandBuffer> cb, uint32_t T) {
-        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        id<MTLComputeCommandEncoder> enc = E(cb);
         [enc setComputePipelineState:pso_argmax];
         [enc setBuffer:logitsBuf offset:0 atIndex:0];
         [enc setBuffer:argmaxBuf offset:0 atIndex:1];
         [enc setBytes:&vocab_size length:4 atIndex:2];
+        B(enc);
         [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-        [enc endEncoding];
     }
 
     void encode_rmsnorm(id<MTLCommandBuffer> cb, id<MTLBuffer> x, const F32Ref& w, id<MTLBuffer> out, uint32_t T) {
-        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        id<MTLComputeCommandEncoder> enc = E(cb);
         [enc setComputePipelineState:pso_rmsnorm];
         [enc setBuffer:x offset:0 atIndex:0];
         [enc setBuffer:wBuf offset:w.off atIndex:1];
         [enc setBuffer:out offset:0 atIndex:2];
         [enc setBytes:&hidden_size length:4 atIndex:3];
         [enc setBytes:&rms_eps length:4 atIndex:4];
+        B(enc);
         [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-        [enc endEncoding];
     }
 
     void encode_rmsnorm_add(id<MTLCommandBuffer> cb, id<MTLBuffer> h, id<MTLBuffer> x, const F32Ref& w, uint32_t T) {
-        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        id<MTLComputeCommandEncoder> enc = E(cb);
         [enc setComputePipelineState:pso_rmsnorm_add];
         [enc setBuffer:h offset:0 atIndex:0];
         [enc setBuffer:x offset:0 atIndex:1];
         [enc setBuffer:wBuf offset:w.off atIndex:2];
         [enc setBytes:&hidden_size length:4 atIndex:3];
         [enc setBytes:&rms_eps length:4 atIndex:4];
+        B(enc);
         [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-        [enc endEncoding];
     }
 
     void encode_add_inplace(id<MTLCommandBuffer> cb, id<MTLBuffer> a, id<MTLBuffer> b, uint32_t N) {
         uint32_t N4 = (N + 3u) >> 2;
-        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        id<MTLComputeCommandEncoder> enc = E(cb);
         [enc setComputePipelineState:pso_add];
         [enc setBuffer:a offset:0 atIndex:0];
         [enc setBuffer:b offset:0 atIndex:1];
         [enc setBytes:&N length:4 atIndex:2];
+        B(enc);
         [enc dispatchThreads:MTLSizeMake(N4, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-        [enc endEncoding];
     }
 
     // Encode one full loop pass (all num_layers layers + loop final norm if enabled)
@@ -567,11 +772,15 @@ struct UloopEngine::Impl {
 
             // 1. Attention block
             encode_rmsnorm(cb, hBuf, lay.input_ln, xNorm, T);
-            encode_q4_linear(cb, xNorm, lay.q_proj, qBuf, T);
-            encode_q4_linear(cb, xNorm, lay.k_proj, kBuf, T);
-            encode_q4_linear(cb, xNorm, lay.v_proj, vBuf, T);
+            if (T == 1u && pso_qkv_t1 && fuse_t1 && lay.k_proj.out_dim == lay.v_proj.out_dim) {
+                encode_qkv_t1(cb, lay);
+            } else {
+                encode_q4_linear(cb, xNorm, lay.q_proj, qBuf, T);
+                skip_barrier = true; encode_q4_linear(cb, xNorm, lay.k_proj, kBuf, T);
+                skip_barrier = true; encode_q4_linear(cb, xNorm, lay.v_proj, vBuf, T);
+            }
             {
-                id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                id<MTLComputeCommandEncoder> enc = E(cb);
                 [enc setComputePipelineState:pso_rope_kv];
                 [enc setBuffer:qBuf offset:0 atIndex:0];
                 [enc setBuffer:kBuf offset:0 atIndex:1];
@@ -586,13 +795,14 @@ struct UloopEngine::Impl {
                 [enc setBytes:&kv_slot length:4 atIndex:10];
                 [enc setBytes:&max_seq length:4 atIndex:11];
                 [enc setBytes:&log_rope_theta length:4 atIndex:12];
+                B(enc);
                 [enc dispatchThreads:MTLSizeMake(head_dim >> 1, num_heads, T)
                threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
-                [enc endEncoding];
             }
             {
-                id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-                [enc setComputePipelineState:pso_attn];
+                id<MTLComputeCommandEncoder> enc = E(cb);
+                const uint32_t ab = (pos0 + T > kAttnLongCtx) ? 1u : 0u;
+                [enc setComputePipelineState:pso_attn_n[attn_pick[ab]]];
                 [enc setBuffer:qBuf offset:0 atIndex:0];
                 [enc setBuffer:kCache offset:0 atIndex:1];
                 [enc setBuffer:vCache offset:0 atIndex:2];
@@ -603,8 +813,9 @@ struct UloopEngine::Impl {
                 [enc setBytes:&num_kv_heads length:4 atIndex:7];
                 [enc setBytes:&kv_slot length:4 atIndex:8];
                 [enc setBytes:&max_seq length:4 atIndex:9];
-                [enc dispatchThreadgroups:MTLSizeMake(T, num_heads, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
-                [enc endEncoding];
+                B(enc);
+                [enc dispatchThreadgroups:MTLSizeMake(T, num_heads, 1)
+                                                             threadsPerThreadgroup:MTLSizeMake(32u * (8u << attn_pick[ab]), 1, 1)];
             }
             encode_q4_linear(cb, attnOut, lay.o_proj, projOut, T);
             if (sandwich_norm) {
@@ -615,18 +826,22 @@ struct UloopEngine::Impl {
 
             // 2. SwiGLU MLP block
             encode_rmsnorm(cb, hBuf, lay.post_attn_ln, xNorm, T);
-            encode_q4_linear(cb, xNorm, lay.gate_proj, gateBuf, T);
-            encode_q4_linear(cb, xNorm, lay.up_proj, upBuf, T);
-            {
-                uint32_t N = T * inter_size;
-                uint32_t N4 = (N + 3u) >> 2;
-                id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-                [enc setComputePipelineState:pso_silu_mul];
-                [enc setBuffer:gateBuf offset:0 atIndex:0];
-                [enc setBuffer:upBuf offset:0 atIndex:1];
-                [enc setBytes:&N length:4 atIndex:2];
-                [enc dispatchThreads:MTLSizeMake(N4, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-                [enc endEncoding];
+            if (T == 1u && pso_gateup_t1 && fuse_t1) {
+                encode_gateup_silu_t1(cb, lay);
+            } else {
+                encode_q4_linear(cb, xNorm, lay.gate_proj, gateBuf, T);
+                skip_barrier = true; encode_q4_linear(cb, xNorm, lay.up_proj, upBuf, T);
+                {
+                    uint32_t N = T * inter_size;
+                    uint32_t N4 = (N + 3u) >> 2;
+                    id<MTLComputeCommandEncoder> enc = E(cb);
+                    [enc setComputePipelineState:pso_silu_mul];
+                    [enc setBuffer:gateBuf offset:0 atIndex:0];
+                    [enc setBuffer:upBuf offset:0 atIndex:1];
+                    [enc setBytes:&N length:4 atIndex:2];
+                    B(enc);
+                    [enc dispatchThreads:MTLSizeMake(N4, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                }
             }
             encode_q4_linear(cb, gateBuf, lay.down_proj, projOut, T);
             if (sandwich_norm) {
@@ -754,13 +969,21 @@ bool UloopEngine::load_bundle(const std::string& bundle_dir,
         impl_->pso_q4_t1       = mkPso(@"uloop_q4_g32_gemv_t1");
         impl_->pso_q4_t4       = mkPso(@"uloop_q4_g32_gemm_r4_t4");
         impl_->pso_q4_t8       = mkPso(@"uloop_q4_g32_gemm_r4_t8");
+        impl_->pso_q4_mma      = mkPso(@"uloop_q4_g32_gemm_mma");
+        impl_->pso_q4_sk       = mkPso(@"uloop_q4_g32_gemm_mma_sk");
+        impl_->pso_gateup_t1   = mkPso(@"uloop_q4_g32_gateup_silu_t1");
+        impl_->pso_qkv_t1      = mkPso(@"uloop_q4_g32_qkv_t1");
+        impl_->pso_gather      = mkPso(@"uloop_embed_gather_f16");
+        impl_->pso_copy        = mkPso(@"uloop_copy_f32");
         impl_->pso_argmax      = mkPso(@"uloop_argmax_f32");
         impl_->pso_rmsnorm     = mkPso(@"uloop_rmsnorm_f32");
         impl_->pso_rmsnorm_add = mkPso(@"uloop_rmsnorm_add_f32");
         impl_->pso_add         = mkPso(@"uloop_add_inplace_f32");
         impl_->pso_silu_mul    = mkPso(@"uloop_silu_mul_f32");
         impl_->pso_rope_kv     = mkPso(@"uloop_rope_kv_write");
-        impl_->pso_attn        = mkPso(@"uloop_gqa_attn_d128");
+        impl_->pso_attn_n[0]   = mkPso(@"uloop_gqa_attn_d128_s8");
+        impl_->pso_attn_n[1]   = mkPso(@"uloop_gqa_attn_d128_s16");
+        impl_->pso_attn_n[2]   = mkPso(@"uloop_gqa_attn_d128_s32");
 
         NSData* mdata = [NSData dataWithContentsOfFile:@((bundle_dir + "/manifest.json").c_str())];
         if (!mdata) { fprintf(stderr, "Missing manifest.json\n"); return false; }
@@ -861,6 +1084,47 @@ bool UloopEngine::load_bundle(const std::string& bundle_dir,
         impl_->upBuf     = [impl_->dev newBufferWithLength:(size_t)maxT * impl_->inter_size * 4 options:MTLResourceStorageModePrivate];
         impl_->logitsBuf = [impl_->dev newBufferWithLength:(size_t)maxT * impl_->vocab_size * 4 options:MTLResourceStorageModeShared];
         impl_->argmaxBuf = [impl_->dev newBufferWithLength:(size_t)maxT * 4 options:MTLResourceStorageModeShared];
+        impl_->tokBuf    = [impl_->dev newBufferWithLength:16 * 4 options:MTLResourceStorageModeShared];
+        {
+            struct stat est;
+            if (fstat(impl_->embed_fd, &est) == 0 && est.st_size > 0 && !getenv("ULOOP_CPU_DRAFT")) {
+                const size_t pg = (size_t)getpagesize();
+                const size_t len = ((size_t)est.st_size + pg - 1) / pg * pg;
+                void* m = mmap(nullptr, len, PROT_READ, MAP_SHARED, impl_->embed_fd, 0);
+                if (m != MAP_FAILED)
+                    impl_->embBuf = [impl_->dev newBufferWithBytesNoCopy:m length:len options:MTLResourceStorageModeShared
+                                                            deallocator:^(void* ptr, NSUInteger l){ munmap(ptr, l); }];
+            }
+        }
+        // Pin the hot set (weights, KV, scratch): the weights sit in pageable memory, and under pressure the OS
+        // compressed or evicted them between steps, so the same plain step measured 16 ms or 45-58 ms of GPU
+        // time (D17). A Metal residency set keeps them mapped for the GPU; mlock keeps the weight pages wired.
+        if (!getenv("ULOOP_NOPIN")) {
+            if (@available(macOS 15.0, *)) {
+                MTLResidencySetDescriptor* rd = [MTLResidencySetDescriptor new];
+                NSError* re = nil;
+                id<MTLResidencySet> rs = [impl_->dev newResidencySetWithDescriptor:rd error:&re];
+                if (rs) {
+                    for (id<MTLBuffer> b in @[impl_->wBuf, impl_->kCache, impl_->vCache, impl_->hBuf, impl_->hDraftBuf])
+                        if (b) [rs addAllocation:b];
+                    [rs commit]; [rs requestResidency];
+                    [impl_->cmdQ addResidencySet:rs];
+                    impl_->resSet = rs;
+                }
+            }
+            impl_->wired = (mlock(impl_->wBuf.contents, impl_->wBuf.length) == 0);
+            if (getenv("ULOOP_PROF")) fprintf(stderr, "PIN residency=%d mlock=%d\n", impl_->resSet != nil, impl_->wired);
+        }
+        {
+            std::vector<Q4Ref> shapes{impl_->lm_head};
+            for (const auto& L : impl_->layers)
+                for (const Q4Ref* w : {&L.q_proj, &L.k_proj, &L.v_proj, &L.o_proj, &L.gate_proj, &L.up_proj, &L.down_proj})
+                    shapes.push_back(*w);
+            const double t0 = now_sec();
+            impl_->tune_batched(shapes);
+            impl_->tune_attn();
+            if (getenv("ULOOP_PROF")) fprintf(stderr, "TUNE done in %.0f ms\n", (now_sec() - t0) * 1e3);
+        }
 
         return true;
     }
@@ -878,9 +1142,17 @@ bool UloopEngine::generate(const UloopGenParams& params,
         run_loops = std::min(run_loops, impl_->num_loops);
         float exit_thr = (params.early_exit_threshold >= 0.0f) ? params.early_exit_threshold : impl_->default_exit_threshold;
 
+        impl_->exact_batch = params.exact_batch;
         std::string text = impl_->format_chat(params);
         std::vector<int32_t> ids = impl_->tokenizer.encode(text);
         if (ids.empty()) { fprintf(stderr, "Empty prompt tokens\n"); return false; }
+        // The KV cache holds max_seq positions per layer slot; a longer prompt used to write past the buffer
+        // and silently produce nothing (5341-token prompt at max_seq 4096).
+        if (ids.size() >= impl_->max_seq) {
+            fprintf(stderr, "Prompt is %zu tokens, the context window is %u: load with a larger max_seq (--max-seq)\n",
+                    ids.size(), impl_->max_seq);
+            return false;
+        }
         st.prompt_tokens = (int)ids.size();
 
         if (params.verbose) {
@@ -910,7 +1182,7 @@ bool UloopEngine::generate(const UloopGenParams& params,
                     // Extract last token into xNorm[0] via blit if chunk > 1
                     id<MTLBuffer> lastH = impl_->hBuf;
                     if (chunk > 1) {
-                        id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
+                        impl_->end_enc(); id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
                         [bl copyFromBuffer:impl_->hBuf sourceOffset:(size_t)(chunk - 1) * impl_->hidden_size * 4
                                   toBuffer:impl_->xNorm destinationOffset:0 size:(size_t)impl_->hidden_size * 4];
                         [bl endEncoding];
@@ -918,7 +1190,7 @@ bool UloopEngine::generate(const UloopGenParams& params,
                     }
                     impl_->encode_q4_linear(cb, lastH, impl_->lm_head, impl_->logitsBuf, 1);
                 }
-                [cb commit]; [cb waitUntilCompleted];
+                impl_->run(cb);
                 pos += chunk;
             }
         }
@@ -983,7 +1255,7 @@ bool UloopEngine::generate(const UloopGenParams& params,
         // (passes are synchronous, so wall time is the real cost) and how often the r=0 draft is accepted at each
         // position. Neon's first version priced passes from weight bytes (alpha_lm, a 5% batch penalty) and one
         // acceptance rate; on Nanbeige-3B it chose drafting where drafting lost (16-21 vs 19-24 tok/s plain).
-        const uint32_t k_max = auto_spec ? 6u : (uint32_t)std::clamp(params.spec_k, 1, 8);
+        const uint32_t k_max = auto_spec ? 8u : (uint32_t)std::clamp(params.spec_k, 1, 8);
         const uint32_t max_burst_k = std::max<uint32_t>(4u, k_max);
         struct KSel {
             uint32_t kmax;
@@ -997,11 +1269,14 @@ bool UloopEngine::generate(const UloopGenParams& params,
             uint32_t bsteps = 0;
             double self_cost = -1;   // ms per token of the best self/plain choice at the last choose()
             // Probes keep the acceptance stats fresh. A probe that shows drafting losing doubles the gap to the next
-            // one (32 .. 512 steps); a win resets it. Fixed 32-step probes at full width cost Nanbeige-3B ~15%.
+            // one (32 .. 128 steps); a win resets it. Fixed 32-step probes at full width cost Nanbeige-3B ~15%.
             uint32_t next_probe = 0, probe_gap = 32, bnext_probe = 0, bprobe_gap = 32;
             bool probing = false, bprobing = false;
             static double ema(double old, double x) { return old < 0 ? x : 0.8 * old + 0.2 * x; }
-            double p(uint32_t j) const { return reach[j] > 0 ? ok[j] / reach[j] : 1.0; }  // untried: optimistic
+            // Acceptance with an optimistic prior worth 2 observations: untried = 1.0, one miss = 0.67, not 0. A single
+            // early miss used to zero p(j), lock plain decode and back probes off to 512 steps (Ouro math, Studio).
+            double kPrior = 2.0;
+            double p(uint32_t j) const { return (ok[j] + kPrior) / (reach[j] + kPrior); }
             double tv(uint32_t k) const {                // nearest measured verify width (batched cost is flat)
                 for (uint32_t d = 0; d < 9; ++d) {
                     if (k >= d + 2 && t_verify[k - d] > 0) return t_verify[k - d];
@@ -1039,7 +1314,7 @@ bool UloopEngine::generate(const UloopGenParams& params,
                 }
                 return best_k;
             }
-            double pb(uint32_t j) const { return breach[j] > 0 ? bok[j] / breach[j] : 1.0; }
+            double pb(uint32_t j) const { return (bok[j] + kPrior) / (breach[j] + kPrior); }
             // Width for a context draft with nc candidates; 1 = not worth verifying, use self/plain instead.
             uint32_t choose_burst(uint32_t nc, double alt_cost) {
                 ++bsteps;
@@ -1070,7 +1345,7 @@ bool UloopEngine::generate(const UloopGenParams& params,
                     double e = 1.0, chain = 1.0;
                     for (uint32_t j = 1; j < k; ++j) { chain *= pb(j); e += chain; }
                     bool win = t_full[k] > 0 && self_cost > 0 && t_full[k] / e < self_cost;
-                    bprobe_gap = win ? 32u : std::min<uint32_t>(bprobe_gap * 2, 512u);
+                    bprobe_gap = win ? 32u : std::min<uint32_t>(bprobe_gap * 2, 128u);
                     bnext_probe = bsteps + bprobe_gap;
                 }
             }
@@ -1078,14 +1353,46 @@ bool UloopEngine::generate(const UloopGenParams& params,
                 for (uint32_t j = 1; j < 9; ++j) { reach[j] *= 0.97; ok[j] *= 0.97; }
                 for (uint32_t j = 1; j < k && j <= accepted + 1; ++j) { reach[j] += 1; ok[j] += (j <= accepted); }
                 if (probing) {
-                    probe_gap = best_self_k(kmax) > 1 ? 32u : std::min<uint32_t>(probe_gap * 2, 512u);
+                    probe_gap = best_self_k(kmax) > 1 ? 32u : std::min<uint32_t>(probe_gap * 2, 128u);
                     next_probe = steps + probe_gap;
                 }
             }
+            // Persist measurements between requests: a 20-token tool call spent most of its steps probing (-11% on
+            // Nanbeige). Times, acceptance counts and probe schedule carry over; everything keeps adapting online.
+            bool save(const std::string& path) const {
+                FILE* f = fopen(path.c_str(), "w"); if (!f) return false;
+                fprintf(f, "ksel1 %.6f %.6f\n", t_plain, t_dpass);
+                for (int j = 0; j < 9; ++j) fprintf(f, "%.6f %.6f %.6f %.6f %.6f %.6f\n", t_verify[j], t_full[j], reach[j], ok[j], breach[j], bok[j]);
+                fprintf(f, "%u %u\n", probe_gap, bprobe_gap);
+                fclose(f); return true;
+            }
+            bool load(const std::string& path) {
+                FILE* f = fopen(path.c_str(), "r"); if (!f) return false;
+                char tag[8] = {0}; bool good = fscanf(f, "%7s %lf %lf", tag, &t_plain, &t_dpass) == 3 && !strcmp(tag, "ksel1");
+                for (int j = 0; good && j < 9; ++j)
+                    good = fscanf(f, "%lf %lf %lf %lf %lf %lf", &t_verify[j], &t_full[j], &reach[j], &ok[j], &breach[j], &bok[j]) == 6;
+                good = good && fscanf(f, "%u %u", &probe_gap, &bprobe_gap) == 2;
+                fclose(f);
+                if (!good) { *this = KSel{kmax}; return false; }
+                next_probe = probe_gap; bnext_probe = bprobe_gap;   // known state: no probe on the first step
+                return true;
+            }
         } ksel{k_max};
         uint64_t ksum = 0, kcount = 0;
+        std::string ksel_path;
+        if (auto_spec && !getenv("ULOOP_NO_PERSIST")) {
+            const char* home = getenv("HOME");
+            if (home) {
+                std::string dir = std::string(home) + "/.cache/undertow";
+                mkdir((std::string(home) + "/.cache").c_str(), 0755); mkdir(dir.c_str(), 0755);
+                ksel_path = dir + "/ksel-" + impl_->model_type + "-" + std::to_string(impl_->num_layers) + "x" +
+                            std::to_string(run_loops) + (impl_->exact_batch ? "-exact" : "-fast") + ".txt";
+                ksel.load(ksel_path);
+            }
+        }
 
         double tDec0 = now_sec();
+        impl_->gpu_ms = 0; impl_->n_cb = 0;
         uint64_t total_loops_executed = 0;
         uint64_t total_drafts = 0;
         uint64_t total_accepted = 0;
@@ -1143,7 +1450,7 @@ bool UloopEngine::generate(const UloopGenParams& params,
                         }
                         impl_->encode_q4_linear(cb, impl_->hBuf, impl_->lm_head, impl_->logitsBuf, K_actual);
                         impl_->encode_argmax(cb, K_actual);
-                        [cb commit]; [cb waitUntilCompleted];
+                        impl_->run(cb);
                         if (K_actual <= 8) ksel.t_full[K_actual] = KSel::ema(ksel.t_full[K_actual], (now_sec() - tB0) * 1e3);
                     } else {
                         ksum += K_self; kcount++;
@@ -1157,59 +1464,103 @@ bool UloopEngine::generate(const UloopGenParams& params,
                             if (!impl_->loop_final_norm) impl_->encode_rmsnorm(cb, impl_->hBuf, impl_->final_norm, impl_->hBuf, 1);
                             impl_->encode_q4_linear(cb, impl_->hBuf, impl_->lm_head, impl_->logitsBuf, 1);
                             impl_->encode_argmax(cb, 1);
-                            [cb commit]; [cb waitUntilCompleted];
+                            impl_->run(cb);
                             K_actual = 1u;
                             ksel.t_plain = KSel::ema(ksel.t_plain, (now_sec() - tStep0) * 1e3);
+                            if (getenv("ULOOP_PROF")) fprintf(stderr, "PROF plain wall=%.2f gpu=%.2f ms\n", (now_sec() - tStep0) * 1e3, (cb.GPUEndTime - cb.GPUStartTime) * 1e3);
                         } else {
                             // Self-Speculative Loop: draft K_self tokens via loop r=0 only, then batch-verify r=1..R-1!
                             did_r0_draft = true;
-                            float* hDraftPtr = (float*)impl_->hDraftBuf.contents;
-                            float* hCurPtr   = (float*)impl_->hBuf.contents;
-                            const int32_t* argPtr = (const int32_t*)impl_->argmaxBuf.contents;
-                            K_actual = 0;
-                            for (uint32_t k = 0; k < K_self; ++k) {
-                                const double tD0 = now_sec();
-                                impl_->read_embeddings_ssd(&draft_in[k], 1, hCurPtr);
-                                id<MTLCommandBuffer> cb = [impl_->cmdQ commandBuffer];
-                                impl_->encode_one_loop_pass(cb, 0, pos + k, 1);
-                                if (k + 1 < K_self) {
-                                    id<MTLBuffer> lmIn = impl_->hBuf;
-                                    if (!impl_->loop_final_norm) {
-                                        impl_->encode_rmsnorm(cb, impl_->hBuf, impl_->final_norm, impl_->xNorm, 1);
-                                        lmIn = impl_->xNorm;
+                            if (impl_->embBuf && impl_->pso_gather && impl_->pso_copy) {
+                                // GPU-resident step: drafts feed back through argmax -> tokBuf -> gather on the GPU,
+                                // and the verify is committed right behind them; one CPU wait per step (D17).
+                                const double tS0 = now_sec();
+                                const uint32_t D = impl_->hidden_size;
+                                int32_t* tokPtr = (int32_t*)impl_->tokBuf.contents;
+                                tokPtr[0] = draft_in[0];
+                                id<MTLCommandBuffer> cbD = [impl_->cmdQ commandBuffer];
+                                for (uint32_t k = 0; k < K_self; ++k) {
+                                    impl_->encode_gather(cbD, k, 1, impl_->hBuf);
+                                    impl_->encode_one_loop_pass(cbD, 0, pos + k, 1);
+                                    impl_->encode_copy(cbD, impl_->hBuf, 0, impl_->hDraftBuf, (size_t)k * D, D);
+                                    if (k + 1 < K_self) {
+                                        id<MTLBuffer> lmIn = impl_->hBuf;
+                                        if (!impl_->loop_final_norm) {
+                                            impl_->encode_rmsnorm(cbD, impl_->hBuf, impl_->final_norm, impl_->xNorm, 1);
+                                            lmIn = impl_->xNorm;
+                                        }
+                                        impl_->encode_q4_linear(cbD, lmIn, impl_->lm_head, impl_->logitsBuf, 1);
+                                        impl_->encode_argmax_to(cbD, 1, impl_->tokBuf, (size_t)(k + 1) * 4);
                                     }
-                                    impl_->encode_q4_linear(cb, lmIn, impl_->lm_head, impl_->logitsBuf, 1);
-                                    impl_->encode_argmax(cb, 1);
                                 }
-                                [cb commit]; [cb waitUntilCompleted];
+                                impl_->end_enc(); [cbD commit];
+                                K_actual = K_self;
+                                id<MTLCommandBuffer> cbV = [impl_->cmdQ commandBuffer];
+                                impl_->encode_copy(cbV, impl_->hDraftBuf, 0, impl_->hBuf, 0, K_actual * D);
+                                for (uint32_t r = 1; r < run_loops; ++r) impl_->encode_one_loop_pass(cbV, r, pos, K_actual);
+                                if (!impl_->loop_final_norm)
+                                    impl_->encode_rmsnorm(cbV, impl_->hBuf, impl_->final_norm, impl_->hBuf, K_actual);
+                                impl_->encode_q4_linear(cbV, impl_->hBuf, impl_->lm_head, impl_->logitsBuf, K_actual);
+                                impl_->encode_argmax(cbV, K_actual);
+                                impl_->end_enc(); [cbV commit]; [cbV waitUntilCompleted];
+                                const double wall = (now_sec() - tS0) * 1e3;
+                                const double gD = (cbD.GPUEndTime - cbD.GPUStartTime) * 1e3, gV = (cbV.GPUEndTime - cbV.GPUStartTime) * 1e3;
+                                impl_->gpu_ms += gD + gV; impl_->n_cb += 2;
+                                for (uint32_t k = 1; k < K_actual; ++k) draft_in[k] = tokPtr[k];
+                                // Split the step's wall time by GPU share so KSel keeps comparable costs.
+                                const double sD = (gD + gV) > 0 ? gD / (gD + gV) : 0.5;
+                                ksel.t_dpass = KSel::ema(ksel.t_dpass, wall * sD / K_self);
+                                if (K_actual >= 2 && K_actual <= 8)
+                                    ksel.t_verify[K_actual] = KSel::ema(ksel.t_verify[K_actual], wall * (1.0 - sD));
+                            } else {
+                                float* hDraftPtr = (float*)impl_->hDraftBuf.contents;
+                                float* hCurPtr   = (float*)impl_->hBuf.contents;
+                                const int32_t* argPtr = (const int32_t*)impl_->argmaxBuf.contents;
+                                K_actual = 0;
+                                for (uint32_t k = 0; k < K_self; ++k) {
+                                    const double tD0 = now_sec();
+                                    impl_->read_embeddings_ssd(&draft_in[k], 1, hCurPtr);
+                                    id<MTLCommandBuffer> cb = [impl_->cmdQ commandBuffer];
+                                    impl_->encode_one_loop_pass(cb, 0, pos + k, 1);
+                                    if (k + 1 < K_self) {
+                                        id<MTLBuffer> lmIn = impl_->hBuf;
+                                        if (!impl_->loop_final_norm) {
+                                            impl_->encode_rmsnorm(cb, impl_->hBuf, impl_->final_norm, impl_->xNorm, 1);
+                                            lmIn = impl_->xNorm;
+                                        }
+                                        impl_->encode_q4_linear(cb, lmIn, impl_->lm_head, impl_->logitsBuf, 1);
+                                        impl_->encode_argmax(cb, 1);
+                                    }
+                                    impl_->run(cb);
 
-                                if (k + 1 < K_self) ksel.t_dpass = KSel::ema(ksel.t_dpass, (now_sec() - tD0) * 1e3);
-                                // Save exact post-r0 hidden state (exact input to r=1!)
-                                memcpy(hDraftPtr + (size_t)k * impl_->hidden_size, hCurPtr, (size_t)impl_->hidden_size * 4);
-                                K_actual = k + 1;
+                                    if (k + 1 < K_self) ksel.t_dpass = KSel::ema(ksel.t_dpass, (now_sec() - tD0) * 1e3);
+                                    // Save exact post-r0 hidden state (exact input to r=1!)
+                                    memcpy(hDraftPtr + (size_t)k * impl_->hidden_size, hCurPtr, (size_t)impl_->hidden_size * 4);
+                                    K_actual = k + 1;
 
-                                if (k + 1 < K_self) {
-                                    int32_t dtok = argPtr[0];
-                                    if (is_eos(dtok)) break;
-                                    draft_in[k + 1] = dtok;
+                                    if (k + 1 < K_self) {
+                                        int32_t dtok = argPtr[0];
+                                        if (is_eos(dtok)) break;
+                                        draft_in[k + 1] = dtok;
+                                    }
                                 }
-                            }
 
-                            // Parallel batched verify of loops r=1..R-1 + lm_head + GPU argmax for all K_actual tokens in ONE pass!
-                            const double tV0 = now_sec();
-                            memcpy(hCurPtr, hDraftPtr, (size_t)K_actual * impl_->hidden_size * 4);
-                            id<MTLCommandBuffer> cb = [impl_->cmdQ commandBuffer];
-                            for (uint32_t r = 1; r < run_loops; ++r) {
-                                impl_->encode_one_loop_pass(cb, r, pos, K_actual);
+                                // Parallel batched verify of loops r=1..R-1 + lm_head + GPU argmax for all K_actual tokens in ONE pass!
+                                const double tV0 = now_sec();
+                                memcpy(hCurPtr, hDraftPtr, (size_t)K_actual * impl_->hidden_size * 4);
+                                id<MTLCommandBuffer> cb = [impl_->cmdQ commandBuffer];
+                                for (uint32_t r = 1; r < run_loops; ++r) {
+                                    impl_->encode_one_loop_pass(cb, r, pos, K_actual);
+                                }
+                                if (!impl_->loop_final_norm) {
+                                    impl_->encode_rmsnorm(cb, impl_->hBuf, impl_->final_norm, impl_->hBuf, K_actual);
+                                }
+                                impl_->encode_q4_linear(cb, impl_->hBuf, impl_->lm_head, impl_->logitsBuf, K_actual);
+                                impl_->encode_argmax(cb, K_actual);
+                                impl_->run(cb);
+                                if (K_actual >= 2 && K_actual <= 8)
+                                    ksel.t_verify[K_actual] = KSel::ema(ksel.t_verify[K_actual], (now_sec() - tV0) * 1e3);
                             }
-                            if (!impl_->loop_final_norm) {
-                                impl_->encode_rmsnorm(cb, impl_->hBuf, impl_->final_norm, impl_->hBuf, K_actual);
-                            }
-                            impl_->encode_q4_linear(cb, impl_->hBuf, impl_->lm_head, impl_->logitsBuf, K_actual);
-                            impl_->encode_argmax(cb, K_actual);
-                            [cb commit]; [cb waitUntilCompleted];
-                            if (K_actual >= 2 && K_actual <= 8)
-                                ksel.t_verify[K_actual] = KSel::ema(ksel.t_verify[K_actual], (now_sec() - tV0) * 1e3);
                         }
                     }
 
@@ -1271,7 +1622,7 @@ bool UloopEngine::generate(const UloopGenParams& params,
                         for (uint32_t r = 0; r < run_loops; ++r) {
                             id<MTLCommandBuffer> cb = [impl_->cmdQ commandBuffer];
                             impl_->encode_one_loop_pass(cb, r, pos, 1);
-                            [cb commit]; [cb waitUntilCompleted];
+                            impl_->run(cb);
 
                             float lam = impl_->eval_exit_gate_cpu((const float*)impl_->hBuf.contents);
                             float p_exit = (r + 1 < run_loops) ? (lam * rem_prob) : rem_prob;
@@ -1285,7 +1636,7 @@ bool UloopEngine::generate(const UloopGenParams& params,
                         id<MTLCommandBuffer> cb = [impl_->cmdQ commandBuffer];
                         if (!impl_->loop_final_norm) impl_->encode_rmsnorm(cb, impl_->hBuf, impl_->final_norm, impl_->hBuf, 1);
                         impl_->encode_q4_linear(cb, impl_->hBuf, impl_->lm_head, impl_->logitsBuf, 1);
-                        [cb commit]; [cb waitUntilCompleted];
+                        impl_->run(cb);
                     } else {
                         id<MTLCommandBuffer> cb = [impl_->cmdQ commandBuffer];
                         for (uint32_t r = 0; r < run_loops; ++r) {
@@ -1293,7 +1644,9 @@ bool UloopEngine::generate(const UloopGenParams& params,
                         }
                         if (!impl_->loop_final_norm) impl_->encode_rmsnorm(cb, impl_->hBuf, impl_->final_norm, impl_->hBuf, 1);
                         impl_->encode_q4_linear(cb, impl_->hBuf, impl_->lm_head, impl_->logitsBuf, 1);
-                        [cb commit]; [cb waitUntilCompleted];
+                        const double tq = now_sec();
+                        impl_->run(cb);
+                        if (getenv("ULOOP_PROF")) fprintf(stderr, "PROF base wall=%.2f gpu=%.2f ms\n", (now_sec() - tq) * 1e3, (cb.GPUEndTime - cb.GPUStartTime) * 1e3);
                     }
 
                     total_loops_executed += loops_used;
@@ -1306,6 +1659,10 @@ bool UloopEngine::generate(const UloopGenParams& params,
         }
 
         st.decode_sec = now_sec() - tDec0;
+        if (getenv("ULOOP_PROF"))
+            fprintf(stderr, "PROF decode wall=%.1f ms gpu=%.1f ms (%.0f%%) cmdbufs=%llu tokens=%d\n", st.decode_sec * 1e3,
+                    impl_->gpu_ms, 100.0 * impl_->gpu_ms / std::max(1e-9, st.decode_sec * 1e3),
+                    (unsigned long long)impl_->n_cb, st.generated_tokens);
         st.decode_tok_s = (st.decode_sec > 0 && st.generated_tokens > 1)
             ? (double)(st.generated_tokens - 1) / st.decode_sec : 0.0;
         st.avg_loops_per_tok = (st.generated_tokens > 1)
@@ -1316,6 +1673,7 @@ bool UloopEngine::generate(const UloopGenParams& params,
         st.swapouts_delta = get_swapouts() - sw0;
         st.thermal_end = thermal_str();
 
+        if (use_spec && auto_spec && !ksel_path.empty()) ksel.save(ksel_path);
         if (use_spec && auto_spec && getenv("ULOOP_KSEL_TRACE")) {
             fprintf(stderr, "KSEL t_plain=%.2f t_dpass=%.2f verify:", ksel.t_plain, ksel.t_dpass);
             for (uint32_t k = 2; k <= k_max; ++k) fprintf(stderr, " %u:%.2f", k, ksel.t_verify[k]);

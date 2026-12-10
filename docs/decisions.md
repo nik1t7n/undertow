@@ -450,3 +450,54 @@ file behind it, and the Stage 0 Talker run measured Q4 at 3.3% c0 / log-STFT cos
 Later list (Stage 2): release AuT after encoding and phase the Talker (target < 3.5 GiB duplex, < 2.6 GiB phased);
 FP16 or lazily committed KV; batched Thinker prefill; L -> L+1 expert prefetch with per-slot GPU fences once the
 per-layer sync is gone; memory governor; CodePredictor sampling on the GPU (now one sync per codebook); M5 measurements.
+
+## D17. Undertow-Loop Stage 3: split-K verify, split attention, GPU-resident drafts, load-time kernel tuning
+
+Context. After D16 the self-speculative loop was exact but its batched verify cost 1.7-3.4x a T=1 step on the M5,
+so drafting paid only modestly. Stage 3 was developed on the Mac Studio (M3 Ultra, 800 GB/s, models packed there
+from the same HuggingFace sources with the same packer; weights.bin md5-identical to the M5 bundles) and then
+confirmed on the M5. Every number is a single spot run; the M5 runs had other sessions and 4-7 GB of swap in use.
+
+1. Split-K simdgroup-matrix GEMM for batched passes (`uloop_q4_g32_gemm_mma_sk`). A first MMA kernel (one
+   simdgroup walks the whole input for 32 rows) was 7-11x a T=1 GEMV on the Ultra for in_dim 5632-10752: on fast
+   hardware the serial k chain dominates. Split-K gives each of 8 simdgroups an eighth of the input and sums the 8
+   partial tiles: T=8 costs 1.05-2.25x a T=1 GEMV on the Ultra (bit-exact kernel 2.5-7.4x) and 0.9-1.7x on the M5.
+   Rejected (measured): a 4 KB staging tile (lower occupancy), half-precision staging (slower, rel. error 0.5),
+   16/32-token tiles (register spill, 25x slower), 8-row narrow MMA (dominated by split-K everywhere).
+2. The batched kernel is chosen per matrix shape and width (2, 3-4, 5-8) by timing the candidates at load with GPU
+   timestamps (`tune_batched`, 120-210 ms). The winners differ by machine: the M5 picks the unsplit 32-row MMA for
+   some vocabulary heads, the Ultra split-K; width 2 goes to the bit-exact kernel on both. Fast mode matches plain
+   decode to float rounding (max rel. 1.5e-3 per matmul); on every task run both models produced the same text as
+   plain decode anyway. `--exact` keeps the bit-exact kernel everywhere.
+3. Attention splits positions across 8/16/32 simdgroups per head with an online-softmax merge
+   (`gqa_attn_d128_split`), replacing a kernel that walked every position in one dependent chain. Ouro on the Ultra
+   at a 3.6K context: decode 5.2 -> 53 tok/s, prefill 77 -> 385 tok/s. The simdgroup count is tuned at load for
+   short and long contexts (`tune_attn`); the KV range it reads is filled first, because untouched lazy pages map
+   one shared zero page and made long contexts look free. The split depends only on position, never on T, so
+   T=1 and batched passes agree.
+4. GPU-resident draft chain: the embedding file is mapped read-only and wrapped as a Metal buffer (file-backed, not
+   app memory); argmax writes drafted ids to a buffer that the next pass gathers from, and the verify is committed
+   right behind the drafts. One CPU wait per step instead of K+1; Ouro on the Ultra +20-27% on JSON and code.
+5. Selector (KSel) fixes: acceptance uses an optimistic prior worth 2 observations (a single early miss used to
+   zero p(j), lock plain decode and back probes off to 512 steps; probe gap now capped at 128); auto width up to 8
+   (on the Ultra a verify costs the same at width 2..8); measurements persist between requests in
+   ~/.cache/undertow/ksel-<model>-<L>x<R>-<mode>.txt so short answers start from known costs.
+6. Smaller items: one concurrent compute encoder per command buffer with explicit barriers (q/k/v and gate/up
+   overlap); fused T=1 kernels for gate+up+SiLU and Q+K+V (bit-identical, no measurable gain on either machine,
+   kept because they cut 4 dispatches per layer); a prompt longer than the context window is now refused (a
+   5341-token prompt at max_seq 4096 silently wrote past the KV buffer).
+   Rejected: weight pinning (residency set + mlock) gave nothing, the 16-58 ms variance came from GPU contention;
+   drafting with only the first d layers of loop 0 (verify finishing the loop exactly) collapsed acceptance to
+   ~0% already at 18 of 24 layers on Ouro, the head reads only a finished loop.
+
+Results, tok/s, plain -> auto (fast mode), same build:
+  Mac Studio: Ouro math 73 -> 126-131, ru_json 77 -> 121-150, code 66 -> 100-105; Nanbeige code 103 -> 269-318,
+  ru_json 104 -> 119-123, math/reply/tool within -10..+5%; prefill Ouro ~480-510 tok/s.
+  M5: Nanbeige code 18.4 -> 68.0, Ouro math 27.2 -> 45.8, ru_json 26.1 -> 54.7. Stage 2 build vs this build on the
+  M5: short prompt prefill 51 -> 205 tok/s and plain decode 28 -> 35; 1.8K context decode 9.1 -> 21.2, prefill 57 -> 94.
+  Nanbeige passes 5/5 tasks in every mode on both machines.
+
+Where the time goes now (Ultra, Ouro, plain step 11.4 ms vs 3.8 ms memory floor): ~10 dependent stages per layer at
+~10 us each. Later list: fold RMSNorm and residual adds into the neighbouring matmuls (10 -> 6-8 stages); draft and
+verify overlap on the GPU; 8-bit KV for long contexts on the M5; a drafting policy for prose on Nanbeige (its r=0
+draft costs half a step, context drafts pay only on code/JSON).

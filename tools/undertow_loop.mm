@@ -20,6 +20,7 @@ static void usage(const char* prog) {
             "  --seed N              RNG seed (default: 42)\n"
             "  --spec-k N            Self-Speculative Loop batch size (-1=auto, 0=off, 2..8=fixed, default: -1)\n"
             "  --no-burst            Disable BurstEdit context n-gram drafting\n"
+            "  --exact               Batched passes bit-identical to plain decode (slower)\n"
             "  --no-thinking         Disable thinking trace\n"
             "  --raw                 Send prompt verbatim without chat template\n"
             "  --shader PATH         Path to uloop_kernels.metal\n",
@@ -50,6 +51,7 @@ int main(int argc, char** argv) {
         else if (a == "--seed")           p.seed = strtoull(need("--seed").c_str(), nullptr, 10);
         else if (a == "--spec-k")         p.spec_k = atoi(need("--spec-k").c_str());
         else if (a == "--no-burst")       p.enable_burst_edit = false;
+        else if (a == "--exact")          p.exact_batch = true;
         else if (a == "--no-thinking")    p.enable_thinking = false;
         else if (a == "--raw")            p.raw_prompt = true;
         else if (a == "--shader")         shader = need("--shader");

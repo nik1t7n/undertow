@@ -20,6 +20,7 @@ struct UloopGenParams {
     bool raw_prompt = false;         // skip chat template wrapping
     int spec_k = -1;                 // Self-Speculative Loop width (-1=auto physics, 0=off, 2..8=fixed)
     bool enable_burst_edit = true;   // Context n-gram BurstEdit drafting
+    bool exact_batch = false;        // batched passes bit-identical to T=1 decode (slower GEMM)
     bool verbose = true;
     bool json_events = false;
 };

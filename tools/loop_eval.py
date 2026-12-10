@@ -9,7 +9,7 @@ naming the right function and argument), not string matches on one phrasing.
 import json, re, subprocess, sys, argparse
 
 CLI = "out/undertow_loop"
-MODES = {"base": ["--spec-k", "0", "--no-burst"], "auto": [], "auto_noburst": ["--no-burst"],
+MODES = {"base": ["--spec-k", "0", "--no-burst"], "auto": [], "auto_exact": ["--exact"], "auto_noburst": ["--no-burst"],
          "k2": ["--spec-k", "2"], "k3": ["--spec-k", "3"], "k4": ["--spec-k", "4"], "k6": ["--spec-k", "6"]}
 
 def first_json(t):

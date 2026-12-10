@@ -369,6 +369,61 @@ kernel void uloop_q4_g32_gemm_mma_sk(
     }
 }
 
+// Prefill GEMM for wide chunks (T > 8): a threadgroup owns 32 rows x 32 tokens. Its 128 threads dequantize one
+// Q4 group of the 32 rows (32 x 32 weights, 4 KB) into threadgroup memory once, and each of the 4 simdgroups runs
+// its own 8 tokens through it, so the weights are read and unpacked once per 32 tokens instead of once per 8.
+// Token blocks are the fastest grid axis: the blocks sharing a row range run side by side and share it in cache.
+// Same per-element arithmetic as the MMA kernels (fast mode, float rounding, not bits) (D19).
+kernel void uloop_q4_g32_gemm_pf(
+    device const float* x [[buffer(0)]], device const uint* qdata [[buffer(1)]],
+    device const half* scales [[buffer(2)]], device const half* biases [[buffer(3)]],
+    device float* y [[buffer(4)]], constant uint& out_d [[buffer(5)]],
+    constant uint& in_d [[buffer(6)]], constant uint& T [[buffer(7)]],
+    uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]], uint tid [[thread_index_in_threadgroup]])
+{
+    threadgroup float wt[4 * 256];                    // [word w][k n][row r] = W[row][g*32 + w*8 + n]
+    const uint t0 = tg.x * 32u + sg * 8u;
+    const uint rbase = tg.y * 32u;
+    const uint ng = in_d >> 5;
+    const uint lrow = tid & 31u, lw = tid >> 5;
+    const uint grow = min(rbase + lrow, out_d - 1u);
+    device const uint* wq = qdata + size_t(grow) * ng * 4u;
+    device const half* srow = scales + size_t(grow) * ng;
+    device const half* brow = biases + size_t(grow) * ng;
+    device const float* xs = x + size_t(t0 < T ? t0 : 0u) * in_d;   // a tile past T computes garbage, not stored
+    simdgroup_float8x8 acc[4];
+    for (uint c = 0; c < 4u; ++c) acc[c] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    for (uint g = 0; g < ng; ++g) {
+        const uint u = wq[g * 4u + lw];
+        const float sc = float(srow[g]), bi = float(brow[g]);
+        #pragma unroll
+        for (uint n = 0; n < 8u; ++n) wt[lw * 256u + n * 32u + lrow] = float((u >> (4u * n)) & 15u) * sc + bi;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const uint kb = g << 5;
+        #pragma unroll
+        for (uint w = 0; w < 4u; ++w) {
+            simdgroup_float8x8 a;
+            simdgroup_load(a, xs + kb + w * 8u, in_d);
+            #pragma unroll
+            for (uint c = 0; c < 4u; ++c) {
+                simdgroup_float8x8 b;
+                simdgroup_load(b, wt + w * 256u + c * 8u, 32);
+                simdgroup_multiply_accumulate(acc[c], a, b, acc[c]);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    for (uint c = 0; c < 4u; ++c) simdgroup_store(acc[c], wt + sg * 256u + c * 8u, 32);   // [t i][row]
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    if (rbase + lane < out_d) {
+        for (uint i = 0; i < 8u; ++i) {
+            const uint t = t0 + i;
+            if (t < T) y[size_t(t) * out_d + rbase + lane] = wt[sg * 256u + i * 32u + lane];
+        }
+    }
+}
+
 // Fast GPU Argmax per row in [T, V] -> out_ids[T] (avoids scanning 166K floats on CPU!)
 kernel void uloop_argmax_f32(
     device const float* logits  [[buffer(0)]],
@@ -649,6 +704,62 @@ kernel void NAME( \
 ULOOP_ATTN_KERNEL(uloop_gqa_attn_d128_s8, 8)
 ULOOP_ATTN_KERNEL(uloop_gqa_attn_d128_s16, 16)
 ULOOP_ATTN_KERNEL(uloop_gqa_attn_d128_s32, 32)
+
+// Prefill attention for wide chunks: a threadgroup takes 8 query tokens of one head, so every K/V row it reads
+// from the cache serves 8 queries instead of 1 (the per-token kernel re-read the whole context for each prompt
+// token, which made long prompts attention-bound). 4 simdgroups split the positions; causal mask per query (D19).
+kernel void uloop_gqa_attn_prefill_q8(
+    device const float* Q [[buffer(0)]], device const half* K_cache [[buffer(1)]],
+    device const half* V_cache [[buffer(2)]], device float* Out [[buffer(3)]],
+    constant uint& T [[buffer(4)]], constant uint& pos0 [[buffer(5)]], constant uint& Hq [[buffer(6)]],
+    constant uint& Hkv [[buffer(7)]], constant uint& kv_slot [[buffer(8)]], constant uint& max_seq [[buffer(9)]],
+    uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    constexpr uint NSG = 4u, QB = 8u;
+    threadgroup float sm[NSG][QB], sl[NSG][QB];
+    threadgroup float4 sacc[NSG][QB][32];
+    const uint tb = tg.x * QB, hq = tg.y;
+    const uint hkv = hq / (Hq / Hkv);
+    const uint nq = min(QB, T - tb);
+    const float scale = 0.088388347648f;
+    float4 q[QB];
+    for (uint i = 0; i < QB; ++i)
+        q[i] = ((device const float4*)(Q + (size_t(tb + min(i, nq - 1u)) * Hq + hq) * 128u))[lane] * scale;
+    const size_t slot_base = size_t(kv_slot) * max_seq * Hkv * 128u;
+    const size_t pos_stride = size_t(Hkv) * 128u;
+    device const half* k_slot = K_cache + slot_base + size_t(hkv) * 128u;
+    device const half* v_slot = V_cache + slot_base + size_t(hkv) * 128u;
+    float m[QB], l[QB]; float4 acc[QB];
+    for (uint i = 0; i < QB; ++i) { m[i] = -1e30f; l[i] = 0.0f; acc[i] = float4(0.0f); }
+    const uint seq_end = pos0 + tb + nq;               // last query sees positions < seq_end
+    for (uint p = sg; p < seq_end; p += NSG) {
+        const float4 kv = float4(((device const half4*)(k_slot + size_t(p) * pos_stride))[lane]);
+        const float4 vv = float4(((device const half4*)(v_slot + size_t(p) * pos_stride))[lane]);
+        for (uint i = 0; i < QB; ++i) {
+            if (p > pos0 + tb + i) continue;            // causal (uniform across the simdgroup)
+            const float s = simd_sum(dot(q[i], kv));
+            const float mn = max(m[i], s);
+            const float a = exp(m[i] - mn), b = exp(s - mn);
+            l[i] = l[i] * a + b;
+            acc[i] = acc[i] * a + vv * b;
+            m[i] = mn;
+        }
+    }
+    for (uint i = 0; i < QB; ++i) {
+        if (lane == 0) { sm[sg][i] = m[i]; sl[sg][i] = l[i]; }
+        sacc[sg][i][lane] = acc[i];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    // simdgroup s merges queries s and s+4
+    for (uint i = sg; i < nq; i += NSG) {
+        float M = sm[0][i];
+        for (uint j = 1; j < NSG; ++j) M = max(M, sm[j][i]);
+        float L = 0.0f; float4 A = float4(0.0f);
+        for (uint j = 0; j < NSG; ++j) { const float w = exp(sm[j][i] - M); L += sl[j][i] * w; A += sacc[j][i][lane] * w; }
+        ((device float4*)(Out + (size_t(tb + i) * Hq + hq) * 128u))[lane] = A * (1.0f / max(L, 1e-12f));
+    }
+}
 
 // Small-T attention with RoPE and the KV write folded in (D18): one stage instead of two per layer. Q and the
 // new keys are rotated in registers (dims d and d+64 sit in lanes l and l^16), new positions are read from the

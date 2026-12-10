@@ -533,6 +533,10 @@ struct UloopEngine::Impl {
         [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     }
     bool fuse_t1 = getenv("ULOOP_NO_FUSE") == nullptr;
+    // Prompt tokens per prefill pass (D19). Wider chunks read the weights once per 32 tokens (uloop_q4_g32_gemm_pf).
+    uint32_t prefill_chunk = getenv("ULOOP_PREFILL_CHUNK") ? std::clamp(atoi(getenv("ULOOP_PREFILL_CHUNK")), 8, 256) : 128;
+    id<MTLComputePipelineState> pso_q4_pf = nil;
+    id<MTLComputePipelineState> pso_attn_pf = nil;
     // Batched GEMM kernel per (in_dim, out_dim): [width 2, width 3..4, width 5..8] -> 0 bit-exact rows4, 1 split-K MMA, 2 MMA
     std::unordered_map<uint64_t, std::array<uint8_t, 3>> bpick;
     uint8_t batched_pick(const Q4Ref& w, uint32_t T) const {
@@ -654,6 +658,20 @@ struct UloopEngine::Impl {
 
     void encode_q4_linear(id<MTLCommandBuffer> cb, id<MTLBuffer> x, const Q4Ref& w, id<MTLBuffer> y, uint32_t T) {
         id<MTLComputeCommandEncoder> enc = E(cb);
+        if (T > 8u) {   // wide prefill chunk
+            [enc setComputePipelineState:pso_q4_pf];
+            [enc setBuffer:x offset:0 atIndex:0];
+            [enc setBuffer:wBuf offset:w.q_off atIndex:1];
+            [enc setBuffer:wBuf offset:w.s_off atIndex:2];
+            [enc setBuffer:wBuf offset:w.b_off atIndex:3];
+            [enc setBuffer:y offset:0 atIndex:4];
+            [enc setBytes:&w.out_dim length:4 atIndex:5];
+            [enc setBytes:&w.in_dim length:4 atIndex:6];
+            [enc setBytes:&T length:4 atIndex:7];
+            B(enc);
+            [enc dispatchThreadgroups:MTLSizeMake((T + 31u) / 32u, (w.out_dim + 31u) / 32u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            return;
+        }
         if (T == 1u) {
             [enc setComputePipelineState:pso_q4_t1];
             [enc setBuffer:x offset:0 atIndex:0];
@@ -823,7 +841,8 @@ struct UloopEngine::Impl {
             }
             {
                 id<MTLComputeCommandEncoder> enc = E(cb);
-                [enc setComputePipelineState:pso_attn_n[attn_pick[ab]]];
+                const bool wide = T > 8u;   // prefill: 8 queries per threadgroup share each K/V read (D19)
+                [enc setComputePipelineState:wide ? pso_attn_pf : pso_attn_n[attn_pick[ab]]];
                 [enc setBuffer:qBuf offset:0 atIndex:0];
                 [enc setBuffer:kCache offset:0 atIndex:1];
                 [enc setBuffer:vCache offset:0 atIndex:2];
@@ -835,8 +854,11 @@ struct UloopEngine::Impl {
                 [enc setBytes:&kv_slot length:4 atIndex:8];
                 [enc setBytes:&max_seq length:4 atIndex:9];
                 B(enc);
-                [enc dispatchThreadgroups:MTLSizeMake(T, num_heads, 1)
-                                                             threadsPerThreadgroup:MTLSizeMake(32u * (8u << attn_pick[ab]), 1, 1)];
+                if (wide)
+                    [enc dispatchThreadgroups:MTLSizeMake((T + 7u) / 8u, num_heads, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                else
+                    [enc dispatchThreadgroups:MTLSizeMake(T, num_heads, 1)
+                        threadsPerThreadgroup:MTLSizeMake(32u * (8u << attn_pick[ab]), 1, 1)];
             }
             }
             encode_q4_linear(cb, attnOut, lay.o_proj, projOut, T);
@@ -994,6 +1016,8 @@ bool UloopEngine::load_bundle(const std::string& bundle_dir,
         impl_->pso_argmax      = mkPso(@"uloop_argmax_f32");
         impl_->pso_rmsnorm     = mkPso(@"uloop_rmsnorm_f32");
         impl_->pso_add_norm    = mkPso(@"uloop_add_norm_f32");
+        impl_->pso_q4_pf       = mkPso(@"uloop_q4_g32_gemm_pf");
+        impl_->pso_attn_pf     = mkPso(@"uloop_gqa_attn_prefill_q8");
         impl_->pso_silu_mul    = mkPso(@"uloop_silu_mul_f32");
         impl_->pso_rope_kv     = mkPso(@"uloop_rope_kv_write");
         impl_->pso_attn_n[0]   = mkPso(@"uloop_gqa_attn_d128_s8");
@@ -1089,9 +1113,10 @@ bool UloopEngine::load_bundle(const std::string& bundle_dir,
         impl_->vCache = lazy_buf(kv_bytes);
         if (!impl_->kCache || !impl_->vCache) { fprintf(stderr, "KV allocation failed\n"); return false; }
 
-        const uint32_t maxT = 8;
+        // Activations hold a whole prefill chunk; logits and drafts stay at the 8-token verify width.
+        const uint32_t maxT = impl_->prefill_chunk;
         impl_->hBuf      = [impl_->dev newBufferWithLength:(size_t)maxT * impl_->hidden_size * 4 options:MTLResourceStorageModeShared];
-        impl_->hDraftBuf = [impl_->dev newBufferWithLength:(size_t)maxT * impl_->hidden_size * 4 options:MTLResourceStorageModeShared];
+        impl_->hDraftBuf = [impl_->dev newBufferWithLength:(size_t)8 * impl_->hidden_size * 4 options:MTLResourceStorageModeShared];
         impl_->xNorm     = [impl_->dev newBufferWithLength:(size_t)maxT * impl_->hidden_size * 4 options:MTLResourceStorageModePrivate];
         impl_->qBuf      = [impl_->dev newBufferWithLength:(size_t)maxT * impl_->num_heads * impl_->head_dim * 4 options:MTLResourceStorageModePrivate];
         impl_->kBuf      = [impl_->dev newBufferWithLength:(size_t)maxT * impl_->num_kv_heads * impl_->head_dim * 4 options:MTLResourceStorageModePrivate];
@@ -1100,8 +1125,8 @@ bool UloopEngine::load_bundle(const std::string& bundle_dir,
         impl_->projOut   = [impl_->dev newBufferWithLength:(size_t)maxT * impl_->hidden_size * 4 options:MTLResourceStorageModePrivate];
         impl_->gateBuf   = [impl_->dev newBufferWithLength:(size_t)maxT * impl_->inter_size * 4 options:MTLResourceStorageModePrivate];
         impl_->upBuf     = [impl_->dev newBufferWithLength:(size_t)maxT * impl_->inter_size * 4 options:MTLResourceStorageModePrivate];
-        impl_->logitsBuf = [impl_->dev newBufferWithLength:(size_t)maxT * impl_->vocab_size * 4 options:MTLResourceStorageModeShared];
-        impl_->argmaxBuf = [impl_->dev newBufferWithLength:(size_t)maxT * 4 options:MTLResourceStorageModeShared];
+        impl_->logitsBuf = [impl_->dev newBufferWithLength:(size_t)8 * impl_->vocab_size * 4 options:MTLResourceStorageModeShared];
+        impl_->argmaxBuf = [impl_->dev newBufferWithLength:(size_t)8 * 4 options:MTLResourceStorageModeShared];
         impl_->tokBuf    = [impl_->dev newBufferWithLength:16 * 4 options:MTLResourceStorageModeShared];
         {
             struct stat est;
@@ -1199,13 +1224,13 @@ bool UloopEngine::generate(const UloopGenParams& params,
         impl_->kv_ids.clear();
         st.reused_tokens = (int)reuse;
 
-        // Phase 1: Batched prefill in chunks of up to 8 tokens!
+        // Phase 1: batched prefill, prefill_chunk tokens per pass
         double tPre0 = now_sec();
         uint32_t pos = reuse;
         const uint32_t n_prompt = (uint32_t)ids.size();
         while (pos < n_prompt) {
             @autoreleasepool {
-                uint32_t chunk = std::min<uint32_t>(8u, n_prompt - pos);
+                uint32_t chunk = std::min<uint32_t>(impl_->prefill_chunk, n_prompt - pos);
                 impl_->read_embeddings_ssd(ids.data() + pos, chunk, (float*)impl_->hBuf.contents);
                 id<MTLCommandBuffer> cb = [impl_->cmdQ commandBuffer];
                 for (uint32_t r = 0; r < run_loops; ++r) {

@@ -618,3 +618,30 @@ Later list: Thinker 15 tok/s at the laptop budget (prefetch next-layer experts a
 for -37% bytes, warm-start hot-expert profile, hotness-aware eviction); first audio on the laptop budget (approximate
 prefill); voice in undertowd on the main port 7842 (the test node runs on 7843); voice on the laptop's own engine in the
 app; conversation memory across voice turns; a push-to-talk hotkey outside the app.
+
+## D20. Undertow-Loop: wide prefill chunks, chats that outgrow the window
+
+Problem. After D18 the app read a prompt at ~200 tok/s on the M5 for short prompts and 73 tok/s for a 2.8K-token
+one (Ouro), so a pasted document took 40 s before the first word. Two causes, measured separately: prefill went
+in chunks of 8 tokens, so every weight was read and unpacked once per 8 prompt tokens, and attention ran one
+threadgroup per prompt token, so each prompt token re-read the whole context (quadratic K/V traffic).
+
+1. `uloop_q4_g32_gemm_pf` for chunks above 8 tokens: a threadgroup owns 32 rows x 32 tokens, its 128 threads
+   unpack one Q4 group of the 32 rows into threadgroup memory once and 4 simdgroups run 8 tokens each through it.
+   Token blocks are the fastest grid axis so blocks sharing a row range run together and share it in cache.
+2. `uloop_gqa_attn_prefill_q8`: 8 query tokens per threadgroup, so each K/V row read from the cache serves 8 queries;
+   4 simdgroups split positions with an online softmax and merge at the end, causal mask per query.
+3. Prefill chunk 128 by default (`ULOOP_PREFILL_CHUNK`, 8-256); activation buffers sized to it, logits and drafts
+   stay at the 8-token verify width.
+
+Measured, M5 (Ouro 2811-token prompt): chunk 8 73 tok/s; chunk 64 with only the GEMM 103; with the attention kernel
+191; chunk 128 217 (x3.0). Ouro 1821 tokens 98 -> 239 tok/s; Nanbeige 1346 tokens 121 -> 179 tok/s. Short prompt
+(52 tokens) 170 -> 229 tok/s. On the M3 Ultra prefill was already compute-bound (Ouro 391 -> 410, Nanbeige 513 ->
+513). Chunk 32 gave 180, 64 gave 209, 128 gave 217 on M5. Generated text identical to the chunk-8 path on both models
+(120-token answers, M5); Ultra eval keeps parity in auto and exact modes (Nanbeige code exact 127 tok/s).
+
+4. Long chats: when a chat plus the reply budget no longer fits the context window, the bridge drops the oldest
+   whole turns (a user turn and what follows it) down to half the window at once, so the cached conversation is
+   re-read only at that moment and the next turns reuse it again. Checked: a 2781-token history in a 1024 window
+   answers with a 32-token prompt instead of an error. A single message larger than the window still returns a
+   clear error.

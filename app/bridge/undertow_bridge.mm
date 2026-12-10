@@ -345,10 +345,20 @@ int utow_loop_generate(UtowLoopHandle* h, const char* system_utf8, const char* c
     if (!h) { put_err(err_buf, err_cap, "no engine"); return 0; }
     UloopGenParams p = loop_params(system_utf8, roles, contents, n_turns, prompt_utf8, enable_thinking);
     p.max_tokens = max_tokens > 0 ? max_tokens : 1024;
+    // A chat that outgrows the window drops its oldest turns. It trims down to half the window at once, so the
+    // cached conversation is re-read only when that happens, not on every following turn.
+    const int max_seq = h->engine.max_seq();
+    const int reserve = std::min(p.max_tokens, max_seq / 4);
+    if (h->engine.count_tokens(p) + reserve >= max_seq) {
+        while (!p.history.empty() && h->engine.count_tokens(p) + reserve >= max_seq / 2) {
+            p.history.erase(p.history.begin());
+            while (!p.history.empty() && p.history.front().role != "user") p.history.erase(p.history.begin());
+        }
+    }
     const int need = h->engine.count_tokens(p);
-    if (need >= h->engine.max_seq()) {
-        put_err(err_buf, err_cap, "The conversation is " + std::to_string(need) + " tokens, the context window is " +
-                std::to_string(h->engine.max_seq()) + ". Start a new chat or raise the context limit.");
+    if (need + 1 >= max_seq) {
+        put_err(err_buf, err_cap, "The message is " + std::to_string(need) + " tokens, the context window is " +
+                std::to_string(max_seq) + ". Shorten it or raise the context limit.");
         return 0;
     }
     UloopGenStats st;

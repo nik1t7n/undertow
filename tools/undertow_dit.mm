@@ -10,6 +10,7 @@ static void usage(const char* prog) {
             "Options:\n"
             "  --prompt TEXT        Text prompt (or JSON structured prompt)\n"
             "  --ref PATH           Reference image (PNG/JPG) for editing\n"
+            "  --mask PATH          Grayscale edit mask PNG (white=edit, black=keep original)\n"
             "  --out PATH           Output PNG path (default: out.png)\n"
             "  --width N            Output width, multiple of 16 (default: 512)\n"
             "  --height N           Output height, multiple of 16 (default: 512)\n"
@@ -39,6 +40,7 @@ int main(int argc, char** argv) {
         };
         if (a == "--prompt")          p.prompt = need("--prompt");
         else if (a == "--ref")        p.ref_image_path = need("--ref");
+        else if (a == "--mask")       p.mask_image_path = need("--mask");
         else if (a == "--out")        p.out_image_path = need("--out");
         else if (a == "--width")      p.width = atoi(need("--width").c_str());
         else if (a == "--height")     p.height = atoi(need("--height").c_str());

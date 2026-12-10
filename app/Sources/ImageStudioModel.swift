@@ -138,6 +138,32 @@ final class ImageStudioViewModel: ObservableObject {
     @Published var searchQuery: String = ""
     @Published var showAddNodeSheet: Bool = false
 
+    // Interactive Region Selection & Apple Vision Masking
+    @Published var isBrushMode: Bool = false
+    @Published var isEraser: Bool = false
+    @Published var brushRadius: CGFloat = 0.055
+    @Published var maskStrokes: [MaskStroke] = []
+    @Published var maskBaseCG: CGImage? = nil
+    @Published var maskBasePreview: NSImage? = nil
+    @Published var invertBaseMask: Bool = false
+    @Published var isSegmenting: Bool = false
+    @Published var maskKindLabel: String = "" // "", "Background", "Subject", "Selected area"
+
+    var hasMask: Bool {
+        maskBaseCG != nil || !maskStrokes.isEmpty
+    }
+
+    /// The image currently on stage for viewing or editing
+    var activeCanvasImagePath: String? {
+        if let ref = refImagePath, FileManager.default.fileExists(atPath: ref) {
+            return ref
+        }
+        if let rec = selectedRecord, FileManager.default.fileExists(atPath: rec.imagePath) {
+            return rec.imagePath
+        }
+        return nil
+    }
+
     // Live generation state
     @Published var isGenerating: Bool = false
     @Published var currentPhase: String = "idle" // idle, text, ref, dit, vae
@@ -444,19 +470,145 @@ final class ImageStudioViewModel: ObservableObject {
         panel.canChooseDirectories = false
         panel.allowsMultipleSelection = false
         panel.allowedContentTypes = [.png, .jpeg, .tiff, .heic, .webP]
-        panel.prompt = "Use as Reference"
+        panel.prompt = "Open Photo to Edit"
         if panel.runModal() == .OK, let url = panel.url {
-            refImagePath = url.path
-            showToast("Reference attached")
+            loadPhotoForEditing(url.path)
         }
+    }
+
+    func loadPhotoForEditing(_ path: String) {
+        refImagePath = path
+        selectedRecordId = nil
+        clearMask()
+        showToast("Photo ready to edit")
     }
 
     func useRecordAsReference(_ rec: ImageGenerationRecord) {
         refImagePath = rec.imagePath
-        showToast("Loaded image as edit reference")
+        clearMask()
+        showToast("Ready to edit")
     }
 
-    func clearReference() { refImagePath = nil }
+    func clearReference() {
+        refImagePath = nil
+        clearMask()
+    }
+
+    func clearMask() {
+        maskStrokes = []
+        maskBaseCG = nil
+        maskBasePreview = nil
+        invertBaseMask = false
+        maskKindLabel = ""
+        isBrushMode = false
+        isEraser = false
+    }
+
+    func undoMaskStroke() {
+        if !maskStrokes.isEmpty {
+            maskStrokes.removeLast()
+            if !hasMask { maskKindLabel = "" }
+        } else if maskBaseCG != nil {
+            maskBaseCG = nil
+            maskBasePreview = nil
+            maskKindLabel = ""
+        }
+    }
+
+    func invertMaskSelection() {
+        guard let base = maskBaseCG else { return }
+        invertBaseMask.toggle()
+        maskBasePreview = VisionMaskEngine.makeTintedMaskPreview(baseMask: base, invertBase: invertBaseMask)
+        maskKindLabel = invertBaseMask ? "Background" : "Subject"
+    }
+
+    @discardableResult
+    func ensureEditSourceFromStage() -> String? {
+        if let ref = refImagePath, FileManager.default.fileExists(atPath: ref) { return ref }
+        if let rec = selectedRecord, FileManager.default.fileExists(atPath: rec.imagePath) {
+            refImagePath = rec.imagePath
+            return rec.imagePath
+        }
+        return nil
+    }
+
+    func runAutoMask(selectBackground: Bool) {
+        guard let src = ensureEditSourceFromStage() else {
+            showToast("Generate or drop a photo first")
+            return
+        }
+        isSegmenting = true
+        let finish: @Sendable (CGImage?, NSImage?) -> Void = { [weak self] cg, preview in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.isSegmenting = false
+                if let cg {
+                    self.maskBaseCG = cg
+                    self.invertBaseMask = selectBackground
+                    self.maskBasePreview = preview
+                    self.maskStrokes = []
+                    self.maskKindLabel = selectBackground ? "Background" : "Subject"
+                    self.isBrushMode = true
+                    self.showToast(selectBackground ? "Background selected - describe the new background" : "Subject selected - describe what to change")
+                } else {
+                    self.showToast("Could not detect subject - use Brush to highlight")
+                    self.isBrushMode = true
+                }
+            }
+        }
+        Task.detached(priority: .userInitiated) {
+            let cg = VisionMaskEngine.generateForegroundMask(imagePath: src)
+            let preview = cg.flatMap { VisionMaskEngine.makeTintedMaskPreview(baseMask: $0, invertBase: selectBackground) }
+            finish(cg, preview)
+        }
+    }
+
+    func removeBackgroundCutout() {
+        guard let src = ensureEditSourceFromStage() else {
+            showToast("Generate or drop a photo first")
+            return
+        }
+        isSegmenting = true
+        let recId = UUID()
+        let outPath = Self.rendersDir.appendingPathComponent("\(recId.uuidString).png").path
+        let basePrompt = selectedRecord?.prompt ?? URL(fileURLWithPath: src).deletingPathExtension().lastPathComponent
+        let w = settings.width
+        let h = settings.height
+        let finish: @Sendable (Bool, Double) -> Void = { [weak self] ok, dt in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.isSegmenting = false
+                if ok {
+                    let rec = ImageGenerationRecord(
+                        id: recId,
+                        prompt: "Transparent cutout - \(basePrompt)",
+                        imagePath: outPath,
+                        refImagePath: src,
+                        width: w,
+                        height: h,
+                        steps: 1,
+                        seed: 0,
+                        freezeCondPeriod: 0,
+                        bundleName: "Apple Vision ANE",
+                        stats: ImageGenTelemetry(totalSec: dt, nodeLabel: "This Mac (ANE)")
+                    )
+                    self.history.insert(rec, at: 0)
+                    self.selectedRecordId = rec.id
+                    self.refImagePath = nil
+                    self.clearMask()
+                    self.saveHistory()
+                    self.showToast(String(format: "Transparent PNG ready (%.2fs)", dt))
+                } else {
+                    self.showToast("Could not separate subject from background")
+                }
+            }
+        }
+        Task.detached(priority: .userInitiated) {
+            let t0 = CFAbsoluteTimeGetCurrent()
+            let ok = VisionMaskEngine.removeBackgroundToTransparentPNG(imagePath: src, outPath: outPath)
+            finish(ok, CFAbsoluteTimeGetCurrent() - t0)
+        }
+    }
 
     func deleteRecord(_ id: UUID) {
         if let idx = history.firstIndex(where: { $0.id == id }) {
@@ -478,19 +630,15 @@ final class ImageStudioViewModel: ObservableObject {
         showToast("Copied PNG to clipboard")
     }
 
-    func exportImage(_ rec: ImageGenerationRecord) {
+    func exportImage(_ rec: ImageGenerationRecord, format: ImageExportFormat = .png) {
         let panel = NSSavePanel()
-        panel.allowedContentTypes = [.png]
-        panel.nameFieldStringValue = "undertow-\(rec.width)x\(rec.height)-\(rec.seed).png"
+        panel.allowedContentTypes = [format.utType]
+        panel.nameFieldStringValue = "undertow-\(rec.width)x\(rec.height)-\(rec.seed).\(format.fileExtension)"
         if panel.runModal() == .OK, let dst = panel.url {
-            do {
-                if FileManager.default.fileExists(atPath: dst.path) {
-                    try FileManager.default.removeItem(at: dst)
-                }
-                try FileManager.default.copyItem(at: URL(fileURLWithPath: rec.imagePath), to: dst)
+            if VisionMaskEngine.exportImageFile(from: rec.imagePath, to: dst, format: format) {
                 showToast("Saved \(dst.lastPathComponent)")
-            } catch {
-                errorMessage = "Save failed: \(error.localizedDescription)"
+            } else {
+                errorMessage = "Could not export image as \(format.rawValue)."
             }
         }
     }
@@ -501,6 +649,9 @@ final class ImageStudioViewModel: ObservableObject {
 
     func newCanvas() {
         selectedRecordId = nil
+        refImagePath = nil
+        clearMask()
+        promptText = ""
         livePreviewImage = nil
         errorMessage = nil
     }
@@ -592,6 +743,12 @@ final class ImageStudioViewModel: ObservableObject {
         let nodeLabel = activeNodeDisplayName
         let bundleId = bundle.path
         let bundleName = bundle.name
+        let maskPngData: Data? = (capturedRef != nil && hasMask)
+            ? VisionMaskEngine.renderCompositeMaskPNG(
+                baseMask: maskBaseCG, invertBase: invertBaseMask,
+                strokes: maskStrokes, width: width, height: height
+            )
+            : nil
 
         errorMessage = nil
         isGenerating = true
@@ -656,6 +813,8 @@ final class ImageStudioViewModel: ObservableObject {
                 )
                 self.history.insert(rec, at: 0)
                 self.selectedRecordId = rec.id
+                self.refImagePath = nil
+                self.clearMask()
                 self.livePreviewImage = nil
                 self.imageRefreshToken = UUID()
                 self.saveHistory()
@@ -707,6 +866,9 @@ final class ImageStudioViewModel: ObservableObject {
                 if let b64 = Self.prepareCompressedRefBase64(path: ref, maxDim: max(width, height)) {
                     body["ref_image_b64"] = b64
                 }
+            }
+            if let md = maskPngData {
+                body["mask_image_b64"] = md.base64EncodedString()
             }
             guard let jsonData = try? JSONSerialization.data(withJSONObject: body) else {
                 onError("Failed to encode request")
@@ -834,6 +996,16 @@ final class ImageStudioViewModel: ObservableObject {
         let steps = settings.steps
         let freezePeriod = (capturedRef != nil) ? settings.freezeCondPeriod : 0
         let livePrev = settings.livePreviewEnabled
+        var maskLocalPath: String? = nil
+        if capturedRef != nil && hasMask,
+           let md = VisionMaskEngine.renderCompositeMaskPNG(
+               baseMask: maskBaseCG, invertBase: invertBaseMask,
+               strokes: maskStrokes, width: width, height: height
+           ) {
+            let mp = Self.rendersDir.appendingPathComponent("active-mask.png").path
+            try? md.write(to: URL(fileURLWithPath: mp), options: .atomic)
+            maskLocalPath = mp
+        }
 
         errorMessage = nil
         isGenerating = true
@@ -858,6 +1030,7 @@ final class ImageStudioViewModel: ObservableObject {
             "--json-events"
         ]
         if let ref = capturedRef, !ref.isEmpty { args.append(contentsOf: ["--ref", ref]) }
+        if let mp = maskLocalPath { args.append(contentsOf: ["--mask", mp]) }
         if freezePeriod > 0 { args.append(contentsOf: ["--freeze-cond", "\(freezePeriod)"]) }
         if livePrev { args.append(contentsOf: ["--live-preview", prevPath]) }
 

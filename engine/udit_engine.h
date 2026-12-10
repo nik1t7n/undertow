@@ -6,7 +6,8 @@
 
 struct UditGenParams {
     std::string prompt;
-    std::string ref_image_path; // empty for T2I, path to PNG/JPG for image editing
+    std::string ref_image_path;  // empty for T2I, path to PNG/JPG for image editing
+    std::string mask_image_path; // optional grayscale mask PNG (white=edit, black=keep locked) for region inpainting
     std::string out_image_path = "out.png";
     int width  = 512;           // multiple of 16 (32 for edit); default 512 for fast Stage 1 verify, supports up to 4096
     int height = 512;

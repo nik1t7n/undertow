@@ -301,6 +301,7 @@ class UndertowHandler(http.server.BaseHTTPRequestHandler):
         freeze_cond = max(0, min(20, int(req.get("freeze_cond", 0))))
         live_preview = bool(req.get("live_preview", True))
         ref_b64 = req.get("ref_image_b64")
+        mask_b64 = req.get("mask_image_b64")
 
         job_id = uuid.uuid4().hex[:16]
         job_dir = self.state.work_root / job_id
@@ -309,6 +310,7 @@ class UndertowHandler(http.server.BaseHTTPRequestHandler):
         out_jpg = job_dir / "out.jpg"
         prev_png = job_dir / "live.png"
         ref_path: Path | None = None
+        mask_path: Path | None = None
 
         if ref_b64:
             try:
@@ -318,6 +320,16 @@ class UndertowHandler(http.server.BaseHTTPRequestHandler):
             except Exception:
                 shutil.rmtree(job_dir, ignore_errors=True)
                 self._send_json(400, {"error": "Invalid base64 ref_image_b64"})
+                return
+
+        if mask_b64:
+            try:
+                raw_mask = base64.b64decode(mask_b64)
+                mask_path = job_dir / "mask.png"
+                mask_path.write_bytes(raw_mask)
+            except Exception:
+                shutil.rmtree(job_dir, ignore_errors=True)
+                self._send_json(400, {"error": "Invalid base64 mask_image_b64"})
                 return
 
         # Start SSE chunked response immediately
@@ -345,6 +357,8 @@ class UndertowHandler(http.server.BaseHTTPRequestHandler):
             ]
             if ref_path is not None:
                 cmd.extend(["--ref", str(ref_path)])
+            if mask_path is not None:
+                cmd.extend(["--mask", str(mask_path)])
             if freeze_cond > 0:
                 cmd.extend(["--freeze-cond", str(freeze_cond)])
             if live_preview:

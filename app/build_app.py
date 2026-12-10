@@ -113,6 +113,8 @@ def main():
         "-framework", "Metal",
         "-framework", "AppKit",
         "-framework", "SwiftUI",
+        "-framework", "Vision",
+        "-framework", "CoreImage",
     ]
     run(cmd)
 

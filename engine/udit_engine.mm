@@ -1557,6 +1557,54 @@ struct UditEngine::Impl {
         out_z.resize((size_t)num_img * dit_in_ch);
         for (float& v : out_z) v = norm01(rng);
 
+        // Optional Flow-Matching Latent Region Masking (--mask: white=edit, black=lock reference pixels)
+        std::vector<float> z_noise_init;
+        std::vector<float> z_ref_clean;
+        std::vector<float> mask_sub; // [num_img * 4] in [0..1] (8x8px latent sub-patch granularity)
+        bool has_mask = false;
+        if (!params.mask_image_path.empty() && !ref_fp16.empty() && ref_gh * 2 == grid_h && ref_gw * 2 == grid_w) {
+            std::vector<float> mrgb;
+            int mW = grid_w * 2, mH = grid_h * 2;
+            if (load_rgb_image_resized(params.mask_image_path, mW, mH, mrgb)) {
+                z_noise_init = out_z;
+                z_ref_clean.assign((size_t)num_img * 128, 0.0f);
+                for (int rh = 0; rh < ref_gh; ++rh) {
+                    for (int rw = 0; rw < ref_gw; ++rw) {
+                        size_t rtok = (size_t)rh * ref_gw + rw;
+                        for (int ph = 0; ph < 4; ++ph) {
+                            for (int pw = 0; pw < 4; ++pw) {
+                                int oh = rh * 2 + (ph / 2), ow = rw * 2 + (pw / 2);
+                                int oph = ph % 2, opw = pw % 2;
+                                size_t otok = (size_t)oh * grid_w + ow;
+                                for (int c = 0; c < 32; ++c) {
+                                    float v = bf16_to_f32(ref_fp16[rtok * 512 + (ph * 4 + pw) * 32 + c]);
+                                    z_ref_clean[otok * 128 + (oph * 2 + opw) * 32 + c] = v;
+                                }
+                            }
+                        }
+                    }
+                }
+                mask_sub.assign((size_t)num_img * 4, 0.0f);
+                for (int gh = 0; gh < grid_h; ++gh) {
+                    for (int gw = 0; gw < grid_w; ++gw) {
+                        size_t tok = (size_t)gh * grid_w + gw;
+                        for (int ph = 0; ph < 2; ++ph) {
+                            for (int pw = 0; pw < 2; ++pw) {
+                                int ly = gh * 2 + ph, lx = gw * 2 + pw;
+                                size_t hw = (size_t)ly * mW + lx;
+                                float r = (mrgb[0 * mH * mW + hw] + 1.0f) * 0.5f;
+                                float g = (mrgb[1 * mH * mW + hw] + 1.0f) * 0.5f;
+                                float b = (mrgb[2 * mH * mW + hw] + 1.0f) * 0.5f;
+                                float lum = std::clamp((r + g + b) / 3.0f, 0.0f, 1.0f);
+                                mask_sub[tok * 4 + ph * 2 + pw] = lum;
+                            }
+                        }
+                    }
+                }
+                has_mask = true;
+            }
+        }
+
         // 4. Open dit_layers.bin with F_GLOBAL_NOCACHE + MTLIO + 2-layer ping-pong!
         std::string layers_path = bundle_dir + "/" + dit_layers_file;
         int lfd = open(layers_path.c_str(), O_RDONLY);
@@ -1946,6 +1994,23 @@ struct UditEngine::Impl {
                     float vf = bf16_to_f32(vp[k]);
                     v_cur[k] = vf;
                     out_z[k] += vf * delta;
+                }
+                // Apply Flow-Matching Latent Region Mask: lock unmasked patches to exact forward-noised reference trajectory
+                if (has_mask) {
+                    float one_m_s = std::max(0.0f, 1.0f - s_val);
+                    for (int tok = 0; tok < num_img; ++tok) {
+                        for (int sp = 0; sp < 4; ++sp) {
+                            float m = mask_sub[(size_t)tok * 4 + sp];
+                            if (m >= 0.999f) continue;
+                            float inv_m = 1.0f - m;
+                            size_t base = (size_t)tok * 128 + (size_t)sp * 32;
+                            for (int c = 0; c < 32; ++c) {
+                                size_t idx = base + c;
+                                float z_ref_s = one_m_s * z_noise_init[idx] + s_val * z_ref_clean[idx];
+                                out_z[idx] = m * out_z[idx] + inv_m * z_ref_s;
+                            }
+                        }
+                    }
                 }
                 // Push (t_val, v_cur) into 3-slot Taylor history
                 if (hist_count < 3) {

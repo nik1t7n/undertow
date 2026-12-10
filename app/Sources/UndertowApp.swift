@@ -20,8 +20,8 @@ struct UndertowApp: App {
         .defaultSize(width: 1140, height: 760)
         .commands {
             CommandGroup(replacing: .newItem) {
-                Button("New Chat") {
-                    vm.newChat()
+                Button("New") {
+                    NotificationCenter.default.post(name: .utowNewItem, object: nil)
                 }
                 .keyboardShortcut("n", modifiers: .command)
             }

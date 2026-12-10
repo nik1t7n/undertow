@@ -2,14 +2,13 @@ import AppKit
 import SwiftUI
 import UniformTypeIdentifiers
 
-// MARK: - Image Studio Left Sidebar (History + .udit Bundles)
+// MARK: - Left Sidebar: Prominent "+ New Image" + 2-Column Visual Gallery Grid
 
 struct ImageStudioSidebarView: View {
     @ObservedObject var imgVM: ImageStudioViewModel
     @Binding var sidebarOpen: Bool
     @Environment(\.colorScheme) private var colorScheme
     @State private var hoveredId: UUID? = nil
-    @State private var hoveredTrashId: UUID? = nil
 
     private var pal: AppPalette { AppPalette(isDark: colorScheme == .dark) }
 
@@ -19,8 +18,14 @@ struct ImageStudioSidebarView: View {
         return imgVM.history.filter { $0.prompt.lowercased().contains(q) }
     }
 
+    private let gridColumns = [
+        GridItem(.flexible(), spacing: 8),
+        GridItem(.flexible(), spacing: 8),
+    ]
+
     var body: some View {
         VStack(spacing: 0) {
+            // Top bar (52pt height, aligned with traffic lights and main topbar)
             HStack(spacing: 4) {
                 Spacer()
                 MacIconButton(systemName: "sidebar.left", tooltip: "Hide Sidebar (⌘S)") {
@@ -28,21 +33,45 @@ struct ImageStudioSidebarView: View {
                         sidebarOpen = false
                     }
                 }
-                MacIconButton(systemName: "plus.square.on.square", tooltip: "New Canvas") {
+                MacIconButton(systemName: "square.and.pencil", tooltip: "New Image (⌘N)") {
                     imgVM.newCanvas()
                 }
             }
             .padding(.horizontal, 12)
             .frame(height: 52)
 
-            // Search box
+            // Prominent "+ New Image" action button (Jakob's Law: unmistakable entry point)
+            Button {
+                imgVM.newCanvas()
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "plus")
+                        .font(.system(size: 12, weight: .semibold))
+                    Text("New Image")
+                        .font(.system(size: 12.5, weight: .semibold))
+                    Spacer()
+                    Text("⌘N")
+                        .font(.system(size: 10, design: .monospaced))
+                        .foregroundStyle(pal.textTertiary)
+                }
+                .foregroundStyle(pal.textPrimary)
+                .padding(.horizontal, 11)
+                .frame(height: 33)
+                .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(pal.subtleHover))
+                .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).stroke(pal.hairline, lineWidth: 0.7))
+            }
+            .buttonStyle(PressScaleButtonStyle(scale: 0.98))
+            .padding(.horizontal, 12)
+            .padding(.bottom, 8)
+
+            // Quiet search field
             HStack(spacing: 6) {
                 Image(systemName: "magnifyingglass")
-                    .font(.system(size: 11.5, weight: .medium))
+                    .font(.system(size: 11, weight: .medium))
                     .foregroundStyle(pal.textTertiary)
-                TextField("Search renders", text: $imgVM.searchQuery)
+                TextField("Search gallery", text: $imgVM.searchQuery)
                     .textFieldStyle(.plain)
-                    .font(.system(size: 12.5))
+                    .font(.system(size: 12))
                     .foregroundStyle(pal.textPrimary)
                 if !imgVM.searchQuery.isEmpty {
                     Button { imgVM.searchQuery = "" } label: {
@@ -54,75 +83,37 @@ struct ImageStudioSidebarView: View {
                 }
             }
             .padding(.horizontal, 9)
-            .frame(height: 30)
+            .frame(height: 28)
             .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(pal.subtle))
             .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).stroke(pal.hairline, lineWidth: 0.6))
             .padding(.horizontal, 12)
-            .padding(.bottom, 8)
+            .padding(.bottom, 10)
 
-            // Render history
+            // 2-Column Visual Gallery Grid
             ScrollView {
                 if filteredHistory.isEmpty {
                     VStack(spacing: 8) {
-                        Image(systemName: "photo.stack")
-                            .font(.system(size: 22, weight: .light))
+                        Image(systemName: "photo.on.rectangle.angled")
+                            .font(.system(size: 24, weight: .light))
                             .foregroundStyle(pal.textTertiary)
-                        Text(imgVM.history.isEmpty ? "No renders yet" : "No matching renders")
+                        Text(imgVM.history.isEmpty ? "Your creations appear here" : "No matching images")
                             .font(.system(size: 12))
                             .foregroundStyle(pal.textTertiary)
+                            .multilineTextAlignment(.center)
                     }
                     .frame(maxWidth: .infinity)
-                    .padding(.top, 48)
+                    .padding(.top, 56)
+                    .padding(.horizontal, 16)
                 } else {
-                    LazyVStack(spacing: 4) {
+                    LazyVGrid(columns: gridColumns, spacing: 8) {
                         ForEach(filteredHistory) { rec in
-                            historyRow(rec)
+                            galleryCard(rec)
                         }
                     }
-                    .padding(.horizontal, 8)
-                    .padding(.bottom, 12)
+                    .padding(.horizontal, 12)
+                    .padding(.bottom, 16)
                 }
             }
-
-            Divider().overlay(pal.hairline)
-
-            // Footer: Add .udit bundle or Remote Node
-            HStack(spacing: 6) {
-                Button {
-                    imgVM.addBundleViaPanel()
-                } label: {
-                    HStack(spacing: 6) {
-                        Image(systemName: "folder.badge.plus")
-                            .font(.system(size: 11.5, weight: .medium))
-                            .foregroundStyle(pal.textSecondary)
-                        Text("Local .udit")
-                            .font(.system(size: 12, weight: .medium))
-                            .foregroundStyle(pal.textPrimary)
-                    }
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 7)
-                    .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(pal.subtle))
-                }
-                .buttonStyle(.plain)
-
-                Button {
-                    imgVM.showAddNodeSheet = true
-                } label: {
-                    HStack(spacing: 5) {
-                        Image(systemName: "server.rack")
-                            .font(.system(size: 11.5, weight: .medium))
-                            .foregroundStyle(pal.accent)
-                        Text("Remote")
-                            .font(.system(size: 12, weight: .medium))
-                            .foregroundStyle(pal.textPrimary)
-                    }
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 7)
-                    .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(pal.subtle))
-                }
-                .buttonStyle(.plain)
-            }
-            .padding(10)
         }
         .frame(width: 248)
         .background(
@@ -136,79 +127,222 @@ struct ImageStudioSidebarView: View {
         }
     }
 
-    private func historyRow(_ rec: ImageGenerationRecord) -> some View {
-        let isActive = imgVM.selectedRecord?.id == rec.id && !imgVM.isGenerating
+    private func galleryCard(_ rec: ImageGenerationRecord) -> some View {
+        let isActive = imgVM.selectedRecord?.id == rec.id && imgVM.refImagePath == nil && !imgVM.isGenerating
         let isHover = hoveredId == rec.id
-        return HStack(spacing: 9) {
+
+        return ZStack(alignment: .bottomLeading) {
+            // Checkerboard backdrop for transparent cutouts
             if let img = NSImage(contentsOfFile: rec.imagePath) {
                 Image(nsImage: img)
                     .resizable()
                     .scaledToFill()
-                    .frame(width: 38, height: 38)
-                    .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
-                    .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).stroke(pal.hairline, lineWidth: 0.6))
+                    .frame(minWidth: 0, maxWidth: .infinity)
+                    .aspectRatio(1, contentMode: .fill)
+                    .clipped()
             } else {
-                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                Rectangle()
                     .fill(pal.subtle)
-                    .frame(width: 38, height: 38)
+                    .aspectRatio(1, contentMode: .fill)
             }
 
-            VStack(alignment: .leading, spacing: 2) {
-                Text(rec.prompt)
-                    .font(.system(size: 12.5, weight: isActive ? .medium : .regular))
-                    .foregroundStyle(pal.textPrimary)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-                HStack(spacing: 5) {
-                    Text(rec.isEdit ? "Edit" : "T2I")
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(rec.isEdit ? pal.purple : pal.accent)
-                    Text("\(rec.width)px")
-                        .font(.system(size: 10.5).monospacedDigit())
-                        .foregroundStyle(pal.textTertiary)
-                    if rec.stats.totalSec > 0 {
-                        Text(String(format: "%.1fs", rec.stats.totalSec))
-                            .font(.system(size: 10.5).monospacedDigit())
-                            .foregroundStyle(pal.textTertiary)
+            // Quiet bottom tag (only if Edit or 1K)
+            if !isHover && (rec.isEdit || rec.width >= 1024) {
+                HStack(spacing: 4) {
+                    if rec.isEdit {
+                        Text(rec.bundleName.contains("Vision") ? "Cutout" : "Edit")
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 5.5)
+                            .padding(.vertical, 2)
+                            .background(Capsule().fill(Color.black.opacity(0.62)))
+                    }
+                    if rec.width >= 1024 {
+                        Text("1K")
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 5.5)
+                            .padding(.vertical, 2)
+                            .background(Capsule().fill(Color.black.opacity(0.62)))
                     }
                 }
+                .padding(5)
             }
 
-            Spacer(minLength: 2)
-
+            // Hover overlay with clean Edit + Delete quick buttons
             if isHover {
-                let th = hoveredTrashId == rec.id
-                Button {
-                    withAnimation(.spring(response: 0.25, dampingFraction: 0.90)) {
-                        imgVM.deleteRecord(rec.id)
+                LinearGradient(
+                    colors: [Color.black.opacity(0.45), Color.clear, Color.black.opacity(0.55)],
+                    startPoint: .top, endPoint: .bottom
+                )
+
+                VStack {
+                    HStack {
+                        Spacer()
+                        Button {
+                            withAnimation(.spring(response: 0.25, dampingFraction: 0.90)) {
+                                imgVM.deleteRecord(rec.id)
+                            }
+                        } label: {
+                            Image(systemName: "trash")
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(.white)
+                                .frame(width: 22, height: 22)
+                                .background(Circle().fill(Color.black.opacity(0.62)))
+                        }
+                        .buttonStyle(.plain)
+                        .help("Delete image")
                     }
-                } label: {
-                    Image(systemName: "trash")
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(th ? Color.red : pal.textSecondary)
-                        .frame(width: 22, height: 22)
-                        .background(RoundedRectangle(cornerRadius: 5).fill(th ? Color.red.opacity(0.12) : Color.clear))
+                    Spacer()
+                    HStack {
+                        Button {
+                            imgVM.selectedRecordId = rec.id
+                            imgVM.useRecordAsReference(rec)
+                        } label: {
+                            HStack(spacing: 3) {
+                                Image(systemName: "wand.and.rays").font(.system(size: 9.5, weight: .semibold))
+                                Text("Edit").font(.system(size: 10, weight: .semibold))
+                            }
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 3.5)
+                            .background(Capsule().fill(Color.black.opacity(0.68)))
+                        }
+                        .buttonStyle(.plain)
+                        Spacer()
+                    }
                 }
-                .buttonStyle(PressScaleButtonStyle(scale: 0.92))
-                .onHover { hoveredTrashId = $0 ? rec.id : (hoveredTrashId == rec.id ? nil : hoveredTrashId) }
+                .padding(5)
             }
         }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 6)
-        .background(
-            RoundedRectangle(cornerRadius: 9, style: .continuous)
-                .fill(isActive ? pal.subtleHover : (isHover ? pal.subtle : Color.clear))
+        .aspectRatio(1, contentMode: .fit)
+        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .stroke(isActive ? pal.accent : pal.hairline, lineWidth: isActive ? 2.2 : 0.7)
         )
-        .contentShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
-        .onHover { hoveredId = $0 ? rec.id : (hoveredId == rec.id ? nil : hoveredId) }
+        .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .onHover { h in
+            withAnimation(.easeOut(duration: 0.12)) {
+                hoveredId = h ? rec.id : (hoveredId == rec.id ? nil : hoveredId)
+            }
+        }
         .onTapGesture {
+            imgVM.refImagePath = nil
+            imgVM.clearMask()
             imgVM.selectedRecordId = rec.id
             imgVM.promptText = rec.prompt
+        }
+        .help(rec.prompt)
+    }
+}
+
+// MARK: - Interactive On-Canvas Brush & Vision Mask Painting Overlay
+
+struct MaskPaintingOverlay: View {
+    @ObservedObject var imgVM: ImageStudioViewModel
+    @State private var currentStroke: MaskStroke? = nil
+    @State private var hoverPoint: CGPoint? = nil
+
+    var body: some View {
+        GeometryReader { geo in
+            let W = max(1, geo.size.width)
+            let H = max(1, geo.size.height)
+            let minDim = min(W, H)
+
+            ZStack {
+                // 1. Vision auto-generated mask tint (Background or Subject)
+                if let preview = imgVM.maskBasePreview {
+                    Image(nsImage: preview)
+                        .resizable()
+                        .scaledToFill()
+                        .frame(width: W, height: H)
+                        .allowsHitTesting(false)
+                }
+
+                // 2. User freehand brush + eraser strokes
+                Canvas { context, size in
+                    let md = min(size.width, size.height)
+                    let allStrokes = imgVM.maskStrokes + (currentStroke.map { [$0] } ?? [])
+                    for stroke in allStrokes {
+                        guard !stroke.points.isEmpty else { continue }
+                        let lw = max(4.0, stroke.radiusRatio * md * 2.0)
+                        var path = Path()
+                        if stroke.points.count == 1 {
+                            let p = CGPoint(x: stroke.points[0].x * size.width, y: stroke.points[0].y * size.height)
+                            path.addEllipse(in: CGRect(x: p.x - lw * 0.5, y: p.y - lw * 0.5, width: lw, height: lw))
+                            context.fill(
+                                path,
+                                with: .color(stroke.isEraser ? Color.black.opacity(0.01) : Color(hex: 0x5B7AFF).opacity(0.50))
+                            )
+                        } else {
+                            path.move(to: CGPoint(x: stroke.points[0].x * size.width, y: stroke.points[0].y * size.height))
+                            for pt in stroke.points.dropFirst() {
+                                path.addLine(to: CGPoint(x: pt.x * size.width, y: pt.y * size.height))
+                            }
+                            if stroke.isEraser {
+                                context.blendMode = .destinationOut
+                                context.stroke(path, with: .color(.white), style: StrokeStyle(lineWidth: lw, lineCap: .round, lineJoin: .round))
+                                context.blendMode = .normal
+                            } else {
+                                context.stroke(path, with: .color(Color(hex: 0x5B7AFF).opacity(0.50)), style: StrokeStyle(lineWidth: lw, lineCap: .round, lineJoin: .round))
+                            }
+                        }
+                    }
+                }
+                .allowsHitTesting(false)
+
+                // 3. Live brush cursor ring while painting
+                if imgVM.isBrushMode, let pt = hoverPoint {
+                    let diam = max(8.0, imgVM.brushRadius * minDim * 2.0)
+                    Circle()
+                        .strokeBorder(imgVM.isEraser ? Color.white : Color(hex: 0x5B7AFF), lineWidth: 1.6)
+                        .background(Circle().fill((imgVM.isEraser ? Color.white : Color(hex: 0x5B7AFF)).opacity(0.14)))
+                        .frame(width: diam, height: diam)
+                        .position(pt)
+                        .allowsHitTesting(false)
+                }
+            }
+            .contentShape(Rectangle())
+            .onContinuousHover { phase in
+                switch phase {
+                case .active(let loc): hoverPoint = loc
+                case .ended: hoverPoint = nil
+                }
+            }
+            .gesture(
+                DragGesture(minimumDistance: 0)
+                    .onChanged { val in
+                        guard imgVM.isBrushMode else { return }
+                        let nx = max(0, min(1, val.location.x / W))
+                        let ny = max(0, min(1, val.location.y / H))
+                        hoverPoint = val.location
+                        if currentStroke == nil {
+                            imgVM.ensureEditSourceFromStage()
+                            currentStroke = MaskStroke(
+                                points: [CGPoint(x: nx, y: ny)],
+                                radiusRatio: imgVM.brushRadius,
+                                isEraser: imgVM.isEraser
+                            )
+                        } else {
+                            currentStroke?.points.append(CGPoint(x: nx, y: ny))
+                        }
+                    }
+                    .onEnded { _ in
+                        guard imgVM.isBrushMode, let finished = currentStroke else { return }
+                        imgVM.maskStrokes.append(finished)
+                        if imgVM.maskKindLabel.isEmpty {
+                            imgVM.maskKindLabel = "Selected area"
+                        }
+                        currentStroke = nil
+                    }
+            )
+            .allowsHitTesting(imgVM.isBrushMode)
         }
     }
 }
 
-// MARK: - Before / After Draggable Split View for Img2Img Edits
+// MARK: - Before / After Draggable Split Comparison View
 
 struct BeforeAfterImageView: View {
     let beforeImage: NSImage
@@ -239,7 +373,6 @@ struct BeforeAfterImageView: View {
                         }
                     )
 
-                // Crisp divider line + Apple-native drag handle
                 ZStack {
                     Rectangle()
                         .fill(Color.white.opacity(0.92))
@@ -267,17 +400,16 @@ struct BeforeAfterImageView: View {
                         .onEnded { _ in isDragging = false }
                 )
 
-                // Corner pills
                 VStack {
                     HStack {
-                        Text("Original")
+                        Text("Before")
                             .font(.system(size: 11, weight: .semibold))
                             .foregroundStyle(.white)
                             .padding(.horizontal, 8)
                             .padding(.vertical, 3.5)
                             .background(Capsule().fill(Color.black.opacity(0.55)))
                         Spacer()
-                        Text("Edited")
+                        Text("After")
                             .font(.system(size: 11, weight: .semibold))
                             .foregroundStyle(.white)
                             .padding(.horizontal, 8)
@@ -292,7 +424,7 @@ struct BeforeAfterImageView: View {
     }
 }
 
-// MARK: - Main Image Studio Center Canvas
+// MARK: - Main Image Studio Center Canvas (Generate + Interactive Brush/Vision Edit)
 
 struct ImageStudioCanvasView: View {
     @ObservedObject var imgVM: ImageStudioViewModel
@@ -300,34 +432,31 @@ struct ImageStudioCanvasView: View {
     @Environment(\.colorScheme) private var colorScheme
 
     @State private var isDropTargeted: Bool = false
-    @State private var compareMode: Bool = true
-    @State private var hoverCanvas: Bool = false
+    @State private var compareMode: Bool = false
     @FocusState private var promptFocused: Bool
 
     private var pal: AppPalette { AppPalette(isDark: colorScheme == .dark) }
 
-    private let starterPrompts: [(String, String)] = [
-        ("Product + Text", "A minimalist studio product photograph of a matte white ceramic coffee cup with bold navy blue text reading UNDERTOW resting on a dark wet basalt rock beside turquoise ocean waves, crisp morning sunlight, sharp typography"),
-        ("Swiss Poster", "A dramatic architectural poster of a retro-futuristic brutalist lighthouse perched on jagged black ocean cliffs under a deep indigo twilight sky, bold clean Swiss sans-serif title at the top reading UNDERTOW, glowing amber beacon light"),
-        ("Macro Hardware", "Macro product photography of a brushed anodized titanium silicon wafer glowing with subtle sapphire edge lighting on dark slate, shallow depth of field, studio rim light"),
+    private let starterPrompts: [(String, String, String)] = [
+        ("Product + Text", "cup.and.saucer", "A minimalist studio product photograph of a matte white ceramic coffee cup with bold navy blue text reading UNDERTOW resting on a dark wet basalt rock beside turquoise ocean waves, crisp morning sunlight, sharp typography"),
+        ("Swiss Poster", "sparkles.rectangle.stack", "A dramatic architectural poster of a retro-futuristic brutalist lighthouse perched on jagged black ocean cliffs under a deep indigo twilight sky, bold clean Swiss sans-serif title at the top reading UNDERTOW, glowing amber beacon light"),
+        ("Studio Object", "cube.transparent", "Macro product photography of a brushed anodized titanium silicon wafer glowing with subtle sapphire edge lighting on dark slate, shallow depth of field, clean studio rim light"),
     ]
 
     var body: some View {
         ZStack(alignment: .bottom) {
             pal.canvas
 
-            // Main Stage Area (leaves room for 52pt topbar and floating composer dock)
             VStack(spacing: 0) {
-                Spacer(minLength: 60)
+                Spacer(minLength: 58)
 
                 stageContent
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .padding(.horizontal, 28)
 
-                Spacer(minLength: 148)
+                Spacer(minLength: 146)
             }
 
-            // Drag & Drop Highlight Overlay
             if isDropTargeted {
                 RoundedRectangle(cornerRadius: 18, style: .continuous)
                     .strokeBorder(pal.accent, style: StrokeStyle(lineWidth: 2, dash: [8, 6]))
@@ -337,7 +466,7 @@ struct ImageStudioCanvasView: View {
                             Image(systemName: "photo.badge.plus")
                                 .font(.system(size: 32, weight: .medium))
                                 .foregroundStyle(pal.accent)
-                            Text("Drop image to edit with Undertow-DiT")
+                            Text("Drop any photo to edit or replace its background")
                                 .font(.system(size: 14, weight: .semibold))
                                 .foregroundStyle(pal.textPrimary)
                         }
@@ -347,7 +476,6 @@ struct ImageStudioCanvasView: View {
                     .allowsHitTesting(false)
             }
 
-            // Toast
             if let toast = imgVM.statusToast {
                 VStack {
                     Text(toast)
@@ -364,7 +492,6 @@ struct ImageStudioCanvasView: View {
                 .zIndex(30)
             }
 
-            // Floating Composer Dock
             composerDock
                 .padding(.horizontal, 24)
                 .padding(.bottom, 18)
@@ -379,89 +506,85 @@ struct ImageStudioCanvasView: View {
         let _ = imgVM.imageRefreshToken
         if imgVM.isGenerating {
             generatingStage
+        } else if let ref = imgVM.refImagePath, let img = NSImage(contentsOfFile: ref) {
+            interactiveStage(image: img, record: imgVM.selectedRecord, isEditingImport: true)
         } else if let rec = imgVM.selectedRecord, let img = NSImage(contentsOfFile: rec.imagePath) {
-            completedImageStage(rec: rec, image: img)
+            interactiveStage(image: img, record: rec, isEditingImport: false)
         } else {
             emptyStage
         }
     }
 
+    // MARK: - Calm, Helpful Empty State
+
     private var emptyStage: some View {
-        VStack(spacing: 18) {
+        VStack(spacing: 20) {
             ZStack {
                 Circle()
                     .fill(pal.accentSoft)
-                    .frame(width: 58, height: 58)
+                    .frame(width: 56, height: 56)
                 Image(systemName: "wand.and.stars")
                     .font(.system(size: 24, weight: .medium))
                     .foregroundStyle(pal.accent)
             }
 
             VStack(spacing: 6) {
-                Text("Undertow Image Studio")
-                    .font(.system(size: 20, weight: .semibold))
+                Text("Create or Edit Images")
+                    .font(.system(size: 21, weight: .semibold))
                     .tracking(-0.3)
                     .foregroundStyle(pal.textPrimary)
-                Text(imgVM.activeBundle != nil
-                     ? "Stream frontier DiT weights directly off NVMe inside 3 GiB RAM. Drop any photo here to edit."
-                     : "Add a packed .udit bundle (or finish downloading Ideogram 4.6) to start generating.")
+                Text("Describe anything below, or open a photo to replace its background, cut it out, or brush an exact area to change.")
                     .font(.system(size: 13))
                     .foregroundStyle(pal.textSecondary)
                     .multilineTextAlignment(.center)
-                    .frame(maxWidth: 440)
+                    .frame(maxWidth: 460)
             }
 
-            if imgVM.activeBundle == nil {
-                HStack(spacing: 10) {
-                    Button {
-                        imgVM.showAddNodeSheet = true
-                    } label: {
-                        HStack(spacing: 6) {
-                            Image(systemName: "server.rack")
-                            Text("Connect Remote Node...")
-                        }
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 8)
-                        .background(Capsule().fill(pal.accent))
+            // Quick action chips (Jakob's Law: clear obvious starting actions)
+            HStack(spacing: 8) {
+                Button {
+                    imgVM.pickReferenceImage()
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "photo.badge.plus").font(.system(size: 12, weight: .semibold))
+                        Text("Open Photo to Edit").font(.system(size: 12.5, weight: .semibold))
                     }
-                    .buttonStyle(PressScaleButtonStyle())
+                    .foregroundStyle(pal.accent)
+                    .padding(.horizontal, 13)
+                    .padding(.vertical, 7)
+                    .background(Capsule().fill(pal.accentSoft))
+                }
+                .buttonStyle(PressScaleButtonStyle())
 
+                ForEach(starterPrompts, id: \.0) { label, icon, fullPrompt in
                     Button {
-                        imgVM.addBundleViaPanel()
+                        imgVM.promptText = fullPrompt
+                        promptFocused = true
                     } label: {
-                        HStack(spacing: 6) {
-                            Image(systemName: "folder.badge.plus")
-                            Text("Select Local .udit...")
+                        HStack(spacing: 5) {
+                            Image(systemName: icon).font(.system(size: 11))
+                            Text(label).font(.system(size: 12, weight: .medium))
                         }
-                        .font(.system(size: 13, weight: .medium))
-                        .foregroundStyle(pal.textPrimary)
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 8)
+                        .foregroundStyle(pal.textSecondary)
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 7)
                         .background(Capsule().fill(pal.subtle))
                         .overlay(Capsule().stroke(pal.hairline, lineWidth: 0.7))
                     }
                     .buttonStyle(PressScaleButtonStyle())
                 }
-            } else {
+            }
+
+            if imgVM.activeBundle == nil {
                 HStack(spacing: 8) {
-                    ForEach(starterPrompts, id: \.0) { label, fullPrompt in
-                        Button {
-                            imgVM.promptText = fullPrompt
-                            promptFocused = true
-                        } label: {
-                            Text(label)
-                                .font(.system(size: 12, weight: .medium))
-                                .foregroundStyle(pal.textSecondary)
-                                .padding(.horizontal, 11)
-                                .padding(.vertical, 6)
-                                .background(Capsule().fill(pal.subtle))
-                                .overlay(Capsule().stroke(pal.hairline, lineWidth: 0.7))
-                        }
-                        .buttonStyle(PressScaleButtonStyle())
-                    }
+                    Image(systemName: "info.circle").foregroundStyle(pal.amber)
+                    Text("No model ready on \(imgVM.activeNodeDisplayName). Click the top-left model pill to switch Macs or connect a remote node.")
+                        .font(.system(size: 12))
+                        .foregroundStyle(pal.textSecondary)
                 }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 9)
+                .background(RoundedRectangle(cornerRadius: 10).fill(pal.amberSoft))
             }
 
             if let err = imgVM.errorMessage {
@@ -471,14 +594,16 @@ struct ImageStudioCanvasView: View {
                     .padding(.horizontal, 14)
                     .padding(.vertical, 8)
                     .background(RoundedRectangle(cornerRadius: 10).fill(Color.red.opacity(0.10)))
-                    .frame(maxWidth: 500)
+                    .frame(maxWidth: 520)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
+    // MARK: - Live Step-by-Step Generating Stage
+
     private var generatingStage: some View {
-        VStack(spacing: 16) {
+        VStack(spacing: 14) {
             ZStack {
                 RoundedRectangle(cornerRadius: 16, style: .continuous)
                     .fill(pal.subtle)
@@ -490,193 +615,360 @@ struct ImageStudioCanvasView: View {
                         .interpolation(.high)
                         .scaledToFit()
                         .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-                        .blur(radius: imgVM.currentStep < imgVM.totalSteps ? 1.5 : 0.3)
-                        .animation(.easeOut(duration: 0.25), value: imgVM.currentStep)
+                        .blur(radius: imgVM.currentStep < imgVM.totalSteps ? 1.2 : 0.2)
+                        .animation(.easeOut(duration: 0.22), value: imgVM.currentStep)
                 } else {
                     VStack(spacing: 10) {
-                        ProgressView()
-                            .controlSize(.regular)
-                        Text(phaseLabel)
+                        ProgressView().controlSize(.regular)
+                        Text(friendlyPhaseLabel)
                             .font(.system(size: 13, weight: .medium))
                             .foregroundStyle(pal.textSecondary)
                     }
                 }
             }
             .aspectRatio(CGFloat(imgVM.settings.width) / CGFloat(max(1, imgVM.settings.height)), contentMode: .fit)
-            .frame(maxWidth: 540, maxHeight: 460)
+            .frame(maxWidth: 540, maxHeight: 450)
             .shadow(color: pal.cardShadow, radius: 18, y: 8)
 
-            // Crisp live step progress bar
-            VStack(spacing: 7) {
+            VStack(spacing: 6) {
                 ProgressView(value: progressFraction)
                     .tint(pal.accent)
-                    .frame(maxWidth: 380)
+                    .frame(maxWidth: 340)
 
-                HStack(spacing: 10) {
-                    Text(phaseLabel)
+                HStack(spacing: 8) {
+                    Text(friendlyPhaseLabel)
                         .font(.system(size: 12, weight: .semibold))
                         .foregroundStyle(pal.textPrimary)
-                    if imgVM.liveMsPerLayer > 0 {
-                        Text(String(format: "%.1f ms/L", imgVM.liveMsPerLayer))
+                    if imgVM.liveFootprintGiB > 0 {
+                        Text("·").foregroundStyle(pal.textTertiary)
+                        Text(String(format: "%.2f GiB", imgVM.liveFootprintGiB))
                             .font(.system(size: 11.5).monospacedDigit())
                             .foregroundStyle(pal.textSecondary)
                     }
-                    if imgVM.liveFootprintGiB > 0 {
-                        Text(String(format: "%.2f GiB", imgVM.liveFootprintGiB))
-                            .font(.system(size: 11.5).monospacedDigit())
-                            .foregroundStyle(pal.green)
-                    }
-                    if imgVM.liveCondCached {
-                        Text("Cond-KV")
-                            .font(.system(size: 10.5, weight: .semibold))
-                            .foregroundStyle(pal.purple)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(Capsule().fill(pal.purple.opacity(0.14)))
-                    }
                 }
             }
         }
     }
 
-    private func completedImageStage(rec: ImageGenerationRecord, image: NSImage) -> some View {
-        let refImg: NSImage? = rec.refImagePath.flatMap { NSImage(contentsOfFile: $0) }
-        let ratio = CGFloat(rec.width) / CGFloat(max(1, rec.height))
+    // MARK: - Interactive Image & Mask Editing Stage
 
-        return VStack(spacing: 12) {
-            ZStack(alignment: .bottom) {
-                Group {
-                    if let ref = refImg, compareMode {
-                        BeforeAfterImageView(beforeImage: ref, afterImage: image)
-                    } else {
-                        Image(nsImage: image)
-                            .resizable()
-                            .scaledToFit()
+    private func interactiveStage(image: NSImage, record: ImageGenerationRecord?, isEditingImport: Bool) -> some View {
+        let ratio = max(0.35, min(2.8, image.size.width / max(1, image.size.height)))
+        let beforeRef: NSImage? = (!isEditingImport && !imgVM.isBrushMode)
+            ? record?.refImagePath.flatMap { NSImage(contentsOfFile: $0) }
+            : nil
+
+        return VStack(spacing: 10) {
+            // 1. Clean Apple-style Edit & Export Toolbar directly ABOVE the image
+            HStack(spacing: 6) {
+                // Brush Select Toggle
+                toolPill(
+                    icon: "paintbrush.pointed",
+                    label: "Brush",
+                    active: imgVM.isBrushMode,
+                    tint: pal.accent
+                ) {
+                    withAnimation(.spring(response: 0.24, dampingFraction: 0.88)) {
+                        if !imgVM.isBrushMode {
+                            imgVM.ensureEditSourceFromStage()
+                            compareMode = false
+                            imgVM.isBrushMode = true
+                        } else {
+                            imgVM.isBrushMode = false
+                        }
                     }
                 }
-                .aspectRatio(ratio, contentMode: .fit)
-                .frame(maxWidth: 620, maxHeight: 500)
-                .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(pal.hairline, lineWidth: 0.8))
-                .shadow(color: pal.cardShadow, radius: 20, y: 10)
+                .help("Paint directly on the image to highlight the exact area you want to change")
 
-                // Floating action bar on hover
-                if hoverCanvas {
-                    HStack(spacing: 6) {
-                        if refImg != nil {
-                            Button {
-                                withAnimation(.easeOut(duration: 0.16)) { compareMode.toggle() }
-                            } label: {
-                                Label(compareMode ? "Result Only" : "Compare", systemImage: "slider.horizontal.below.rectangle")
-                                    .font(.system(size: 11.5, weight: .semibold))
+                // 1-Click Auto-Select Background (Apple Vision ANE)
+                toolPill(
+                    icon: "photo.artframe",
+                    label: "Background",
+                    active: imgVM.maskKindLabel == "Background",
+                    tint: pal.purple,
+                    loading: imgVM.isSegmenting
+                ) {
+                    compareMode = false
+                    imgVM.runAutoMask(selectBackground: true)
+                    promptFocused = true
+                }
+                .help("Auto-select the background using Apple Vision so you can replace it while keeping the subject locked")
+
+                // 1-Click Auto-Select Subject (Apple Vision ANE)
+                toolPill(
+                    icon: "person.crop.rectangle",
+                    label: "Subject",
+                    active: imgVM.maskKindLabel == "Subject",
+                    tint: pal.purple,
+                    loading: imgVM.isSegmenting
+                ) {
+                    compareMode = false
+                    imgVM.runAutoMask(selectBackground: false)
+                    promptFocused = true
+                }
+                .help("Auto-select the main subject to restyle it while keeping the background unchanged")
+
+                // 1-Click Transparent PNG Cutout
+                toolPill(
+                    icon: "scissors",
+                    label: "Remove BG",
+                    active: false,
+                    tint: pal.green,
+                    loading: imgVM.isSegmenting
+                ) {
+                    imgVM.removeBackgroundCutout()
+                }
+                .help("Instantly cut out the subject as a transparent PNG on Apple Neural Engine")
+
+                if beforeRef != nil {
+                    Divider().frame(height: 16).overlay(pal.hairline).padding(.horizontal, 2)
+                    toolPill(
+                        icon: "slider.horizontal.below.rectangle",
+                        label: "Compare",
+                        active: compareMode,
+                        tint: pal.accent
+                    ) {
+                        withAnimation(.easeOut(duration: 0.16)) { compareMode.toggle() }
+                    }
+                    .help("Drag to compare Before and After")
+                }
+
+                if let rec = record, !isEditingImport {
+                    Divider().frame(height: 16).overlay(pal.hairline).padding(.horizontal, 2)
+
+                    // Multi-Format Export Menu (PNG, JPEG, HEIC, Copy, Finder)
+                    Menu {
+                        ForEach(ImageExportFormat.allCases, id: \.self) { fmt in
+                            Button("Save as \(fmt.rawValue)...") {
+                                imgVM.exportImage(rec, format: fmt)
                             }
-                            .buttonStyle(CanvasActionPillStyle())
                         }
-                        Button { imgVM.useRecordAsReference(rec) } label: {
-                            Label("Edit This", systemImage: "wand.and.rays")
+                        Divider()
+                        Button("Copy Image") { imgVM.copyImage(rec) }
+                        Button("Reveal in Finder") { imgVM.revealInFinder(rec) }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "square.and.arrow.up")
+                                .font(.system(size: 11, weight: .semibold))
+                            Text("Export")
                                 .font(.system(size: 11.5, weight: .semibold))
                         }
-                        .buttonStyle(CanvasActionPillStyle())
-
-                        Button { imgVM.copyImage(rec) } label: {
-                            Label("Copy", systemImage: "doc.on.doc")
-                                .font(.system(size: 11.5, weight: .semibold))
-                        }
-                        .buttonStyle(CanvasActionPillStyle())
-
-                        Button { imgVM.exportImage(rec) } label: {
-                            Label("Save PNG", systemImage: "square.and.arrow.down")
-                                .font(.system(size: 11.5, weight: .semibold))
-                        }
-                        .buttonStyle(CanvasActionPillStyle())
+                        .foregroundStyle(pal.textPrimary)
+                        .padding(.horizontal, 10)
+                        .frame(height: 28)
+                        .background(Capsule().fill(pal.subtle))
+                        .overlay(Capsule().stroke(pal.hairline, lineWidth: 0.6))
                     }
-                    .padding(.bottom, 12)
-                    .transition(.opacity.combined(with: .move(edge: .bottom)))
+                    .menuStyle(.borderlessButton)
+                    .menuIndicator(.hidden)
+                    .fixedSize()
                 }
             }
-            .onHover { h in
-                withAnimation(.easeOut(duration: 0.14)) { hoverCanvas = h }
-            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 5)
+            .background(Capsule().fill(pal.elevated).shadow(color: pal.cardShadow, radius: 10, y: 3))
+            .overlay(Capsule().stroke(pal.hairline, lineWidth: 0.7))
 
-            // Minimal quiet stats strip (click opens Inspector)
-            Button {
-                withAnimation(.spring(response: 0.30, dampingFraction: 0.90)) {
-                    inspectorOpen = true
+            // 2. Main Image Surface (with Interactive Brush Overlay or Before/After Split)
+            ZStack {
+                if let before = beforeRef, compareMode {
+                    BeforeAfterImageView(beforeImage: before, afterImage: image)
+                } else {
+                    Image(nsImage: image)
+                        .resizable()
+                        .scaledToFit()
+                        .overlay {
+                            if imgVM.isBrushMode || imgVM.hasMask {
+                                MaskPaintingOverlay(imgVM: imgVM)
+                            }
+                        }
                 }
-            } label: {
-                HStack(spacing: 8) {
-                    Text("\(rec.width)×\(rec.height)")
-                    Text("·").foregroundStyle(pal.textTertiary)
-                    Text("\(rec.steps) steps")
-                    if rec.stats.totalSec > 0 {
-                        Text("·").foregroundStyle(pal.textTertiary)
-                        Text(String(format: "%.1fs", rec.stats.totalSec))
+            }
+            .aspectRatio(ratio, contentMode: .fit)
+            .frame(maxWidth: 620, maxHeight: 455)
+            .clipShape(RoundedRectangle(cornerRadius: 15, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 15, style: .continuous)
+                    .stroke(imgVM.isBrushMode ? pal.accent.opacity(0.65) : pal.hairline, lineWidth: imgVM.isBrushMode ? 1.5 : 0.8)
+            )
+            .shadow(color: pal.cardShadow, radius: 18, y: 8)
+
+            // 3. Contextual Sub-Bar: Brush Controls ONLY when brushing/masking, else quiet 1-line summary
+            if imgVM.isBrushMode || imgVM.hasMask {
+                HStack(spacing: 10) {
+                    // Paint / Erase toggle
+                    HStack(spacing: 2) {
+                        Button { imgVM.isEraser = false; imgVM.isBrushMode = true } label: {
+                            Text("Paint")
+                                .font(.system(size: 11, weight: !imgVM.isEraser ? .semibold : .medium))
+                                .foregroundStyle(!imgVM.isEraser ? .white : pal.textSecondary)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3.5)
+                                .background(Capsule().fill(!imgVM.isEraser ? pal.accent : Color.clear))
+                        }
+                        .buttonStyle(.plain)
+                        Button { imgVM.isEraser = true; imgVM.isBrushMode = true } label: {
+                            Text("Erase")
+                                .font(.system(size: 11, weight: imgVM.isEraser ? .semibold : .medium))
+                                .foregroundStyle(imgVM.isEraser ? .white : pal.textSecondary)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3.5)
+                                .background(Capsule().fill(imgVM.isEraser ? pal.accent : Color.clear))
+                        }
+                        .buttonStyle(.plain)
                     }
-                    if rec.stats.peakFootprintGiB > 0 {
-                        Text("·").foregroundStyle(pal.textTertiary)
-                        Text(String(format: "%.2f GiB peak", rec.stats.peakFootprintGiB))
-                            .foregroundStyle(pal.green)
+                    .padding(2)
+                    .background(Capsule().fill(pal.subtle))
+
+                    HStack(spacing: 5) {
+                        Image(systemName: "circle.fill").font(.system(size: 6)).foregroundStyle(pal.textTertiary)
+                        Slider(value: $imgVM.brushRadius, in: 0.02...0.14)
+                            .controlSize(.mini)
+                            .frame(width: 78)
+                        Image(systemName: "circle.fill").font(.system(size: 10)).foregroundStyle(pal.textTertiary)
                     }
-                    if rec.freezeCondPeriod > 0 {
-                        Text("·").foregroundStyle(pal.textTertiary)
-                        Text("Cond-KV")
-                            .foregroundStyle(pal.purple)
+
+                    if imgVM.maskBaseCG != nil {
+                        Button("Invert") { imgVM.invertMaskSelection() }
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(pal.textPrimary)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3.5)
+                            .background(Capsule().fill(pal.subtle))
+                            .buttonStyle(.plain)
                     }
-                    if !rec.stats.nodeLabel.isEmpty && rec.stats.nodeLabel != "Local" {
-                        Text("·").foregroundStyle(pal.textTertiary)
-                        Text(rec.stats.nodeLabel)
-                            .foregroundStyle(pal.accent)
-                    }
+
+                    Button("Undo") { imgVM.undoMaskStroke() }
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(pal.textSecondary)
+                        .disabled(!imgVM.hasMask)
+                        .buttonStyle(.plain)
+
+                    Button("Clear") { imgVM.clearMask() }
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(Color.red.opacity(0.85))
+                        .buttonStyle(.plain)
+
+                    Divider().frame(height: 14).overlay(pal.hairline)
+
+                    Text("Highlighted area changes; rest stays locked")
+                        .font(.system(size: 11))
+                        .foregroundStyle(pal.textTertiary)
                 }
-                .font(.system(size: 11.5, weight: .medium).monospacedDigit())
-                .foregroundStyle(pal.textSecondary)
                 .padding(.horizontal, 12)
-                .padding(.vertical, 5)
-                .background(Capsule().fill(pal.subtle))
+                .padding(.vertical, 6)
+                .background(Capsule().fill(pal.elevated))
+                .overlay(Capsule().stroke(pal.hairline, lineWidth: 0.7))
+            } else if let rec = record, !isEditingImport {
+                Button {
+                    withAnimation(.spring(response: 0.30, dampingFraction: 0.90)) { inspectorOpen = true }
+                } label: {
+                    HStack(spacing: 7) {
+                        Text("\(rec.width)×\(rec.height)")
+                        if rec.stats.totalSec > 0 {
+                            Text("·").foregroundStyle(pal.textTertiary)
+                            Text(String(format: "%.1fs", rec.stats.totalSec))
+                        }
+                        if rec.stats.peakFootprintGiB > 0 {
+                            Text("·").foregroundStyle(pal.textTertiary)
+                            Text(String(format: "%.2f GiB", rec.stats.peakFootprintGiB))
+                        }
+                        if !rec.stats.nodeLabel.isEmpty && rec.stats.nodeLabel != "Local" {
+                            Text("·").foregroundStyle(pal.textTertiary)
+                            Text(rec.stats.nodeLabel).foregroundStyle(pal.accent)
+                        }
+                    }
+                    .font(.system(size: 11.5, weight: .medium).monospacedDigit())
+                    .foregroundStyle(pal.textSecondary)
+                    .padding(.horizontal, 11)
+                    .padding(.vertical, 4.5)
+                    .background(Capsule().fill(pal.subtle))
+                }
+                .buttonStyle(.plain)
+                .help("Click for full engine telemetry (⌘I)")
             }
-            .buttonStyle(.plain)
         }
     }
+
+    private func toolPill(
+        icon: String,
+        label: String,
+        active: Bool,
+        tint: Color,
+        loading: Bool = false,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            HStack(spacing: 5) {
+                if loading {
+                    ProgressView().controlSize(.mini)
+                } else {
+                    Image(systemName: icon).font(.system(size: 11, weight: .semibold))
+                }
+                Text(label).font(.system(size: 11.5, weight: .semibold))
+            }
+            .foregroundStyle(active ? .white : pal.textPrimary)
+            .padding(.horizontal, 10)
+            .frame(height: 28)
+            .background(Capsule().fill(active ? tint : pal.subtle))
+        }
+        .disabled(loading)
+        .buttonStyle(PressScaleButtonStyle(scale: 0.96))
+    }
+
+    // MARK: - Bottom Floating Composer Dock
 
     private var composerDock: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            // Optional attached reference image chip for Img2Img Edit
-            if let refPath = imgVM.refImagePath {
+        let isEditing = imgVM.refImagePath != nil
+        let placeholder: String = {
+            if imgVM.maskKindLabel == "Background" {
+                return "Describe the new background (e.g. warm golden sunset beach, clean studio)..."
+            }
+            if imgVM.hasMask {
+                return "Describe what to change in the highlighted area..."
+            }
+            if isEditing {
+                return "Describe how to edit this photo..."
+            }
+            return "Describe an image to create..."
+        }()
+
+        return VStack(alignment: .leading, spacing: 8) {
+            // Contextual Edit Mode Banner
+            if isEditing, let refPath = imgVM.refImagePath {
                 HStack(spacing: 8) {
                     if let thumb = NSImage(contentsOfFile: refPath) {
                         Image(nsImage: thumb)
                             .resizable()
                             .scaledToFill()
-                            .frame(width: 28, height: 28)
-                            .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                            .frame(width: 24, height: 24)
+                            .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
                     }
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text("Editing reference image")
-                            .font(.system(size: 11, weight: .semibold))
-                            .foregroundStyle(pal.purple)
-                        Text(URL(fileURLWithPath: refPath).lastPathComponent)
-                            .font(.system(size: 11))
-                            .foregroundStyle(pal.textSecondary)
-                            .lineLimit(1)
-                    }
+                    Text(imgVM.hasMask
+                         ? "Editing \(imgVM.maskKindLabel.isEmpty ? "selected area" : imgVM.maskKindLabel.lowercased()) · Rest locked"
+                         : "Editing full image (use Brush or Background above to edit a specific part)")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(imgVM.hasMask ? pal.purple : pal.textSecondary)
+                        .lineLimit(1)
                     Spacer()
                     Button {
                         withAnimation(.easeOut(duration: 0.14)) { imgVM.clearReference() }
                     } label: {
-                        Image(systemName: "xmark.circle.fill")
-                            .font(.system(size: 13))
-                            .foregroundStyle(pal.textTertiary)
+                        Text("Exit Edit")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(pal.textSecondary)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(Capsule().fill(pal.subtleHover))
                     }
                     .buttonStyle(.plain)
                 }
                 .padding(.horizontal, 10)
-                .padding(.vertical, 6)
-                .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(pal.purple.opacity(0.10)))
+                .padding(.vertical, 5.5)
+                .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(imgVM.hasMask ? pal.purple.opacity(0.11) : pal.subtle))
             }
 
-            // Prompt input
-            TextField(imgVM.refImagePath == nil ? "Describe an image to generate..." : "Describe what to change in this image...",
-                      text: $imgVM.promptText, axis: .vertical)
+            TextField(placeholder, text: $imgVM.promptText, axis: .vertical)
                 .textFieldStyle(.plain)
                 .font(.system(size: 14))
                 .foregroundStyle(pal.textPrimary)
@@ -690,26 +982,21 @@ struct ImageStudioCanvasView: View {
                 .padding(.horizontal, 4)
                 .padding(.top, 2)
 
-            // Compact bottom controls bar
             HStack(spacing: 8) {
-                // Attach Reference Image
-                Button {
-                    imgVM.pickReferenceImage()
-                } label: {
+                // Open / Drop Photo
+                Button { imgVM.pickReferenceImage() } label: {
                     HStack(spacing: 5) {
-                        Image(systemName: "photo.badge.plus")
-                            .font(.system(size: 11.5, weight: .medium))
-                        Text(imgVM.refImagePath == nil ? "Attach Ref" : "Change Ref")
-                            .font(.system(size: 11.5, weight: .medium))
+                        Image(systemName: "photo").font(.system(size: 11.5, weight: .medium))
+                        Text(isEditing ? "Change Photo" : "Photo").font(.system(size: 11.5, weight: .medium))
                     }
-                    .foregroundStyle(imgVM.refImagePath != nil ? pal.purple : pal.textSecondary)
+                    .foregroundStyle(isEditing ? pal.accent : pal.textSecondary)
                     .padding(.horizontal, 9)
                     .padding(.vertical, 5)
                     .background(Capsule().fill(pal.subtle))
                 }
                 .buttonStyle(PressScaleButtonStyle())
 
-                // Quick Resolution Menu
+                // Resolution Preset
                 Menu {
                     ForEach(ImageSizePreset.all) { preset in
                         Button("\(preset.label)  (\(preset.badge))") {
@@ -720,8 +1007,7 @@ struct ImageStudioCanvasView: View {
                     }
                 } label: {
                     HStack(spacing: 4) {
-                        Image(systemName: "aspectratio")
-                            .font(.system(size: 11))
+                        Image(systemName: "aspectratio").font(.system(size: 11))
                         Text("\(imgVM.settings.width)×\(imgVM.settings.height)")
                             .font(.system(size: 11.5, weight: .medium).monospacedDigit())
                     }
@@ -731,9 +1017,10 @@ struct ImageStudioCanvasView: View {
                     .background(Capsule().fill(pal.subtle))
                 }
                 .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
                 .fixedSize()
 
-                // Quick Steps Toggle (8 Fast vs 12 Exact)
+                // Plain-English Quality Toggle (Fast vs Best)
                 Button {
                     imgVM.settings.steps = (imgVM.settings.steps <= 8) ? 12 : 8
                     imgVM.saveSettings()
@@ -741,8 +1028,8 @@ struct ImageStudioCanvasView: View {
                     HStack(spacing: 4) {
                         Image(systemName: imgVM.settings.steps <= 8 ? "bolt.fill" : "sparkles")
                             .font(.system(size: 10.5))
-                        Text(imgVM.settings.steps <= 8 ? "Fast · \(imgVM.settings.steps)" : "Exact · \(imgVM.settings.steps)")
-                            .font(.system(size: 11.5, weight: .medium).monospacedDigit())
+                        Text(imgVM.settings.steps <= 8 ? "Fast" : "Best")
+                            .font(.system(size: 11.5, weight: .semibold))
                     }
                     .foregroundStyle(imgVM.settings.steps <= 8 ? pal.amber : pal.accent)
                     .padding(.horizontal, 9)
@@ -750,13 +1037,12 @@ struct ImageStudioCanvasView: View {
                     .background(Capsule().fill(imgVM.settings.steps <= 8 ? pal.amberSoft : pal.accentSoft))
                 }
                 .buttonStyle(PressScaleButtonStyle())
+                .help(imgVM.settings.steps <= 8 ? "Fast mode (8 steps) - click for Best (12 steps)" : "Best quality (12 steps) - click for Fast (8 steps)")
 
                 Spacer()
 
                 if imgVM.isGenerating {
-                    Button {
-                        imgVM.stopGeneration()
-                    } label: {
+                    Button { imgVM.stopGeneration() } label: {
                         HStack(spacing: 5) {
                             Image(systemName: "stop.fill").font(.system(size: 10))
                             Text("Stop").font(.system(size: 12.5, weight: .semibold))
@@ -769,13 +1055,11 @@ struct ImageStudioCanvasView: View {
                     .buttonStyle(PressScaleButtonStyle())
                 } else {
                     let canRun = !imgVM.promptText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && imgVM.activeBundle != nil
-                    Button {
-                        imgVM.generate()
-                    } label: {
+                    Button { imgVM.generate() } label: {
                         HStack(spacing: 5) {
-                            Image(systemName: imgVM.refImagePath == nil ? "arrow.up" : "wand.and.stars")
+                            Image(systemName: isEditing ? "wand.and.stars" : "arrow.up")
                                 .font(.system(size: 11.5, weight: .bold))
-                            Text(imgVM.refImagePath == nil ? "Generate" : "Edit")
+                            Text(isEditing ? "Apply Edit" : "Generate")
                                 .font(.system(size: 12.5, weight: .semibold))
                         }
                         .foregroundStyle(.white)
@@ -802,12 +1086,12 @@ struct ImageStudioCanvasView: View {
         )
     }
 
-    private var phaseLabel: String {
+    private var friendlyPhaseLabel: String {
         switch imgVM.currentPhase {
-        case "text": return "Phase 1 · Qwen3-VL Text Encoder"
-        case "ref":  return "Phase 1.5 · Flux2 Ref Encoder"
-        case "dit":  return "Phase 2 · Step \(imgVM.currentStep)/\(imgVM.totalSteps)"
-        case "vae":  return "Phase 3 · Flux2 Tiled VAE Decode"
+        case "text": return "Reading prompt..."
+        case "ref":  return "Analyzing photo..."
+        case "dit":  return "Generating · Step \(imgVM.currentStep) of \(imgVM.totalSteps)"
+        case "vae":  return "Refining details..."
         default:     return "Starting..."
         }
     }
@@ -816,9 +1100,7 @@ struct ImageStudioCanvasView: View {
         switch imgVM.currentPhase {
         case "text": return 0.06
         case "ref":  return 0.12
-        case "dit":
-            let frac = Double(imgVM.currentStep) / Double(max(1, imgVM.totalSteps))
-            return 0.12 + 0.80 * frac
+        case "dit":  return 0.12 + 0.80 * (Double(imgVM.currentStep) / Double(max(1, imgVM.totalSteps)))
         case "vae":  return 0.96
         default:     return 0.02
         }
@@ -834,8 +1116,7 @@ struct ImageStudioCanvasView: View {
                     let ext = url.pathExtension.lowercased()
                     if ["png", "jpg", "jpeg", "webp", "heic", "tiff"].contains(ext) {
                         Task { @MainActor in
-                            imgVM.refImagePath = url.path
-                            imgVM.showToast("Reference attached: \(url.lastPathComponent)")
+                            imgVM.loadPhotoForEditing(url.path)
                         }
                     }
                 }
@@ -846,18 +1127,7 @@ struct ImageStudioCanvasView: View {
     }
 }
 
-private struct CanvasActionPillStyle: ButtonStyle {
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .foregroundStyle(.white)
-            .padding(.horizontal, 11)
-            .padding(.vertical, 6)
-            .background(Capsule().fill(Color.black.opacity(configuration.isPressed ? 0.85 : 0.68)))
-            .scaleEffect(configuration.isPressed ? 0.96 : 1.0)
-    }
-}
-
-// MARK: - Progressive Disclosure Inspector for Image Studio (with ? InfoTips)
+// MARK: - Progressive Disclosure Inspector (Closed by Default, ? InfoTips on Technical Knobs)
 
 struct ImageStudioInspectorView: View {
     @ObservedObject var imgVM: ImageStudioViewModel
@@ -869,14 +1139,12 @@ struct ImageStudioInspectorView: View {
     var body: some View {
         VStack(spacing: 0) {
             HStack {
-                Text("DiT Inspector")
+                Text("Inspector")
                     .font(.system(size: 13, weight: .semibold))
                     .foregroundStyle(pal.textPrimary)
                 Spacer()
                 MacIconButton(systemName: "xmark", tooltip: "Close Inspector (⌘I)") {
-                    withAnimation(.spring(response: 0.30, dampingFraction: 0.90)) {
-                        inspectorOpen = false
-                    }
+                    withAnimation(.spring(response: 0.30, dampingFraction: 0.90)) { inspectorOpen = false }
                 }
             }
             .padding(.horizontal, 14)
@@ -886,10 +1154,9 @@ struct ImageStudioInspectorView: View {
 
             ScrollView {
                 VStack(alignment: .leading, spacing: 18) {
-                    computeNodeSection
                     telemetrySection
                     tuningSection
-                    bundleSection
+                    computeNodeSection
                 }
                 .padding(14)
             }
@@ -903,99 +1170,6 @@ struct ImageStudioInspectorView: View {
         )
         .overlay(alignment: .leading) {
             Rectangle().fill(pal.hairline).frame(width: 1)
-        }
-    }
-
-    private var computeNodeSection: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 6) {
-                Text("COMPUTE NODE")
-                    .font(.system(size: 10.5, weight: .semibold))
-                    .tracking(0.5)
-                    .foregroundStyle(pal.textTertiary)
-                InfoTip(
-                    title: "Local or Remote Apple Silicon",
-                    explanation: "Run locally on this Mac or stream live steps and lossless renders from any Mac running undertowd over LAN or Tailscale."
-                )
-                Spacer()
-                Button("+ Add") { imgVM.showAddNodeSheet = true }
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(pal.accent)
-                    .buttonStyle(.plain)
-            }
-
-            // Local row
-            let isLocal = imgVM.activeNode == nil
-            Button { imgVM.selectLocalNode() } label: {
-                HStack(spacing: 8) {
-                    Image(systemName: "laptopcomputer")
-                        .font(.system(size: 12))
-                        .foregroundStyle(isLocal ? pal.accent : pal.textSecondary)
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text("This Mac (Local)")
-                            .font(.system(size: 12.5, weight: .semibold))
-                            .foregroundStyle(pal.textPrimary)
-                        Text("Direct Metal 3 + NVMe")
-                            .font(.system(size: 10.5))
-                            .foregroundStyle(pal.textTertiary)
-                    }
-                    Spacer()
-                    if isLocal {
-                        Image(systemName: "checkmark.circle.fill").foregroundStyle(pal.accent)
-                    }
-                }
-                .padding(9)
-                .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(isLocal ? pal.accentSoft : pal.subtle))
-            }
-            .buttonStyle(.plain)
-
-            // Remote nodes
-            ForEach(imgVM.settings.remoteNodes) { node in
-                let active = imgVM.activeNode?.id == node.id
-                let health = imgVM.nodeHealth[node.id]
-                HStack(spacing: 6) {
-                    Button { imgVM.selectRemoteNode(node) } label: {
-                        HStack(spacing: 8) {
-                            Circle()
-                                .fill(health?.online == true ? pal.green : pal.amber)
-                                .frame(width: 7, height: 7)
-                            VStack(alignment: .leading, spacing: 1) {
-                                Text(node.name)
-                                    .font(.system(size: 12.5, weight: .semibold))
-                                    .foregroundStyle(pal.textPrimary)
-                                if let h = health, h.online {
-                                    Text("\(h.chip) · \(h.latencyMs) ms")
-                                        .font(.system(size: 10.5).monospacedDigit())
-                                        .foregroundStyle(pal.textTertiary)
-                                } else {
-                                    Text(node.baseURL)
-                                        .font(.system(size: 10.5))
-                                        .foregroundStyle(pal.textTertiary)
-                                        .lineLimit(1)
-                                }
-                            }
-                            Spacer()
-                            if active {
-                                Image(systemName: "checkmark.circle.fill").foregroundStyle(pal.accent)
-                            }
-                        }
-                        .padding(9)
-                        .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(active ? pal.accentSoft : pal.subtle))
-                    }
-                    .buttonStyle(.plain)
-
-                    Button {
-                        imgVM.removeRemoteNode(node)
-                    } label: {
-                        Image(systemName: "trash")
-                            .font(.system(size: 10.5))
-                            .foregroundStyle(pal.textTertiary)
-                            .frame(width: 22, height: 22)
-                    }
-                    .buttonStyle(.plain)
-                    .help("Remove remote node")
-                }
-            }
         }
     }
 
@@ -1021,19 +1195,19 @@ struct ImageStudioInspectorView: View {
                     title: "Peak RAM",
                     value: peak > 0 ? String(format: "%.2f GiB", peak) : "-",
                     accent: pal.green,
-                    tip: "Real macOS physical footprint (phys_footprint) across all 3 phases. Tiled VAE keeps 1024px under 3.5 GiB."
+                    tip: "Real macOS physical memory footprint across all phases. Post-mid tiled VAE keeps 1024px under 3.5 GiB."
                 )
                 metricBox(
                     title: "Layer Time",
                     value: msL > 0 ? String(format: "%.1f ms", msL) : "-",
                     accent: pal.accent,
-                    tip: "Wall time per DiT layer including overlapped NVMe streaming of the next layer via MTLIOCommandQueue."
+                    tip: "Wall time per DiT layer including overlapped NVMe streaming of the next layer."
                 )
                 metricBox(
                     title: "Swapouts",
                     value: stats != nil ? "\(stats!.swapouts)" : "0",
                     accent: (stats?.swapouts ?? 0) == 0 ? pal.green : pal.amber,
-                    tip: "macOS VM swapouts during generation. F_GLOBAL_NOCACHE keeps OS file cache at zero so your Mac never freezes."
+                    tip: "macOS VM swapouts during generation. F_GLOBAL_NOCACHE keeps OS file cache at zero."
                 )
                 metricBox(
                     title: "Thermal",
@@ -1066,19 +1240,17 @@ struct ImageStudioInspectorView: View {
 
     private var tuningSection: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("GENERATION & ENGINE")
+            Text("ADVANCED CONTROLS")
                 .font(.system(size: 10.5, weight: .semibold))
                 .tracking(0.5)
                 .foregroundStyle(pal.textTertiary)
 
-            // Steps slider
             VStack(alignment: .leading, spacing: 4) {
                 HStack {
-                    Text("Euler Steps")
-                        .font(.system(size: 12.5, weight: .medium))
+                    Text("Denoising Steps").font(.system(size: 12.5, weight: .medium))
                     InfoTip(
                         title: "LogitNormal Flow Steps",
-                        explanation: "8 native steps give ~1.4x speedup with sharp typography. 12 steps match Ideogram 4.6's exact default schedule."
+                        explanation: "8 steps (Fast) give sharp typography at ~1.4x speed. 12 steps (Best) match Ideogram 4.6's exact default."
                     )
                     Spacer()
                     Text("\(imgVM.settings.steps)")
@@ -1095,14 +1267,12 @@ struct ImageStudioInspectorView: View {
                 .controlSize(.small)
             }
 
-            // Cond-KV Freeze selector
             VStack(alignment: .leading, spacing: 5) {
                 HStack {
-                    Text("Cond-KV Freeze (Edit)")
-                        .font(.system(size: 12.5, weight: .medium))
+                    Text("Cond-KV Freeze (Edit)").font(.system(size: 12.5, weight: .medium))
                     InfoTip(
                         title: "Static Conditioning KV Cache",
-                        explanation: "Caches the Reference Image + Prompt Keys/Values across DiT layers and skips recomputing them on intermediate steps. Cuts Edit FLOPs by ~20-25% with near-zero drift."
+                        explanation: "Caches Prompt + Reference Keys/Values across DiT layers and reuses them on intermediate steps. Cuts 1K Edit compute by ~21% at 36.4 dB PSNR."
                     )
                     Spacer()
                 }
@@ -1118,13 +1288,11 @@ struct ImageStudioInspectorView: View {
                 .controlSize(.small)
             }
 
-            // Live 0-RAM Preview toggle
             HStack {
-                Text("Live Step Preview")
-                    .font(.system(size: 12.5, weight: .medium))
+                Text("Live Step Preview").font(.system(size: 12.5, weight: .medium))
                 InfoTip(
                     title: "Zero-RAM Linear Preview",
-                    explanation: "Projects clean latent estimates directly to RGB after every DiT step in 0.4 ms using 0 MiB extra RAM - no mid-loop VAE spike."
+                    explanation: "Projects clean latent estimates to RGB after every DiT step in 0.4 ms using 0 MiB extra RAM."
                 )
                 Spacer()
                 Toggle("", isOn: Binding(
@@ -1135,11 +1303,9 @@ struct ImageStudioInspectorView: View {
                 .controlSize(.mini)
             }
 
-            // Seed
             VStack(alignment: .leading, spacing: 6) {
                 HStack {
-                    Text("Random Seed")
-                        .font(.system(size: 12.5, weight: .medium))
+                    Text("Random Seed").font(.system(size: 12.5, weight: .medium))
                     Spacer()
                     Toggle("", isOn: Binding(
                         get: { imgVM.settings.randomSeed },
@@ -1150,9 +1316,7 @@ struct ImageStudioInspectorView: View {
                 }
                 if !imgVM.settings.randomSeed {
                     HStack {
-                        Text("Seed")
-                            .font(.system(size: 11.5))
-                            .foregroundStyle(pal.textSecondary)
+                        Text("Seed").font(.system(size: 11.5)).foregroundStyle(pal.textSecondary)
                         TextField("42", value: Binding(
                             get: { imgVM.settings.seed },
                             set: { imgVM.settings.seed = $0; imgVM.saveSettings() }
@@ -1168,61 +1332,73 @@ struct ImageStudioInspectorView: View {
         .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(pal.subtle))
     }
 
-    private var bundleSection: some View {
+    private var computeNodeSection: some View {
         VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                Text(".UDIT BUNDLES")
+            HStack(spacing: 6) {
+                Text("COMPUTE NODES")
                     .font(.system(size: 10.5, weight: .semibold))
                     .tracking(0.5)
                     .foregroundStyle(pal.textTertiary)
+                InfoTip(
+                    title: "Local or Remote Macs",
+                    explanation: "Switch seamlessly between this Mac and any remote Apple Silicon Mac running undertowd over LAN or Tailscale."
+                )
                 Spacer()
-                Button("Refresh") { imgVM.refreshBundles() }
-                    .font(.system(size: 11, weight: .medium))
+                Button("+ Add") { imgVM.showAddNodeSheet = true }
+                    .font(.system(size: 11, weight: .semibold))
                     .foregroundStyle(pal.accent)
                     .buttonStyle(.plain)
             }
 
-            if imgVM.bundles.isEmpty {
-                Text("No .udit bundles found in ~/undertow-data")
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(pal.textTertiary)
-            } else {
-                ForEach(imgVM.bundles) { b in
-                    let active = imgVM.activeBundle?.id == b.id
-                    Button {
-                        imgVM.settings.selectedBundlePath = b.path
-                        imgVM.saveSettings()
-                    } label: {
-                        HStack {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(b.name)
-                                    .font(.system(size: 12.5, weight: .semibold))
-                                    .foregroundStyle(pal.textPrimary)
-                                Text(b.specLine)
+            ForEach(imgVM.settings.remoteNodes) { node in
+                let active = imgVM.activeNode?.id == node.id
+                let health = imgVM.nodeHealth[node.id]
+                HStack(spacing: 6) {
+                    Button { imgVM.selectRemoteNode(node) } label: {
+                        HStack(spacing: 8) {
+                            Circle()
+                                .fill(health?.online == true ? pal.green : pal.amber)
+                                .frame(width: 7, height: 7)
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text(node.name).font(.system(size: 12.5, weight: .semibold)).foregroundStyle(pal.textPrimary)
+                                Text(health?.online == true ? "\(health!.chip) · \(health!.latencyMs) ms" : node.baseURL)
                                     .font(.system(size: 10.5).monospacedDigit())
                                     .foregroundStyle(pal.textTertiary)
+                                    .lineLimit(1)
                             }
                             Spacer()
-                            if active {
-                                Image(systemName: "checkmark.circle.fill")
-                                    .foregroundStyle(pal.accent)
-                            }
+                            if active { Image(systemName: "checkmark.circle.fill").foregroundStyle(pal.accent) }
                         }
                         .padding(9)
                         .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(active ? pal.accentSoft : pal.subtle))
                     }
                     .buttonStyle(.plain)
+
+                    Button { imgVM.removeRemoteNode(node) } label: {
+                        Image(systemName: "trash").font(.system(size: 10.5)).foregroundStyle(pal.textTertiary).frame(width: 22, height: 22)
+                    }
+                    .buttonStyle(.plain)
                 }
             }
+
+            Button {
+                imgVM.addBundleViaPanel()
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "folder.badge.plus").font(.system(size: 11))
+                    Text("Add Local Model Folder...").font(.system(size: 11.5, weight: .medium))
+                }
+                .foregroundStyle(pal.textSecondary)
+                .padding(.top, 2)
+            }
+            .buttonStyle(.plain)
         }
     }
 
     private func metricBox(title: String, value: String, accent: Color, tip: String) -> some View {
         VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 4) {
-                Text(title)
-                    .font(.system(size: 10.5, weight: .medium))
-                    .foregroundStyle(pal.textTertiary)
+                Text(title).font(.system(size: 10.5, weight: .medium)).foregroundStyle(pal.textTertiary)
                 InfoTip(title: title, explanation: tip)
             }
             Text(value)
@@ -1254,27 +1430,23 @@ struct AddRemoteNodeSheet: View {
         VStack(alignment: .leading, spacing: 14) {
             HStack {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("Connect Remote Undertow Node")
+                    Text("Connect Another Mac")
                         .font(.system(size: 15, weight: .semibold))
                         .foregroundStyle(pal.textPrimary)
-                    Text("Stream live DiT steps and renders from any Mac running undertowd over LAN or Tailscale.")
+                    Text("Run heavy image models on another Apple Silicon Mac over LAN or Tailscale.")
                         .font(.system(size: 12))
                         .foregroundStyle(pal.textSecondary)
                 }
                 Spacer()
                 Button { dismiss() } label: {
-                    Image(systemName: "xmark.circle.fill")
-                        .font(.system(size: 16))
-                        .foregroundStyle(pal.textTertiary)
+                    Image(systemName: "xmark.circle.fill").font(.system(size: 16)).foregroundStyle(pal.textTertiary)
                 }
                 .buttonStyle(.plain)
             }
 
             VStack(alignment: .leading, spacing: 10) {
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("Node URL (Tailscale / LAN)")
-                        .font(.system(size: 11.5, weight: .medium))
-                        .foregroundStyle(pal.textSecondary)
+                    Text("Address (LAN or Tailscale)").font(.system(size: 11.5, weight: .medium)).foregroundStyle(pal.textSecondary)
                     TextField("http://100.x.y.z:7842 or http://mac-studio.local:7842", text: $urlStr)
                         .textFieldStyle(.roundedBorder)
                         .font(.system(size: 12.5))
@@ -1282,17 +1454,13 @@ struct AddRemoteNodeSheet: View {
 
                 HStack(spacing: 10) {
                     VStack(alignment: .leading, spacing: 4) {
-                        Text("Label (optional)")
-                            .font(.system(size: 11.5, weight: .medium))
-                            .foregroundStyle(pal.textSecondary)
+                        Text("Name").font(.system(size: 11.5, weight: .medium)).foregroundStyle(pal.textSecondary)
                         TextField("Mac Studio", text: $name)
                             .textFieldStyle(.roundedBorder)
                             .font(.system(size: 12.5))
                     }
                     VStack(alignment: .leading, spacing: 4) {
-                        Text("Bearer Token (optional)")
-                            .font(.system(size: 11.5, weight: .medium))
-                            .foregroundStyle(pal.textSecondary)
+                        Text("Access Token (optional)").font(.system(size: 11.5, weight: .medium)).foregroundStyle(pal.textSecondary)
                         SecureField("Optional", text: $token)
                             .textFieldStyle(.roundedBorder)
                             .font(.system(size: 12.5))
@@ -1304,15 +1472,11 @@ struct AddRemoteNodeSheet: View {
                 HStack(spacing: 8) {
                     Image(systemName: st.online ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
                         .foregroundStyle(st.online ? pal.green : Color.red)
-                    if st.online {
-                        Text("Connected: \(st.nodeName) · \(st.chip) · \(Int(st.ramGiB)) GiB · \(st.latencyMs) ms")
-                            .font(.system(size: 12, weight: .medium))
-                            .foregroundStyle(pal.textPrimary)
-                    } else {
-                        Text("Failed: \(st.error ?? "Unreachable")")
-                            .font(.system(size: 12))
-                            .foregroundStyle(Color.red)
-                    }
+                    Text(st.online
+                         ? "Connected: \(st.nodeName) · \(st.chip) · \(Int(st.ramGiB)) GiB · \(st.latencyMs) ms"
+                         : "Could not connect: \(st.error ?? "Unreachable")")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(st.online ? pal.textPrimary : Color.red)
                 }
                 .padding(10)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -1320,9 +1484,7 @@ struct AddRemoteNodeSheet: View {
             }
 
             VStack(alignment: .leading, spacing: 4) {
-                Text("Start daemon on your server Mac:")
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(pal.textTertiary)
+                Text("Run on your server Mac:").font(.system(size: 11, weight: .medium)).foregroundStyle(pal.textTertiary)
                 Text("python3 tools/undertowd.py --port 7842 --models-dir ~/undertow-data")
                     .font(.system(size: 11, design: .monospaced))
                     .foregroundStyle(pal.textSecondary)
@@ -1342,16 +1504,13 @@ struct AddRemoteNodeSheet: View {
                         await MainActor.run {
                             testing = false
                             testStatus = res
-                            if res.online && name.isEmpty && !res.nodeName.isEmpty {
-                                name = res.nodeName
-                            }
+                            if res.online && name.isEmpty && !res.nodeName.isEmpty { name = res.nodeName }
                         }
                     }
                 } label: {
                     HStack(spacing: 5) {
                         if testing { ProgressView().controlSize(.mini) }
-                        Text("Test Connection")
-                            .font(.system(size: 12.5, weight: .medium))
+                        Text("Test Connection").font(.system(size: 12.5, weight: .medium))
                     }
                     .padding(.horizontal, 12)
                     .padding(.vertical, 6.5)
@@ -1371,7 +1530,7 @@ struct AddRemoteNodeSheet: View {
                     imgVM.addRemoteNode(name: name, baseURL: urlStr, token: token)
                     dismiss()
                 } label: {
-                    Text("Connect & Save")
+                    Text("Connect")
                         .font(.system(size: 12.5, weight: .semibold))
                         .foregroundStyle(.white)
                         .padding(.horizontal, 14)

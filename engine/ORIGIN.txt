@@ -1,8 +1,0 @@
-Started as a copy of the q4mob engine from /Users/nik1t7n/Projects/qwen4-ios-probe @ 37180c4 (that repo belongs to
-the iPhone session and is never modified from here). This directory is now undertow's engine.
-
-Stage 0 instrumentation: UNDERTOW_TRACE (write routing), UNDERTOW_REPLAY + UNDERTOW_PREF_PREC (replay recorded
-routing, emulate prefetch precision), F_GLOBAL_NOCACHE on experts.bin (UNDERTOW_PAGECACHE=1 disables).
-Stage 1: cache policy from pool size (UNDERTOW_CACHE_POLICY), prefetch admitted into the cache, memory governor
-(memory_governor.h, UNDERTOW_RAM_GOVERNOR=1) with an mmap-backed pool, GPU busy / routing / sync timing.
-Rationale for each: docs/decisions.md.

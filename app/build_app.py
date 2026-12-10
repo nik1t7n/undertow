@@ -25,8 +25,10 @@ def write_info_plist(dst: Path):
     <string>en</string>
     <key>CFBundleExecutable</key>
     <string>Undertow</string>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
     <key>CFBundleIdentifier</key>
-    <string>me.nikita.undertow</string>
+    <string>dev.undertow.app</string>
     <key>CFBundleInfoDictionaryVersion</key>
     <string>6.0</string>
     <key>CFBundleName</key>
@@ -109,11 +111,25 @@ def main():
     ]
     run(cmd)
 
-    # 3. Bundle Info.plist + Metal kernels
+    # 3. Bundle Info.plist + Metal kernels + AppIcon
     write_info_plist(APP_BUNDLE / "Contents/Info.plist")
     shutil.copy2(ROOT / "engine/q4mob_kernels.metal", res_dir / "q4mob_kernels.metal")
+    icon_src = APP_SRC / "Resources/AppIcon.icns"
+    if icon_src.exists():
+        shutil.copy2(icon_src, res_dir / "AppIcon.icns")
     run(["codesign", "--force", "--sign", "-", APP_BUNDLE])
     print(f"Built native macOS app: {APP_BUNDLE}", flush=True)
+
+    if "--install" in sys.argv[1:]:
+        dst = Path("/Applications/Undertow.app")
+        if dst.exists():
+            shutil.rmtree(dst)
+        shutil.copytree(APP_BUNDLE, dst, symlinks=True)
+        run(["codesign", "--force", "--sign", "-", dst])
+        lsreg = "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
+        if Path(lsreg).exists():
+            subprocess.run([lsreg, "-f", str(dst)], check=False)
+        print(f"Installed native macOS app: {dst}", flush=True)
 
 
 if __name__ == "__main__":

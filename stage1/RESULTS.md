@@ -13,9 +13,8 @@ Verification against the Studio bundle (sha256 of all four files, then per-tenso
 `tools/region_diff.py`): embed.bin and ple.bin identical; resident.bin and experts.bin differ in exactly the 67 MTP
 tensors and the MTP expert layer. Cause: HF commit b2ba2a33 "Update MTP weights (1207)" on 2026-12-07; Studio has
 the 2026-12-04 upload. Studio got a copy-on-write clone patched with the new MTP tensors fetched by HTTP range
-(`tools/fetch_tensors.py`, 486 MiB instead of 15 GB of shards): `/Volumes/DEV_TEST2/dev_test2/undertow/
-qwen4-35b-a3b-mtp1207.q4mob`, identical to the laptop bundle in every region. The iPhone session's original bundle
-is untouched.
+(`tools/fetch_tensors.py`, 486 MiB instead of 15 GB of shards), producing a reference bundle
+identical to the laptop bundle in every region.
 
 The new MTP head accepts more (Studio, 1024 slots): tokens per verify step chat_code 2.82 -> 3.02, chat_en
 1.90 -> 2.31, chat_ru 2.12 -> 2.12.

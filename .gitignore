@@ -1,4 +1,10 @@
 out/
 build/
+ref/
 *.bin
+*.q4mob
+*.utow
+*.iconset/
+__pycache__/
+*.pyc
 .DS_Store

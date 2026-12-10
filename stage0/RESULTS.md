@@ -1,12 +1,11 @@
 # Stage 0: Silicon & MoE truth probe (2026-12-09)
 
-Scope agreed with Nikita: Qwen4-35B-A3B only (other models, llama.cpp baseline and generalisation of the
-prefetcher wait for a later stage). Machines: MacBook Pro M5 (Mac17,2, 16 GiB, APPLE SSD AP0512Z, 4P+6E),
+Scope: Qwen4-35B-A3B baseline measurements. Machines: MacBook Pro M5 (Mac17,2, 16 GiB, APPLE SSD AP0512Z, 4P+6E),
 Mac Studio M3 Ultra (traces only).
 
 ## Method
 
-1. Routing traces. The q4mob engine (copied to `ref/q4mob`, see `ORIGIN.txt`) runs on Studio at T=1 without MTP
+1. Routing traces. The q4mob engine runs on Mac Studio at T=1 without MTP
    and writes every routing decision (`UNDERTOW_TRACE`). Six prompts: three chats (EN, RU, code; ~60-77 token
    prompt + 768 generated) and three long documents (code 9.8k, EN 8.9k, RU 7.6k tokens + 256 generated).
    Tool: `stage0/trace/trace_main.mm`.

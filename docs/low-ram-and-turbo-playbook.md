@@ -218,7 +218,7 @@ python3 app/build_app.py
 
 ## 8. Next High-Leverage Opportunities (Backlog)
 
-1. **Port `Lite` + `Turbo` stack to iPhone 17 Pro (`qwen4-ios-probe`):**
+1. **Port `Lite` + `Turbo` stack to iPhone 17 Pro (iOS):**
    - `1.42 GiB` resident frees `+848 MiB` inside iOS's strict `2.7 GiB` ceiling -> expert cache jumps from `132` slots (`14.5%` hit) to **`~600` slots (`~50%` hit)**!
    - Combined with `2.17x` faster `qmv_q4_t2_fast`, `-37.3%` cold NVMe reads (`experts.bin` shrinks by `-4.05 GiB`), and optional `Turbo 6`, iPhone 17 Pro should leap from `11.38 tok/s` to **`~18-24 tok/s`**!
 2. **Variable-size cache pool for Cold Experts (future):**

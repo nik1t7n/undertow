@@ -131,7 +131,7 @@ runs the critical path is now the miss IO latency per layer (~0.5 ms per load ba
 
 ## D8. Prefetch depth and MTP draft depth are tuned online by measured ms per token (Stage 3)
 
-Requirement (Nikita, 2026-12-09): no constants tuned to one machine or one model; depths follow measurements.
+Requirement (2026-12-09): no constants tuned to one machine or one model; depths follow measurements.
 
 MTP head. The dead-code rule (the speculative head's only state is its KV cache, so MoE and LM head run only for
 the last token, and not at all during prefill) was already in the engine (q4mob Stage 4C), applies to any

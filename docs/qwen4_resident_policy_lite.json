@@ -1,6 +1,6 @@
 {
   "schema": "undertow-resident-policy-v1",
-  "source_model": "/Volumes/DEV_TEST2/dev_test2/qwen38/models/Qwen4-35B-A3B-oQ4e-mtp",
+  "source_model": "Qwen4-35B-A3B-oQ4e-mtp",
   "target_save_mb": 840.0,
   "max_kl": 0.11,
   "group_size": 64,

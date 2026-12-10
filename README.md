@@ -5,10 +5,10 @@
   <p>A bare-metal Metal 3 + NVMe streaming MoE engine and native SwiftUI app built for the entire Apple Silicon ecosystem.</p>
 
   <p>
-    <a href="#why-undertow"><img src="https://img.shields.io/badge/Apple%20Silicon-M1%20--%20M5%20%2B%20A--Series-0f172a?style=flat-square&logo=apple&logoColor=white" alt="Apple Silicon" /></a>
-    <a href="#how-it-works"><img src="https://img.shields.io/badge/Engine-Metal%203%20%2B%20MTLIO-1d4ed8?style=flat-square" alt="Metal 3 + MTLIO" /></a>
-    <a href="#quick-start"><img src="https://img.shields.io/badge/Build-Zero%20Xcode-0284c7?style=flat-square" alt="Zero Xcode" /></a>
-    <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-334155?style=flat-square" alt="MIT License" /></a>
+    <a href="#why-undertow"><img src="https://img.shields.io/badge/Apple%20Silicon-M1%20--%20M5%20%2B%20A--Series-0f172a?style=flat-square&logo=apple&logoColor=white" height="20" alt="Apple Silicon" /></a>
+    <a href="#how-it-works"><img src="https://img.shields.io/badge/Engine-Metal%203%20%2B%20MTLIO-1d4ed8?style=flat-square" height="20" alt="Metal 3 + MTLIO" /></a>
+    <a href="#quick-start"><img src="https://img.shields.io/badge/Build-Zero%20Xcode-0284c7?style=flat-square" height="20" alt="Zero Xcode" /></a>
+    <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-334155?style=flat-square" height="20" alt="MIT License" /></a>
   </p>
 
   <p>
@@ -22,6 +22,8 @@
 </div>
 
 ---
+
+**Undertow** is a bare-metal Metal 3 + NVMe streaming inference engine and native SwiftUI app that runs frontier Mixture-of-Experts LLMs across Apple Silicon inside 2-3 GiB of RAM. It streams sparse experts directly from flash storage into GPU compute with live auto-tuning, zero swap thrashing, and zero Xcode required.
 
 ## Why Undertow
 

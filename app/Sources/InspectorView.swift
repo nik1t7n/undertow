@@ -227,8 +227,8 @@ struct InspectorView: View {
                 )
             }
 
-            // Context Footer
-            HStack {
+            // Context Footer + 1-click Copy Telemetry
+            HStack(spacing: 6) {
                 HStack(spacing: 5) {
                     Text("Context")
                         .font(.system(size: 11.5, weight: .semibold))
@@ -242,6 +242,9 @@ struct InspectorView: View {
                 Text("\(vm.contextUsed) / \(vm.contextLimit) tok")
                     .font(.system(size: 11.5).monospacedDigit())
                     .foregroundStyle(pal.textSecondary)
+                MacIconButton(systemName: "doc.on.doc", size: 24, iconSize: 11, tooltip: "Copy telemetry report") {
+                    vm.copyTelemetryReport()
+                }
             }
             .padding(.horizontal, 4)
         }
@@ -282,7 +285,12 @@ struct InspectorView: View {
                     Spacer()
                     Toggle("", isOn: Binding(
                         get: { vm.settings.autoTune },
-                        set: { vm.settings.autoTune = $0; vm.saveSettings() }
+                        set: { newVal in
+                            withAnimation(.spring(response: 0.28, dampingFraction: 0.90)) {
+                                vm.settings.autoTune = newVal
+                            }
+                            vm.saveSettings()
+                        }
                     ))
                     .toggleStyle(.switch)
                     .labelsHidden()
@@ -290,6 +298,7 @@ struct InspectorView: View {
                 }
 
                 if !vm.settings.autoTune {
+                    VStack(spacing: 10) {
                     Rectangle().fill(pal.hairline).frame(height: 0.5)
 
                     HStack {
@@ -344,6 +353,8 @@ struct InspectorView: View {
                             step: 1
                         )
                     }
+                    }
+                    .transition(.opacity.combined(with: .move(edge: .top)))
                 }
 
                 Rectangle().fill(pal.hairline).frame(height: 0.5)

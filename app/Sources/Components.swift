@@ -513,24 +513,60 @@ struct CodeBlockCard: View {
     @Environment(\.colorScheme) private var colorScheme
     @State private var copied = false
     @State private var hoverCopy = false
+    @State private var hoverCollapse = false
+    @State private var collapsed = false
 
     private var pal: AppPalette { AppPalette(isDark: colorScheme == .dark) }
+    private var lineCount: Int { code.components(separatedBy: "\n").count }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            HStack {
-                Text(lang)
-                    .font(.system(size: 11.5, weight: .medium, design: .monospaced))
-                    .foregroundStyle(pal.textTertiary)
+            HStack(spacing: 8) {
+                if lineCount > 14 {
+                    Button {
+                        withAnimation(.spring(response: 0.28, dampingFraction: 0.90)) {
+                            collapsed.toggle()
+                        }
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: "chevron.right")
+                                .font(.system(size: 9, weight: .bold))
+                                .rotationEffect(.degrees(collapsed ? 0 : 90))
+                            Text(lang)
+                                .font(.system(size: 11.5, weight: .medium, design: .monospaced))
+                            if collapsed {
+                                Text("(\(lineCount) lines)")
+                                    .font(.system(size: 10.5, design: .monospaced))
+                                    .foregroundStyle(pal.textTertiary)
+                            }
+                        }
+                        .foregroundStyle(hoverCollapse ? pal.textPrimary : pal.textTertiary)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 2)
+                        .background(RoundedRectangle(cornerRadius: 5).fill(hoverCollapse ? pal.subtleHover : Color.clear))
+                    }
+                    .buttonStyle(.plain)
+                    .padding(.leading, -5)
+                    .onHover { hoverCollapse = $0 }
+                } else {
+                    Text(lang)
+                        .font(.system(size: 11.5, weight: .medium, design: .monospaced))
+                        .foregroundStyle(pal.textTertiary)
+                }
+
                 Spacer()
+
                 Button {
                     onCopy(code)
-                    copied = true
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { copied = false }
+                    withAnimation(.spring(response: 0.24, dampingFraction: 0.85)) { copied = true }
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.3) {
+                        withAnimation(.easeOut(duration: 0.16)) { copied = false }
+                    }
                 } label: {
                     HStack(spacing: 4) {
                         Image(systemName: copied ? "checkmark" : "doc.on.doc")
-                            .font(.system(size: 10, weight: .medium))
+                            .font(.system(size: 10.5, weight: .medium))
+                            .contentTransition(.symbolEffect(.replace))
                         Text(copied ? "Copied" : "Copy")
                             .font(.system(size: 11, weight: .medium))
                     }
@@ -539,26 +575,31 @@ struct CodeBlockCard: View {
                     .padding(.vertical, 3)
                     .background(RoundedRectangle(cornerRadius: 6).fill(hoverCopy ? pal.subtleHover : Color.clear))
                 }
-                .buttonStyle(PressScaleButtonStyle(scale: 0.95))
+                .buttonStyle(PressScaleButtonStyle(scale: 0.94))
                 .onHover { hoverCopy = $0 }
+                .animation(.easeOut(duration: 0.11), value: hoverCopy)
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 6)
 
-            Rectangle().fill(pal.hairline).frame(height: 0.5)
+            if !collapsed {
+                Rectangle().fill(pal.hairline).frame(height: 0.5)
 
-            ScrollView(.horizontal, showsIndicators: false) {
-                Text(code)
-                    .font(.system(size: 12.5, design: .monospaced))
-                    .foregroundStyle(pal.textPrimary)
-                    .lineSpacing(3)
-                    .textSelection(.enabled)
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 12)
+                ScrollView(.horizontal, showsIndicators: false) {
+                    Text(code)
+                        .font(.system(size: 12.5, design: .monospaced))
+                        .foregroundStyle(pal.textPrimary)
+                        .lineSpacing(3)
+                        .textSelection(.enabled)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 12)
+                }
+                .transition(.opacity.combined(with: .move(edge: .top)))
             }
         }
         .background(RoundedRectangle(cornerRadius: 11, style: .continuous).fill(pal.codeBg))
         .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous).stroke(pal.hairline, lineWidth: 0.6))
+        .clipped()
     }
 }
 
@@ -577,39 +618,50 @@ struct AssistantContentView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             if !thinking.isEmpty {
-                VStack(alignment: .leading, spacing: 6) {
+                VStack(alignment: .leading, spacing: 7) {
                     Button {
-                        withAnimation(.spring(response: 0.28, dampingFraction: 0.90)) {
+                        withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
                             showThought.toggle()
                         }
                     } label: {
                         HStack(spacing: 6) {
-                            Image(systemName: "brain")
-                                .font(.system(size: 11, weight: .medium))
-                            Text(isStreaming && text.isEmpty ? "Thinking..." : "Thought")
-                                .font(.system(size: 12, weight: .medium))
-                            Image(systemName: showThought ? "chevron.up" : "chevron.down")
-                                .font(.system(size: 9, weight: .bold))
+                            Image(systemName: "chevron.right")
+                                .font(.system(size: 9.5, weight: .bold))
+                                .rotationEffect(.degrees(showThought ? 90 : 0))
+                            if isStreaming && text.isEmpty {
+                                ProgressView().controlSize(.mini)
+                                Text("Thinking...")
+                                    .font(.system(size: 12, weight: .medium))
+                            } else {
+                                Text("Thought")
+                                    .font(.system(size: 12, weight: .medium))
+                            }
                         }
                         .foregroundStyle(hoverThought ? pal.textPrimary : pal.textSecondary)
                         .padding(.horizontal, 10)
                         .padding(.vertical, 5)
                         .background(Capsule().fill(hoverThought ? pal.subtleHover : pal.subtle))
+                        .overlay(Capsule().stroke(hoverThought ? pal.strongBorder : pal.hairline, lineWidth: 0.5))
                     }
-                    .buttonStyle(PressScaleButtonStyle())
+                    .buttonStyle(PressScaleButtonStyle(scale: 0.96))
                     .onHover { hoverThought = $0 }
+                    .animation(.easeOut(duration: 0.11), value: hoverThought)
 
                     if showThought {
-                        Text(thinking)
-                            .font(.system(size: 12.5))
-                            .foregroundStyle(pal.textSecondary)
-                            .lineSpacing(3.5)
-                            .textSelection(.enabled)
-                            .padding(11)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(pal.subtle))
-                            .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(pal.hairline, lineWidth: 0.5))
-                            .transition(.opacity.combined(with: .move(edge: .top)))
+                        HStack(alignment: .top, spacing: 10) {
+                            RoundedRectangle(cornerRadius: 2)
+                                .fill(pal.strongBorder)
+                                .frame(width: 2)
+                            Text(thinking)
+                                .font(.system(size: 12.5))
+                                .foregroundStyle(pal.textSecondary)
+                                .lineSpacing(3.5)
+                                .textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        .padding(.leading, 6)
+                        .padding(.vertical, 2)
+                        .transition(.opacity.combined(with: .move(edge: .top)))
                     }
                 }
             }

@@ -10,6 +10,7 @@ struct ContentView: View {
     @FocusState private var composerFocused: Bool
     @State private var showModelPopover = false
     @State private var hoveredThreadId: UUID? = nil
+    @State private var hoveredTrashThreadId: UUID? = nil
     @State private var hoveredMsgId: UUID? = nil
     @State private var hoveredFootMem = false
     @State private var hoveredFootModels = false
@@ -17,6 +18,7 @@ struct ContentView: View {
     @State private var hoveredAddModelRow = false
     @State private var hoveredStatMsgId: UUID? = nil
     @State private var hoveredCopyMsgId: UUID? = nil
+    @State private var hoveredRegenMsgId: UUID? = nil
     @State private var copiedMsgId: UUID? = nil
 
     private var pal: AppPalette { AppPalette(isDark: colorScheme == .dark) }
@@ -44,6 +46,23 @@ struct ContentView: View {
         }
         .coordinateSpace(name: "windowSpace")
         .environmentObject(tooltips)
+        .onKeyPress(.escape) {
+            if vm.isGenerating {
+                vm.stopGeneration()
+                return .handled
+            }
+            if tooltips.current != nil {
+                tooltips.dismissAll()
+                return .handled
+            }
+            if vm.inspectorOpen {
+                withAnimation(.spring(response: 0.30, dampingFraction: 0.90)) {
+                    vm.inspectorOpen = false
+                }
+                return .handled
+            }
+            return .ignored
+        }
         .frame(minWidth: 880, minHeight: 590)
         .preferredColorScheme(vm.settings.theme.colorScheme)
         .sheet(isPresented: $vm.showAddModelSheet) {
@@ -230,14 +249,21 @@ struct ContentView: View {
             Spacer(minLength: 4)
 
             if isHover {
+                let trashHov = hoveredTrashThreadId == thread.id
                 Button {
-                    vm.deleteThread(thread.id)
+                    withAnimation(.spring(response: 0.26, dampingFraction: 0.90)) {
+                        vm.deleteThread(thread.id)
+                    }
                 } label: {
                     Image(systemName: "trash")
-                        .font(.system(size: 11))
-                        .foregroundStyle(pal.textSecondary)
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(trashHov ? Color.red : pal.textSecondary)
+                        .frame(width: 22, height: 22)
+                        .background(RoundedRectangle(cornerRadius: 5).fill(trashHov ? Color.red.opacity(0.12) : Color.clear))
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(PressScaleButtonStyle(scale: 0.92))
+                .onHover { hoveredTrashThreadId = $0 ? thread.id : (hoveredTrashThreadId == thread.id ? nil : hoveredTrashThreadId) }
+                .help("Delete chat")
             } else if let t = thread.lastTokS {
                 Text(String(format: "%.1f", t))
                     .font(.system(size: 10.5).monospacedDigit())
@@ -558,10 +584,35 @@ struct ContentView: View {
     }
 
     private func messageRow(_ msg: ChatMessage, isLast: Bool) -> some View {
-        Group {
+        let hovRow = hoveredMsgId == msg.id
+        let hovCopy = hoveredCopyMsgId == msg.id
+        let isCopied = copiedMsgId == msg.id
+
+        return Group {
             if msg.role == "user" {
-                HStack {
-                    Spacer(minLength: 96)
+                HStack(alignment: .bottom, spacing: 6) {
+                    Spacer(minLength: 72)
+                    Button {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(msg.text, forType: .string)
+                        withAnimation(.spring(response: 0.24, dampingFraction: 0.85)) { copiedMsgId = msg.id }
+                        vm.showToast("Copied")
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
+                            if copiedMsgId == msg.id { copiedMsgId = nil }
+                        }
+                    } label: {
+                        Image(systemName: isCopied ? "checkmark" : "doc.on.doc")
+                            .font(.system(size: 11, weight: .medium))
+                            .contentTransition(.symbolEffect(.replace))
+                            .foregroundStyle(isCopied ? pal.green : (hovCopy ? pal.textPrimary : pal.textTertiary))
+                            .frame(width: 24, height: 24)
+                            .background(RoundedRectangle(cornerRadius: 6).fill(hovCopy ? pal.subtleHover : Color.clear))
+                    }
+                    .buttonStyle(PressScaleButtonStyle(scale: 0.92))
+                    .opacity(hovRow || isCopied ? 1.0 : 0.0)
+                    .onHover { hoveredCopyMsgId = $0 ? msg.id : (hoveredCopyMsgId == msg.id ? nil : hoveredCopyMsgId) }
+                    .help("Copy message")
+
                     Text(msg.text)
                         .font(.system(size: 14.5))
                         .foregroundStyle(pal.textPrimary)
@@ -580,6 +631,10 @@ struct ContentView: View {
                             .fill(pal.userBubble)
                         )
                 }
+                .onHover { h in
+                    hoveredMsgId = h ? msg.id : (hoveredMsgId == msg.id ? nil : hoveredMsgId)
+                }
+                .animation(.easeOut(duration: 0.13), value: hovRow)
             } else {
                 VStack(alignment: .leading, spacing: 8) {
                     AssistantContentView(
@@ -594,49 +649,72 @@ struct ContentView: View {
                     )
 
                     if let st = msg.stats {
-                        let hovRow = hoveredMsgId == msg.id
                         let hovStat = hoveredStatMsgId == msg.id
-                        let hovCopy = hoveredCopyMsgId == msg.id
-                        let isCopied = copiedMsgId == msg.id
+                        let hovRegen = hoveredRegenMsgId == msg.id
 
-                        HStack(spacing: 4) {
+                        HStack(spacing: 3) {
+                            Button {
+                                NSPasteboard.general.clearContents()
+                                NSPasteboard.general.setString(msg.text, forType: .string)
+                                withAnimation(.spring(response: 0.24, dampingFraction: 0.85)) { copiedMsgId = msg.id }
+                                vm.showToast("Copied")
+                                DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
+                                    if copiedMsgId == msg.id { copiedMsgId = nil }
+                                }
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Image(systemName: isCopied ? "checkmark" : "doc.on.doc")
+                                        .font(.system(size: 10.5, weight: .medium))
+                                        .contentTransition(.symbolEffect(.replace))
+                                    Text(isCopied ? "Copied" : "Copy")
+                                        .font(.system(size: 11.5, weight: isCopied ? .medium : .regular))
+                                }
+                                .foregroundStyle(isCopied ? pal.green : (hovCopy ? pal.textPrimary : pal.textTertiary))
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 3.5)
+                                .background(RoundedRectangle(cornerRadius: 6).fill(hovCopy ? pal.subtleHover : Color.clear))
+                            }
+                            .buttonStyle(PressScaleButtonStyle(scale: 0.95))
+                            .padding(.leading, -7)
+                            .onHover { hoveredCopyMsgId = $0 ? msg.id : (hoveredCopyMsgId == msg.id ? nil : hoveredCopyMsgId) }
+
+                            if isLast && !vm.isGenerating {
+                                Button {
+                                    vm.regenerateLast()
+                                } label: {
+                                    Image(systemName: "arrow.clockwise")
+                                        .font(.system(size: 11, weight: .medium))
+                                        .foregroundStyle(hovRegen ? pal.textPrimary : pal.textTertiary)
+                                        .frame(width: 24, height: 24)
+                                        .background(RoundedRectangle(cornerRadius: 6).fill(hovRegen ? pal.subtleHover : Color.clear))
+                                }
+                                .buttonStyle(PressScaleButtonStyle(scale: 0.93))
+                                .onHover { hoveredRegenMsgId = $0 ? msg.id : (hoveredRegenMsgId == msg.id ? nil : hoveredRegenMsgId) }
+                                .help("Regenerate response")
+                            }
+
                             Button {
                                 withAnimation(.spring(response: 0.30, dampingFraction: 0.90)) {
                                     vm.inspectorTab = .live
                                     vm.inspectorOpen = true
                                 }
                             } label: {
-                                Text(String(format: "%.1f t/s · %.2f t/step · %.1fs", st.tokPerSec, st.tokPerStep, st.elapsedSec))
-                                    .font(.system(size: 11.5).monospacedDigit())
-                                    .foregroundStyle(hovStat ? pal.textPrimary : pal.textTertiary)
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 2.5)
-                                    .background(RoundedRectangle(cornerRadius: 6).fill(hovStat ? pal.subtle : Color.clear))
-                            }
-                            .buttonStyle(.plain)
-                            .padding(.leading, -6)
-                            .onHover { hoveredStatMsgId = $0 ? msg.id : (hoveredStatMsgId == msg.id ? nil : hoveredStatMsgId) }
-
-                            Button {
-                                NSPasteboard.general.clearContents()
-                                NSPasteboard.general.setString(msg.text, forType: .string)
-                                copiedMsgId = msg.id
-                                vm.showToast("Copied")
-                                DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
-                                    if copiedMsgId == msg.id { copiedMsgId = nil }
+                                HStack(spacing: 4) {
+                                    Image(systemName: "gauge.with.dots.needle.67percent")
+                                        .font(.system(size: 10.5, weight: .medium))
+                                    Text(String(format: "%.1f t/s · %.2f t/step · %.1fs", st.tokPerSec, st.tokPerStep, st.elapsedSec))
+                                        .font(.system(size: 11.5).monospacedDigit())
                                 }
-                            } label: {
-                                Text(isCopied ? "Copied" : "Copy")
-                                    .font(.system(size: 11.5, weight: isCopied ? .medium : .regular))
-                                    .foregroundStyle(isCopied ? pal.green : (hovCopy ? pal.textPrimary : pal.textTertiary))
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 2.5)
-                                    .background(RoundedRectangle(cornerRadius: 6).fill(hovCopy ? pal.subtle : Color.clear))
+                                .foregroundStyle(hovStat ? pal.textPrimary : pal.textTertiary)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 3.5)
+                                .background(RoundedRectangle(cornerRadius: 6).fill(hovStat ? pal.subtleHover : Color.clear))
                             }
-                            .buttonStyle(.plain)
-                            .onHover { hoveredCopyMsgId = $0 ? msg.id : (hoveredCopyMsgId == msg.id ? nil : hoveredCopyMsgId) }
+                            .buttonStyle(PressScaleButtonStyle(scale: 0.97))
+                            .onHover { hoveredStatMsgId = $0 ? msg.id : (hoveredStatMsgId == msg.id ? nil : hoveredStatMsgId) }
+                            .help("Open Live Telemetry (⌘I)")
                         }
-                        .opacity(hovRow ? 1.0 : 0.50)
+                        .opacity(hovRow || isCopied ? 1.0 : (isLast ? 0.58 : 0.0))
                         .animation(.easeOut(duration: 0.14), value: hovRow)
                     }
                 }
@@ -757,6 +835,10 @@ struct ContentView: View {
                 y: 6
             )
             .animation(.easeOut(duration: 0.16), value: composerFocused)
+            .contentShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+            .onTapGesture {
+                composerFocused = true
+            }
             .frame(maxWidth: 720)
             .padding(.horizontal, 24)
             .padding(.bottom, 16)

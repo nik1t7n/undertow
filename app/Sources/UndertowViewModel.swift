@@ -464,6 +464,19 @@ final class UndertowViewModel: ObservableObject {
         isGenerating = false
     }
 
+    func regenerateLast() {
+        guard !isGenerating, let tIdx = activeThreadIndex else { return }
+        guard threads[tIdx].messages.count >= 2,
+              threads[tIdx].messages.last?.role == "assistant"
+        else { return }
+        // Remove last assistant message and re-send the preceding user message cleanly
+        threads[tIdx].messages.removeLast()
+        guard let lastUser = threads[tIdx].messages.popLast(), lastUser.role == "user" else { return }
+        activeEngineThreadId = nil
+        composerText = lastUser.text
+        sendMessage()
+    }
+
     private func buildSystemContext() -> String {
         var parts: [String] = []
         let custom = settings.systemPrompt.trimmingCharacters(in: .whitespacesAndNewlines)

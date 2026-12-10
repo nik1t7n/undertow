@@ -62,6 +62,7 @@ struct ImageGenTelemetry: Codable, Equatable {
 
 struct ImageGenerationRecord: Identifiable, Codable, Equatable {
     var id: UUID = UUID()
+    var threadId: UUID? = nil // Groups original + edits into one sidebar thread
     var prompt: String
     var imagePath: String
     var refImagePath: String? = nil
@@ -74,7 +75,16 @@ struct ImageGenerationRecord: Identifiable, Codable, Equatable {
     var stats: ImageGenTelemetry
     var createdAt: Date = Date()
 
+    var effectiveThreadId: UUID { threadId ?? id }
     var isEdit: Bool { refImagePath != nil }
+}
+
+struct ImageProjectThread: Identifiable, Equatable {
+    var id: UUID
+    var versions: [ImageGenerationRecord] // oldest -> newest (V1, V2, V3...)
+    var latest: ImageGenerationRecord { versions.last! }
+    var title: String { versions.first?.prompt ?? latest.prompt }
+    var updatedAt: Date { latest.createdAt }
 }
 
 struct ImageStudioSettings: Codable, Equatable {
@@ -206,10 +216,39 @@ final class ImageStudioViewModel: ObservableObject {
     }
 
     var selectedRecord: ImageGenerationRecord? {
-        if let id = selectedRecordId {
-            return history.first(where: { $0.id == id })
+        guard let id = selectedRecordId else { return nil }
+        return history.first(where: { $0.id == id })
+    }
+
+    /// Groups records into project threads (V1, V2, V3...), sorted newest activity first
+    var projectThreads: [ImageProjectThread] {
+        var map: [UUID: [ImageGenerationRecord]] = [:]
+        for rec in history {
+            map[rec.effectiveThreadId, default: []].append(rec)
         }
-        return history.first
+        return map.map { tid, recs in
+            let ordered = recs.sorted { $0.createdAt < $1.createdAt }
+            return ImageProjectThread(id: tid, versions: ordered)
+        }.sorted { $0.updatedAt > $1.updatedAt }
+    }
+
+    var activeThread: ImageProjectThread? {
+        guard let sel = selectedRecord else { return nil }
+        return projectThreads.first(where: { $0.id == sel.effectiveThreadId })
+    }
+
+    func deleteThread(_ threadId: UUID) {
+        let toDelete = history.filter { $0.effectiveThreadId == threadId }
+        for r in toDelete {
+            try? FileManager.default.removeItem(atPath: r.imagePath)
+        }
+        history.removeAll { $0.effectiveThreadId == threadId }
+        if let sel = selectedRecordId, toDelete.contains(where: { $0.id == sel }) {
+            selectedRecordId = nil
+            refImagePath = nil
+            clearMask()
+        }
+        saveHistory()
     }
 
     static var rendersDir: URL {
@@ -570,6 +609,7 @@ final class ImageStudioViewModel: ObservableObject {
         }
         isSegmenting = true
         let recId = UUID()
+        let parentThreadId = selectedRecord?.effectiveThreadId ?? recId
         let outPath = Self.rendersDir.appendingPathComponent("\(recId.uuidString).png").path
         let basePrompt = selectedRecord?.prompt ?? URL(fileURLWithPath: src).deletingPathExtension().lastPathComponent
         let w = settings.width
@@ -581,6 +621,7 @@ final class ImageStudioViewModel: ObservableObject {
                 if ok {
                     let rec = ImageGenerationRecord(
                         id: recId,
+                        threadId: parentThreadId,
                         prompt: "Transparent cutout - \(basePrompt)",
                         imagePath: outPath,
                         refImagePath: src,
@@ -731,6 +772,7 @@ final class ImageStudioViewModel: ObservableObject {
         }
 
         let recId = UUID()
+        let inheritedThreadId: UUID = (refImagePath != nil) ? (selectedRecord?.effectiveThreadId ?? recId) : recId
         let outPath = Self.rendersDir.appendingPathComponent("\(recId.uuidString).png").path
         let capturedRef = refImagePath
         let width = settings.width
@@ -800,6 +842,7 @@ final class ImageStudioViewModel: ObservableObject {
                 }
                 let rec = ImageGenerationRecord(
                     id: recId,
+                    threadId: inheritedThreadId,
                     prompt: prompt,
                     imagePath: outPath,
                     refImagePath: capturedRef,
@@ -988,6 +1031,7 @@ final class ImageStudioViewModel: ObservableObject {
         }
 
         let recId = UUID()
+        let inheritedThreadId: UUID = (refImagePath != nil) ? (selectedRecord?.effectiveThreadId ?? recId) : recId
         let outPath = Self.rendersDir.appendingPathComponent("\(recId.uuidString).png").path
         let prevPath = Self.rendersDir.appendingPathComponent("live-preview.png").path
         let capturedRef = refImagePath
@@ -1072,6 +1116,7 @@ final class ImageStudioViewModel: ObservableObject {
                 if exitCode == 0 && FileManager.default.fileExists(atPath: outPath) {
                     let rec = ImageGenerationRecord(
                         id: recId,
+                        threadId: inheritedThreadId,
                         prompt: prompt,
                         imagePath: outPath,
                         refImagePath: capturedRef,
@@ -1085,6 +1130,8 @@ final class ImageStudioViewModel: ObservableObject {
                     )
                     self.history.insert(rec, at: 0)
                     self.selectedRecordId = rec.id
+                    self.refImagePath = nil
+                    self.clearMask()
                     self.livePreviewImage = nil
                     self.imageRefreshToken = UUID()
                     self.saveHistory()

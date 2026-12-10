@@ -2,26 +2,38 @@ import AppKit
 import SwiftUI
 import UniformTypeIdentifiers
 
-// MARK: - Left Sidebar: Prominent "+ New Image" + 2-Column Visual Gallery Grid
+// MARK: - Left Sidebar: Variant C Collapsible Project Threads (Matches Chat Mental Model)
 
 struct ImageStudioSidebarView: View {
     @ObservedObject var imgVM: ImageStudioViewModel
     @Binding var sidebarOpen: Bool
     @Environment(\.colorScheme) private var colorScheme
-    @State private var hoveredId: UUID? = nil
+    @State private var hoveredThreadId: UUID? = nil
+    @State private var hoveredTrashId: UUID? = nil
+    @State private var collapsedGroups: Set<String> = []
 
     private var pal: AppPalette { AppPalette(isDark: colorScheme == .dark) }
 
-    private var filteredHistory: [ImageGenerationRecord] {
+    private var groupedThreads: [(String, [ImageProjectThread])] {
         let q = imgVM.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if q.isEmpty { return imgVM.history }
-        return imgVM.history.filter { $0.prompt.lowercased().contains(q) }
+        let filtered = imgVM.projectThreads.filter { th in
+            q.isEmpty || th.versions.contains(where: { $0.prompt.lowercased().contains(q) })
+        }
+        let cal = Calendar.current
+        var today: [ImageProjectThread] = []
+        var yesterday: [ImageProjectThread] = []
+        var earlier: [ImageProjectThread] = []
+        for th in filtered {
+            if cal.isDateInToday(th.updatedAt) { today.append(th) }
+            else if cal.isDateInYesterday(th.updatedAt) { yesterday.append(th) }
+            else { earlier.append(th) }
+        }
+        var out: [(String, [ImageProjectThread])] = []
+        if !today.isEmpty { out.append(("Today", today)) }
+        if !yesterday.isEmpty { out.append(("Yesterday", yesterday)) }
+        if !earlier.isEmpty { out.append(("Earlier", earlier)) }
+        return out
     }
-
-    private let gridColumns = [
-        GridItem(.flexible(), spacing: 8),
-        GridItem(.flexible(), spacing: 8),
-    ]
 
     var body: some View {
         VStack(spacing: 0) {
@@ -40,7 +52,7 @@ struct ImageStudioSidebarView: View {
             .padding(.horizontal, 12)
             .frame(height: 52)
 
-            // Prominent "+ New Image" action button (Jakob's Law: unmistakable entry point)
+            // Prominent "+ New Image" button
             Button {
                 imgVM.newCanvas()
             } label: {
@@ -69,7 +81,7 @@ struct ImageStudioSidebarView: View {
                 Image(systemName: "magnifyingglass")
                     .font(.system(size: 11, weight: .medium))
                     .foregroundStyle(pal.textTertiary)
-                TextField("Search gallery", text: $imgVM.searchQuery)
+                TextField("Search projects", text: $imgVM.searchQuery)
                     .textFieldStyle(.plain)
                     .font(.system(size: 12))
                     .foregroundStyle(pal.textPrimary)
@@ -87,16 +99,16 @@ struct ImageStudioSidebarView: View {
             .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(pal.subtle))
             .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).stroke(pal.hairline, lineWidth: 0.6))
             .padding(.horizontal, 12)
-            .padding(.bottom, 10)
+            .padding(.bottom, 8)
 
-            // 2-Column Visual Gallery Grid
+            // Collapsible Date-Grouped Project Threads (Variant C)
             ScrollView {
-                if filteredHistory.isEmpty {
+                if groupedThreads.isEmpty {
                     VStack(spacing: 8) {
                         Image(systemName: "photo.on.rectangle.angled")
                             .font(.system(size: 24, weight: .light))
                             .foregroundStyle(pal.textTertiary)
-                        Text(imgVM.history.isEmpty ? "Your creations appear here" : "No matching images")
+                        Text(imgVM.history.isEmpty ? "Your image projects appear here" : "No matching projects")
                             .font(.system(size: 12))
                             .foregroundStyle(pal.textTertiary)
                             .multilineTextAlignment(.center)
@@ -105,12 +117,40 @@ struct ImageStudioSidebarView: View {
                     .padding(.top, 56)
                     .padding(.horizontal, 16)
                 } else {
-                    LazyVGrid(columns: gridColumns, spacing: 8) {
-                        ForEach(filteredHistory) { rec in
-                            galleryCard(rec)
+                    LazyVStack(alignment: .leading, spacing: 2) {
+                        ForEach(groupedThreads, id: \.0) { groupTitle, threads in
+                            let isCollapsed = collapsedGroups.contains(groupTitle)
+                            Button {
+                                withAnimation(.spring(response: 0.24, dampingFraction: 0.90)) {
+                                    if isCollapsed { collapsedGroups.remove(groupTitle) }
+                                    else { collapsedGroups.insert(groupTitle) }
+                                }
+                            } label: {
+                                HStack {
+                                    Text("\(groupTitle) (\(threads.count))")
+                                        .font(.system(size: 11, weight: .semibold))
+                                        .tracking(0.2)
+                                        .foregroundStyle(pal.textTertiary)
+                                    Spacer()
+                                    Image(systemName: isCollapsed ? "chevron.right" : "chevron.down")
+                                        .font(.system(size: 9.5, weight: .bold))
+                                        .foregroundStyle(pal.textTertiary)
+                                }
+                                .padding(.horizontal, 10)
+                                .padding(.top, 10)
+                                .padding(.bottom, 4)
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+
+                            if !isCollapsed {
+                                ForEach(threads) { th in
+                                    threadRow(th)
+                                }
+                            }
                         }
                     }
-                    .padding(.horizontal, 12)
+                    .padding(.horizontal, 8)
                     .padding(.bottom, 16)
                 }
             }
@@ -127,113 +167,82 @@ struct ImageStudioSidebarView: View {
         }
     }
 
-    private func galleryCard(_ rec: ImageGenerationRecord) -> some View {
-        let isActive = imgVM.selectedRecord?.id == rec.id && imgVM.refImagePath == nil && !imgVM.isGenerating
-        let isHover = hoveredId == rec.id
+    private func threadRow(_ th: ImageProjectThread) -> some View {
+        let isActive = imgVM.activeThread?.id == th.id && !imgVM.isGenerating
+        let isHover = hoveredThreadId == th.id
+        let cover = th.latest
 
-        return ZStack(alignment: .bottomLeading) {
-            // Checkerboard backdrop for transparent cutouts
-            if let img = NSImage(contentsOfFile: rec.imagePath) {
+        return HStack(spacing: 9) {
+            if let img = NSImage(contentsOfFile: cover.imagePath) {
                 Image(nsImage: img)
                     .resizable()
                     .scaledToFill()
-                    .frame(minWidth: 0, maxWidth: .infinity)
-                    .aspectRatio(1, contentMode: .fill)
-                    .clipped()
+                    .frame(width: 36, height: 36)
+                    .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).stroke(pal.hairline, lineWidth: 0.6))
             } else {
-                Rectangle()
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
                     .fill(pal.subtle)
-                    .aspectRatio(1, contentMode: .fill)
+                    .frame(width: 36, height: 36)
             }
 
-            // Quiet bottom tag (only if Edit or 1K)
-            if !isHover && (rec.isEdit || rec.width >= 1024) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(th.title)
+                    .font(.system(size: 12.5, weight: isActive ? .semibold : .regular))
+                    .foregroundStyle(pal.textPrimary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
                 HStack(spacing: 4) {
-                    if rec.isEdit {
-                        Text(rec.bundleName.contains("Vision") ? "Cutout" : "Edit")
-                            .font(.system(size: 9.5, weight: .semibold))
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 5.5)
-                            .padding(.vertical, 2)
-                            .background(Capsule().fill(Color.black.opacity(0.62)))
+                    if th.versions.count > 1 {
+                        Text("\(th.versions.count) versions")
+                            .foregroundStyle(pal.accent)
+                        Text("·").foregroundStyle(pal.textTertiary)
                     }
-                    if rec.width >= 1024 {
-                        Text("1K")
-                            .font(.system(size: 9.5, weight: .semibold))
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 5.5)
-                            .padding(.vertical, 2)
-                            .background(Capsule().fill(Color.black.opacity(0.62)))
+                    Text("\(cover.width)px")
+                        .foregroundStyle(pal.textTertiary)
+                    if cover.stats.totalSec > 0 {
+                        Text("·").foregroundStyle(pal.textTertiary)
+                        Text(String(format: "%.1fs", cover.stats.totalSec))
+                            .foregroundStyle(pal.textTertiary)
                     }
                 }
-                .padding(5)
+                .font(.system(size: 10.5).monospacedDigit())
             }
 
-            // Hover overlay with clean Edit + Delete quick buttons
+            Spacer(minLength: 2)
+
             if isHover {
-                LinearGradient(
-                    colors: [Color.black.opacity(0.45), Color.clear, Color.black.opacity(0.55)],
-                    startPoint: .top, endPoint: .bottom
-                )
-
-                VStack {
-                    HStack {
-                        Spacer()
-                        Button {
-                            withAnimation(.spring(response: 0.25, dampingFraction: 0.90)) {
-                                imgVM.deleteRecord(rec.id)
-                            }
-                        } label: {
-                            Image(systemName: "trash")
-                                .font(.system(size: 10, weight: .semibold))
-                                .foregroundStyle(.white)
-                                .frame(width: 22, height: 22)
-                                .background(Circle().fill(Color.black.opacity(0.62)))
-                        }
-                        .buttonStyle(.plain)
-                        .help("Delete image")
+                let trashHov = hoveredTrashId == th.id
+                Button {
+                    withAnimation(.spring(response: 0.24, dampingFraction: 0.90)) {
+                        imgVM.deleteThread(th.id)
                     }
-                    Spacer()
-                    HStack {
-                        Button {
-                            imgVM.selectedRecordId = rec.id
-                            imgVM.useRecordAsReference(rec)
-                        } label: {
-                            HStack(spacing: 3) {
-                                Image(systemName: "wand.and.rays").font(.system(size: 9.5, weight: .semibold))
-                                Text("Edit").font(.system(size: 10, weight: .semibold))
-                            }
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 3.5)
-                            .background(Capsule().fill(Color.black.opacity(0.68)))
-                        }
-                        .buttonStyle(.plain)
-                        Spacer()
-                    }
+                } label: {
+                    Image(systemName: "trash")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(trashHov ? Color.red : pal.textSecondary)
+                        .frame(width: 22, height: 22)
+                        .background(RoundedRectangle(cornerRadius: 5).fill(trashHov ? Color.red.opacity(0.12) : Color.clear))
                 }
-                .padding(5)
+                .buttonStyle(PressScaleButtonStyle(scale: 0.92))
+                .onHover { hoveredTrashId = $0 ? th.id : (hoveredTrashId == th.id ? nil : hoveredTrashId) }
+                .help("Delete project")
             }
         }
-        .aspectRatio(1, contentMode: .fit)
-        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .stroke(isActive ? pal.accent : pal.hairline, lineWidth: isActive ? 2.2 : 0.7)
+        .padding(.horizontal, 8)
+        .padding(.vertical, 6)
+        .background(
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .fill(isActive ? pal.subtleHover : (isHover ? pal.subtle : Color.clear))
         )
-        .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-        .onHover { h in
-            withAnimation(.easeOut(duration: 0.12)) {
-                hoveredId = h ? rec.id : (hoveredId == rec.id ? nil : hoveredId)
-            }
-        }
+        .contentShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+        .onHover { hoveredThreadId = $0 ? th.id : (hoveredThreadId == th.id ? nil : hoveredThreadId) }
         .onTapGesture {
             imgVM.refImagePath = nil
             imgVM.clearMask()
-            imgVM.selectedRecordId = rec.id
-            imgVM.promptText = rec.prompt
+            imgVM.selectedRecordId = th.latest.id
+            imgVM.promptText = th.latest.prompt
         }
-        .help(rec.prompt)
     }
 }
 
@@ -650,133 +659,226 @@ struct ImageStudioCanvasView: View {
         }
     }
 
-    // MARK: - Interactive Image & Mask Editing Stage
+    // MARK: - Variant A Focused Apple Studio Stage (One Morphing Bar + Tight Image Frame + Version Strip)
 
     private func interactiveStage(image: NSImage, record: ImageGenerationRecord?, isEditingImport: Bool) -> some View {
-        let ratio = max(0.35, min(2.8, image.size.width / max(1, image.size.height)))
         let beforeRef: NSImage? = (!isEditingImport && !imgVM.isBrushMode)
             ? record?.refImagePath.flatMap { NSImage(contentsOfFile: $0) }
             : nil
+        let threadVersions = imgVM.activeThread?.versions ?? []
 
         return VStack(spacing: 10) {
-            // 1. Clean Apple-style Edit & Export Toolbar directly ABOVE the image
-            HStack(spacing: 6) {
-                // Brush Select Toggle
-                toolPill(
-                    icon: "paintbrush.pointed",
-                    label: "Brush",
-                    active: imgVM.isBrushMode,
-                    tint: pal.accent
-                ) {
-                    withAnimation(.spring(response: 0.24, dampingFraction: 0.88)) {
-                        if !imgVM.isBrushMode {
+            // 1. ONE Morphing Apple-Style Bar: Calm View Bar <-> Focused Selection Bar with unmistakable "✓ Done"!
+            if imgVM.isBrushMode {
+                HStack(spacing: 6) {
+                    // Paint / Erase toggle
+                    HStack(spacing: 2) {
+                        Button { imgVM.isEraser = false } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "paintbrush.pointed").font(.system(size: 10.5, weight: .semibold))
+                                Text("Brush").font(.system(size: 11.5, weight: .semibold))
+                            }
+                            .foregroundStyle(!imgVM.isEraser ? .white : pal.textSecondary)
+                            .padding(.horizontal, 9)
+                            .frame(height: 25)
+                            .background(Capsule().fill(!imgVM.isEraser ? pal.accent : Color.clear))
+                        }
+                        .buttonStyle(.plain)
+
+                        Button { imgVM.isEraser = true } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "eraser").font(.system(size: 10.5, weight: .semibold))
+                                Text("Erase").font(.system(size: 11.5, weight: .semibold))
+                            }
+                            .foregroundStyle(imgVM.isEraser ? .white : pal.textSecondary)
+                            .padding(.horizontal, 9)
+                            .frame(height: 25)
+                            .background(Capsule().fill(imgVM.isEraser ? pal.accent : Color.clear))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .padding(2)
+                    .background(Capsule().fill(pal.subtle))
+
+                    // Brush size slider
+                    HStack(spacing: 4) {
+                        Image(systemName: "circle.fill").font(.system(size: 5.5)).foregroundStyle(pal.textTertiary)
+                        Slider(value: $imgVM.brushRadius, in: 0.02...0.14)
+                            .controlSize(.mini)
+                            .frame(width: 68)
+                        Image(systemName: "circle.fill").font(.system(size: 9.5)).foregroundStyle(pal.textTertiary)
+                    }
+                    .padding(.horizontal, 2)
+
+                    Divider().frame(height: 16).overlay(pal.hairline)
+
+                    // 1-Click Auto Masks inside Selection Mode
+                    toolPill(
+                        icon: "photo.artframe",
+                        label: "Auto BG",
+                        active: imgVM.maskKindLabel == "Background",
+                        tint: pal.purple,
+                        loading: imgVM.isSegmenting
+                    ) { imgVM.runAutoMask(selectBackground: true) }
+
+                    toolPill(
+                        icon: "person.crop.rectangle",
+                        label: "Subject",
+                        active: imgVM.maskKindLabel == "Subject",
+                        tint: pal.purple,
+                        loading: imgVM.isSegmenting
+                    ) { imgVM.runAutoMask(selectBackground: false) }
+
+                    if imgVM.maskBaseCG != nil {
+                        Button("Invert") { imgVM.invertMaskSelection() }
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(pal.textPrimary)
+                            .padding(.horizontal, 8)
+                            .frame(height: 26)
+                            .background(Capsule().fill(pal.subtle))
+                            .buttonStyle(.plain)
+                    }
+
+                    Divider().frame(height: 16).overlay(pal.hairline)
+
+                    Button { imgVM.undoMaskStroke() } label: {
+                        Image(systemName: "arrow.uturn.backward")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(imgVM.hasMask ? pal.textPrimary : pal.textTertiary)
+                            .frame(width: 26, height: 26)
+                            .background(Circle().fill(pal.subtle))
+                    }
+                    .disabled(!imgVM.hasMask)
+                    .buttonStyle(.plain)
+                    .help("Undo stroke")
+
+                    Button("Clear") {
+                        imgVM.maskStrokes = []
+                        imgVM.maskBaseCG = nil
+                        imgVM.maskBasePreview = nil
+                        imgVM.maskKindLabel = ""
+                    }
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(imgVM.hasMask ? Color.red.opacity(0.85) : pal.textTertiary)
+                    .disabled(!imgVM.hasMask)
+                    .buttonStyle(.plain)
+
+                    // Prominent Blue "✓ Done" button (unmistakable brush exit!)
+                    Button {
+                        withAnimation(.spring(response: 0.24, dampingFraction: 0.88)) {
+                            imgVM.isBrushMode = false
+                        }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "checkmark").font(.system(size: 10.5, weight: .bold))
+                            Text("Done").font(.system(size: 11.5, weight: .semibold))
+                        }
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 12)
+                        .frame(height: 27)
+                        .background(Capsule().fill(pal.accent))
+                    }
+                    .buttonStyle(PressScaleButtonStyle(scale: 0.96))
+                    .help("Exit brush mode (Esc)")
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 5)
+                .background(Capsule().fill(pal.elevated).shadow(color: pal.accent.opacity(0.18), radius: 12, y: 3))
+                .overlay(Capsule().stroke(pal.accent.opacity(0.55), lineWidth: 1.1))
+            } else {
+                HStack(spacing: 6) {
+                    toolPill(
+                        icon: "paintbrush.pointed",
+                        label: imgVM.hasMask ? "Edit Selection" : "Select Area",
+                        active: imgVM.hasMask,
+                        tint: pal.purple
+                    ) {
+                        withAnimation(.spring(response: 0.24, dampingFraction: 0.88)) {
                             imgVM.ensureEditSourceFromStage()
                             compareMode = false
                             imgVM.isBrushMode = true
-                        } else {
-                            imgVM.isBrushMode = false
                         }
                     }
-                }
-                .help("Paint directly on the image to highlight the exact area you want to change")
+                    .help("Brush or auto-select the exact area you want to edit")
 
-                // 1-Click Auto-Select Background (Apple Vision ANE)
-                toolPill(
-                    icon: "photo.artframe",
-                    label: "Background",
-                    active: imgVM.maskKindLabel == "Background",
-                    tint: pal.purple,
-                    loading: imgVM.isSegmenting
-                ) {
-                    compareMode = false
-                    imgVM.runAutoMask(selectBackground: true)
-                    promptFocused = true
-                }
-                .help("Auto-select the background using Apple Vision so you can replace it while keeping the subject locked")
-
-                // 1-Click Auto-Select Subject (Apple Vision ANE)
-                toolPill(
-                    icon: "person.crop.rectangle",
-                    label: "Subject",
-                    active: imgVM.maskKindLabel == "Subject",
-                    tint: pal.purple,
-                    loading: imgVM.isSegmenting
-                ) {
-                    compareMode = false
-                    imgVM.runAutoMask(selectBackground: false)
-                    promptFocused = true
-                }
-                .help("Auto-select the main subject to restyle it while keeping the background unchanged")
-
-                // 1-Click Transparent PNG Cutout
-                toolPill(
-                    icon: "scissors",
-                    label: "Remove BG",
-                    active: false,
-                    tint: pal.green,
-                    loading: imgVM.isSegmenting
-                ) {
-                    imgVM.removeBackgroundCutout()
-                }
-                .help("Instantly cut out the subject as a transparent PNG on Apple Neural Engine")
-
-                if beforeRef != nil {
-                    Divider().frame(height: 16).overlay(pal.hairline).padding(.horizontal, 2)
                     toolPill(
-                        icon: "slider.horizontal.below.rectangle",
-                        label: "Compare",
-                        active: compareMode,
-                        tint: pal.accent
+                        icon: "photo.artframe",
+                        label: "Replace BG",
+                        active: false,
+                        tint: pal.purple,
+                        loading: imgVM.isSegmenting
                     ) {
-                        withAnimation(.easeOut(duration: 0.16)) { compareMode.toggle() }
+                        compareMode = false
+                        imgVM.runAutoMask(selectBackground: true)
+                        promptFocused = true
                     }
-                    .help("Drag to compare Before and After")
-                }
+                    .help("Auto-select background with Apple Vision so you can replace it while locking the subject")
 
-                if let rec = record, !isEditingImport {
-                    Divider().frame(height: 16).overlay(pal.hairline).padding(.horizontal, 2)
+                    toolPill(
+                        icon: "scissors",
+                        label: "Remove BG",
+                        active: false,
+                        tint: pal.green,
+                        loading: imgVM.isSegmenting
+                    ) {
+                        imgVM.removeBackgroundCutout()
+                    }
+                    .help("Cut out the subject as a transparent PNG on Apple Neural Engine")
 
-                    // Multi-Format Export Menu (PNG, JPEG, HEIC, Copy, Finder)
-                    Menu {
-                        ForEach(ImageExportFormat.allCases, id: \.self) { fmt in
-                            Button("Save as \(fmt.rawValue)...") {
-                                imgVM.exportImage(rec, format: fmt)
+                    if beforeRef != nil {
+                        Divider().frame(height: 16).overlay(pal.hairline).padding(.horizontal, 2)
+                        toolPill(
+                            icon: "slider.horizontal.below.rectangle",
+                            label: "Compare",
+                            active: compareMode,
+                            tint: pal.accent
+                        ) {
+                            withAnimation(.easeOut(duration: 0.16)) { compareMode.toggle() }
+                        }
+                    }
+
+                    if let rec = record, !isEditingImport {
+                        Divider().frame(height: 16).overlay(pal.hairline).padding(.horizontal, 2)
+                        Menu {
+                            ForEach(ImageExportFormat.allCases, id: \.self) { fmt in
+                                Button("Save as \(fmt.rawValue)...") {
+                                    imgVM.exportImage(rec, format: fmt)
+                                }
                             }
+                            Divider()
+                            Button("Copy Image") { imgVM.copyImage(rec) }
+                            Button("Reveal in Finder") { imgVM.revealInFinder(rec) }
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "square.and.arrow.up").font(.system(size: 11, weight: .semibold))
+                                Text("Export").font(.system(size: 11.5, weight: .semibold))
+                            }
+                            .foregroundStyle(pal.textPrimary)
+                            .padding(.horizontal, 10)
+                            .frame(height: 27)
+                            .background(Capsule().fill(pal.subtle))
+                            .overlay(Capsule().stroke(pal.hairline, lineWidth: 0.6))
                         }
-                        Divider()
-                        Button("Copy Image") { imgVM.copyImage(rec) }
-                        Button("Reveal in Finder") { imgVM.revealInFinder(rec) }
-                    } label: {
-                        HStack(spacing: 4) {
-                            Image(systemName: "square.and.arrow.up")
-                                .font(.system(size: 11, weight: .semibold))
-                            Text("Export")
-                                .font(.system(size: 11.5, weight: .semibold))
-                        }
-                        .foregroundStyle(pal.textPrimary)
-                        .padding(.horizontal, 10)
-                        .frame(height: 28)
-                        .background(Capsule().fill(pal.subtle))
-                        .overlay(Capsule().stroke(pal.hairline, lineWidth: 0.6))
+                        .menuStyle(.borderlessButton)
+                        .menuIndicator(.hidden)
+                        .fixedSize()
                     }
-                    .menuStyle(.borderlessButton)
-                    .menuIndicator(.hidden)
-                    .fixedSize()
                 }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 5)
+                .background(Capsule().fill(pal.elevated).shadow(color: pal.cardShadow, radius: 10, y: 3))
+                .overlay(Capsule().stroke(pal.hairline, lineWidth: 0.7))
             }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 5)
-            .background(Capsule().fill(pal.elevated).shadow(color: pal.cardShadow, radius: 10, y: 3))
-            .overlay(Capsule().stroke(pal.hairline, lineWidth: 0.7))
 
-            // 2. Main Image Surface (with Interactive Brush Overlay or Before/After Split)
-            ZStack {
+            // 2. Tight Image Frame (zero white sidebars - border hugs the exact photo dimensions!)
+            Group {
                 if let before = beforeRef, compareMode {
                     BeforeAfterImageView(beforeImage: before, afterImage: image)
+                        .aspectRatio(image.size.width / max(1, image.size.height), contentMode: .fit)
                 } else {
                     Image(nsImage: image)
                         .resizable()
-                        .scaledToFit()
+                        .aspectRatio(contentMode: .fit)
                         .overlay {
                             if imgVM.isBrushMode || imgVM.hasMask {
                                 MaskPaintingOverlay(imgVM: imgVM)
@@ -784,108 +886,73 @@ struct ImageStudioCanvasView: View {
                         }
                 }
             }
-            .aspectRatio(ratio, contentMode: .fit)
-            .frame(maxWidth: 620, maxHeight: 455)
-            .clipShape(RoundedRectangle(cornerRadius: 15, style: .continuous))
+            .frame(maxWidth: 640, maxHeight: 465)
+            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
             .overlay(
-                RoundedRectangle(cornerRadius: 15, style: .continuous)
-                    .stroke(imgVM.isBrushMode ? pal.accent.opacity(0.65) : pal.hairline, lineWidth: imgVM.isBrushMode ? 1.5 : 0.8)
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .stroke(imgVM.isBrushMode ? pal.accent.opacity(0.75) : pal.hairline, lineWidth: imgVM.isBrushMode ? 1.8 : 0.8)
             )
             .shadow(color: pal.cardShadow, radius: 18, y: 8)
 
-            // 3. Contextual Sub-Bar: Brush Controls ONLY when brushing/masking, else quiet 1-line summary
-            if imgVM.isBrushMode || imgVM.hasMask {
-                HStack(spacing: 10) {
-                    // Paint / Erase toggle
-                    HStack(spacing: 2) {
-                        Button { imgVM.isEraser = false; imgVM.isBrushMode = true } label: {
-                            Text("Paint")
-                                .font(.system(size: 11, weight: !imgVM.isEraser ? .semibold : .medium))
-                                .foregroundStyle(!imgVM.isEraser ? .white : pal.textSecondary)
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 3.5)
-                                .background(Capsule().fill(!imgVM.isEraser ? pal.accent : Color.clear))
-                        }
-                        .buttonStyle(.plain)
-                        Button { imgVM.isEraser = true; imgVM.isBrushMode = true } label: {
-                            Text("Erase")
-                                .font(.system(size: 11, weight: imgVM.isEraser ? .semibold : .medium))
-                                .foregroundStyle(imgVM.isEraser ? .white : pal.textSecondary)
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 3.5)
-                                .background(Capsule().fill(imgVM.isEraser ? pal.accent : Color.clear))
-                        }
-                        .buttonStyle(.plain)
-                    }
-                    .padding(2)
-                    .background(Capsule().fill(pal.subtle))
-
-                    HStack(spacing: 5) {
-                        Image(systemName: "circle.fill").font(.system(size: 6)).foregroundStyle(pal.textTertiary)
-                        Slider(value: $imgVM.brushRadius, in: 0.02...0.14)
-                            .controlSize(.mini)
-                            .frame(width: 78)
-                        Image(systemName: "circle.fill").font(.system(size: 10)).foregroundStyle(pal.textTertiary)
-                    }
-
-                    if imgVM.maskBaseCG != nil {
-                        Button("Invert") { imgVM.invertMaskSelection() }
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundStyle(pal.textPrimary)
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 3.5)
-                            .background(Capsule().fill(pal.subtle))
-                            .buttonStyle(.plain)
-                    }
-
-                    Button("Undo") { imgVM.undoMaskStroke() }
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(pal.textSecondary)
-                        .disabled(!imgVM.hasMask)
-                        .buttonStyle(.plain)
-
-                    Button("Clear") { imgVM.clearMask() }
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(Color.red.opacity(0.85))
-                        .buttonStyle(.plain)
-
-                    Divider().frame(height: 14).overlay(pal.hairline)
-
-                    Text("Highlighted area changes; rest stays locked")
-                        .font(.system(size: 11))
-                        .foregroundStyle(pal.textTertiary)
-                }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 6)
-                .background(Capsule().fill(pal.elevated))
-                .overlay(Capsule().stroke(pal.hairline, lineWidth: 0.7))
-            } else if let rec = record, !isEditingImport {
-                Button {
-                    withAnimation(.spring(response: 0.30, dampingFraction: 0.90)) { inspectorOpen = true }
-                } label: {
-                    HStack(spacing: 7) {
-                        Text("\(rec.width)×\(rec.height)")
-                        if rec.stats.totalSec > 0 {
-                            Text("·").foregroundStyle(pal.textTertiary)
-                            Text(String(format: "%.1fs", rec.stats.totalSec))
-                        }
-                        if rec.stats.peakFootprintGiB > 0 {
-                            Text("·").foregroundStyle(pal.textTertiary)
-                            Text(String(format: "%.2f GiB", rec.stats.peakFootprintGiB))
-                        }
-                        if !rec.stats.nodeLabel.isEmpty && rec.stats.nodeLabel != "Local" {
-                            Text("·").foregroundStyle(pal.textTertiary)
-                            Text(rec.stats.nodeLabel).foregroundStyle(pal.accent)
-                        }
-                    }
-                    .font(.system(size: 11.5, weight: .medium).monospacedDigit())
+            // 3. Quiet Context Footer: Brush Exit Hint OR Version Strip (V1 | V2 | V3) + Stats
+            if imgVM.isBrushMode {
+                Text("Paint directly on the image. Click Done or press Esc to exit brush.")
+                    .font(.system(size: 11.5))
                     .foregroundStyle(pal.textSecondary)
-                    .padding(.horizontal, 11)
-                    .padding(.vertical, 4.5)
-                    .background(Capsule().fill(pal.subtle))
+            } else {
+                HStack(spacing: 10) {
+                    if threadVersions.count > 1 && !isEditingImport {
+                        HStack(spacing: 3) {
+                            ForEach(Array(threadVersions.enumerated()), id: \.element.id) { idx, ver in
+                                let sel = ver.id == record?.id
+                                Button {
+                                    imgVM.selectedRecordId = ver.id
+                                    imgVM.refImagePath = nil
+                                    imgVM.clearMask()
+                                } label: {
+                                    Text("V\(idx + 1)")
+                                        .font(.system(size: 11, weight: sel ? .semibold : .medium).monospacedDigit())
+                                        .foregroundStyle(sel ? pal.textPrimary : pal.textSecondary)
+                                        .padding(.horizontal, 8)
+                                        .padding(.vertical, 3.5)
+                                        .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(sel ? pal.elevated : Color.clear))
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                        .padding(3)
+                        .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(pal.subtle))
+                    }
+
+                    if let rec = record, !isEditingImport {
+                        Button {
+                            withAnimation(.spring(response: 0.30, dampingFraction: 0.90)) { inspectorOpen = true }
+                        } label: {
+                            HStack(spacing: 7) {
+                                Text("\(rec.width)×\(rec.height)")
+                                if rec.stats.totalSec > 0 {
+                                    Text("·").foregroundStyle(pal.textTertiary)
+                                    Text(String(format: "%.1fs", rec.stats.totalSec))
+                                }
+                                if rec.stats.peakFootprintGiB > 0 {
+                                    Text("·").foregroundStyle(pal.textTertiary)
+                                    Text(String(format: "%.2f GiB", rec.stats.peakFootprintGiB))
+                                }
+                                if !rec.stats.nodeLabel.isEmpty && rec.stats.nodeLabel != "Local" {
+                                    Text("·").foregroundStyle(pal.textTertiary)
+                                    Text(rec.stats.nodeLabel).foregroundStyle(pal.accent)
+                                }
+                            }
+                            .font(.system(size: 11.5, weight: .medium).monospacedDigit())
+                            .foregroundStyle(pal.textSecondary)
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 4.5)
+                            .background(Capsule().fill(pal.subtle))
+                        }
+                        .buttonStyle(.plain)
+                        .help("Click for full engine telemetry (⌘I)")
+                    }
                 }
-                .buttonStyle(.plain)
-                .help("Click for full engine telemetry (⌘I)")
             }
         }
     }

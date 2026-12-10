@@ -68,6 +68,12 @@ struct ContentView: View {
                 imgVM.stopGeneration()
                 return .handled
             }
+            if workspaceMode == .image && imgVM.isBrushMode {
+                withAnimation(.spring(response: 0.24, dampingFraction: 0.88)) {
+                    imgVM.isBrushMode = false
+                }
+                return .handled
+            }
             if vm.isGenerating {
                 vm.stopGeneration()
                 return .handled

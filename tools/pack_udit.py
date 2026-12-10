@@ -22,10 +22,54 @@ import re
 import shutil
 import struct
 import sys
+import ctypes
+import subprocess
+import tempfile
 from pathlib import Path
 from typing import Any
 
-import numpy as np
+try:
+    import numpy as np
+except ImportError:
+    np = None
+
+_C_CONV = None
+
+
+def _get_c_conv():
+    global _C_CONV
+    if _C_CONV is not None:
+        return _C_CONV
+    so_path = Path(tempfile.gettempdir()) / "udit_pack_conv.so"
+    if not so_path.exists():
+        c_src = r"""
+#include <stdint.h>
+#include <stddef.h>
+void bf16_to_f32(const uint16_t* s, uint32_t* d, size_t n) {
+    for (size_t i = 0; i < n; ++i) d[i] = ((uint32_t)s[i]) << 16;
+}
+void bf16_to_f16(const uint16_t* s, _Float16* d, size_t n) {
+    for (size_t i = 0; i < n; ++i) {
+        union { uint32_t u; float f; } v;
+        v.u = ((uint32_t)s[i]) << 16;
+        d[i] = (_Float16)v.f;
+    }
+}
+void f16_to_f32(const _Float16* s, float* d, size_t n) {
+    for (size_t i = 0; i < n; ++i) d[i] = (float)s[i];
+}
+void f32_to_f16(const float* s, _Float16* d, size_t n) {
+    for (size_t i = 0; i < n; ++i) d[i] = (_Float16)s[i];
+}
+"""
+        c_path = Path(tempfile.gettempdir()) / "udit_pack_conv.c"
+        c_path.write_text(c_src, encoding="utf-8")
+        subprocess.run(["clang", "-O3", "-shared", "-fPIC", str(c_path), "-o", str(so_path)], check=True)
+    lib = ctypes.CDLL(str(so_path))
+    for fn in ("bf16_to_f32", "bf16_to_f16", "f16_to_f32", "f32_to_f16"):
+        getattr(lib, fn).argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t]
+    _C_CONV = lib
+    return lib
 
 ALIGN = 4096
 
@@ -49,14 +93,28 @@ def read_st_tensor_raw(path: Path, data_base: int, meta: dict[str, Any]) -> byte
 
 
 def bf16_bytes_to_fp16_bytes(raw: bytes) -> bytes:
-    u16 = np.frombuffer(raw, dtype=np.uint16)
-    f32 = (u16.astype(np.uint32) << 16).view(np.float32)
-    return f32.astype(np.float16).tobytes()
+    if np is not None:
+        u16 = np.frombuffer(raw, dtype=np.uint16)
+        f32 = (u16.astype(np.uint32) << 16).view(np.float32)
+        return f32.astype(np.float16).tobytes()
+    n = len(raw) // 2
+    out = bytearray(n * 2)
+    src = (ctypes.c_char * len(raw)).from_buffer_copy(raw)
+    dst = (ctypes.c_char * len(out)).from_buffer(out)
+    _get_c_conv().bf16_to_f16(src, dst, n)
+    return bytes(out)
 
 
 def bf16_bytes_to_fp32_bytes(raw: bytes) -> bytes:
-    u16 = np.frombuffer(raw, dtype=np.uint16)
-    return (u16.astype(np.uint32) << 16).tobytes()
+    if np is not None:
+        u16 = np.frombuffer(raw, dtype=np.uint16)
+        return (u16.astype(np.uint32) << 16).tobytes()
+    n = len(raw) // 2
+    out = bytearray(n * 4)
+    src = (ctypes.c_char * len(raw)).from_buffer_copy(raw)
+    dst = (ctypes.c_char * len(out)).from_buffer(out)
+    _get_c_conv().bf16_to_f32(src, dst, n)
+    return bytes(out)
 
 
 def convert_tensor(raw: bytes, dtype: str, target_dtype: str) -> tuple[bytes, str]:
@@ -72,11 +130,25 @@ def convert_tensor(raw: bytes, dtype: str, target_dtype: str) -> tuple[bytes, st
         return raw, "bf16"
     if dtype == "F16":
         if target_dtype == "fp32":
-            return np.frombuffer(raw, dtype=np.float16).astype(np.float32).tobytes(), "fp32"
+            if np is not None:
+                return np.frombuffer(raw, dtype=np.float16).astype(np.float32).tobytes(), "fp32"
+            n = len(raw) // 2
+            out = bytearray(n * 4)
+            src = (ctypes.c_char * len(raw)).from_buffer_copy(raw)
+            dst = (ctypes.c_char * len(out)).from_buffer(out)
+            _get_c_conv().f16_to_f32(src, dst, n)
+            return bytes(out), "fp32"
         return raw, "fp16"
     if dtype == "F32":
         if target_dtype == "fp16":
-            return np.frombuffer(raw, dtype=np.float32).astype(np.float16).tobytes(), "fp16"
+            if np is not None:
+                return np.frombuffer(raw, dtype=np.float32).astype(np.float16).tobytes(), "fp16"
+            n = len(raw) // 4
+            out = bytearray(n * 2)
+            src = (ctypes.c_char * len(raw)).from_buffer_copy(raw)
+            dst = (ctypes.c_char * len(out)).from_buffer(out)
+            _get_c_conv().f32_to_f16(src, dst, n)
+            return bytes(out), "fp16"
         return raw, "fp32"
     if dtype in ("I64", "I32", "U8"):
         return raw, dtype.lower()

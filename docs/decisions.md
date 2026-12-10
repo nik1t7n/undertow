@@ -269,3 +269,30 @@ nominal thermal) and Studio MLX, keeping every winner generalized and turning of
 
 Full research notes, external sources (`lxe/inference-optimization`), calibration tables, traps caught, and
 reproduction commands live in `docs/low-ram-and-turbo-playbook.md`.
+
+## D12. Undertow-DiT: Phase-aliased streaming Metal 3 + MTLIO engine for dense Flow-Matching DiTs (Stage 0 + Stage 1)
+
+**Problem:** Frontier dense image generation and editing DiTs (`Ideogram-4.6-dev-fp8`: `9.3B` 34-layer single-stream DiT + `Qwen3-VL-8B` text encoder + `Flux2 KL VAE`, `16.7 GiB` packed) need `25-35 GiB` RAM in PyTorch/Diffusers, which cannot fit inside a `16 GiB` Apple Silicon laptop without swapping. Unlike MoE LLMs (decode is memory/NVMe-bound at batch 1), DiT denoising runs `1,024` to `5,248` tokens in parallel per step, making each layer compute-bound on GPU (`40-210 ms/layer`) - wide enough to completely hide `MTLIOCommandQueue` SSD streaming of the next layer (`252 MiB` FP8 in `~38-43 ms` at `6.3-6.9 GB/s`).
+
+**Stage 0 Silicon Truth Probe (live Apple M5 `16 GiB`, `F_GLOBAL_NOCACHE`, `0.0 MiB` OS page cache verified via `mincore`):**
+- `MPSGraph` native `BFloat16` GEMM: **`11.82 TFLOPS`** (`9.97 ms` for `[1040 x 12288 x 4608]`). (`MPSMatrixMultiplication` rejects `BFloat16`, so `MPSGraphExecutable` with cached shapes is required.)
+- True 2-layer ping-pong overlap (`GPU layer L || MTLIO layer L+1`, 12 layers = `6 GiB`): **`+0.9%` IO overhead** for `512 MiB` @ `1K Edit (S=5248)`, **`+0.2%`** for `384 MiB` @ `1K T2I (S=4096)`, **`0.0%`** for `W4` @ `S=1024`, peak footprint **`1.847 GiB`**.
+
+**Architecture implemented in Stage 1 (`engine/udit_engine.h`, `engine/udit_engine.mm`, `engine/udit_kernels.metal`, `tools/undertow_dit.mm`, `tools/pack_udit.py`):**
+1. **Generalized `.udit` streaming format (`tools/pack_udit.py`):** Packs text encoder, DiT, and VAE into 4KB-aligned per-layer binaries (`dit_layers.bin`, `text_layers.bin`, `text_embed.bin`, `dit_io.bin`, `vae.bin`, `manifest.json`, `tokenizer.json`), dropping unused vision-tower tensors (`467` `visual.*` tensors in `Qwen3-VL-8B`) and streaming directly into `MTLIOCommandQueue` with `F_GLOBAL_NOCACHE`.
+2. **3-Phase Phase-Aliased Arena:**
+   - **Phase 1 (Text Encoder):** `pread` only prompt rows from `text_embed.bin`, streams 36 layers via 2-layer `MTLIO` ping-pong, taps the 13 configured activation layers interleaved `(L, D, 13)`, and frees all buffers (`0.84 GiB` peak).
+   - **Phase 1.5 (Reference Image Encode, img2img):** Encodes PNG/JPG via `ImageIO` + strip-tiled Flux2 VAE Encoder, normalizes with exact 128-ch shift/scale, 4x4 patchifies, and frees VAE immediately.
+   - **Phase 2 (Single-Stream DiT):** Projects static `h_text`/`h_ref` once and frees the `245 MiB` `llm_cond_proj` buffer before step 1; uses native Metal 3.1 `bfloat` kernels + cached `MPSGraph` `BFloat16` GEMM and `BFloat16` SDPA (`3x` faster than custom MSL `simdgroup_float8x8`, `194 ms` vs `545 ms` @ `S=5248`), 3D interleaved MRoPE (`mrope_section=(24,20,20)`, ref offset `65536`), and exact Acklam `ndtri` `LogitNormalSchedule` (`t: 0 -> 1`).
+   - **Phase 3 (Flux2 KL VAE Decoder):** Strip-tiled `im2col + MPSMatrixMultiplication` Conv2d (`96 MiB` reusable scratch, `max_err < 9e-6`), 2-stage ResNet commits for high-res tensors (`>= 192 MiB`), and `MPSGraph` FP32 SDPA for `mid.attn_1` (cut `1024x1024` VAE decode from `12.36s -> 1.54s`, `8.0x` faster, and lowered `1024x1024` peak footprint by `1.0 GiB`).
+
+**Root-cause bugs caught and fixed on real weights:**
+- **Metal `-ffast-math` `tanh()` NaN hazard:** Default Metal fast-math evaluates `tanh(x)` for `|x| > ~44` as `Inf/Inf = NaN`. Layer 3 `adaln_modulation` produced `|x| ~ 80`, turning the entire first real render into a black image. Fixed in `engine/udit_kernels.metal` with `safe_tanh(x) = tanh(clamp(x, -20.0f, 20.0f))` and `safe_silu(x)`.
+- **TaylorSeer vs native schedule reduction on distilled few-step DiTs:** Visual A/B on `512x512` (`seed=42`) showed naive 2nd-order velocity extrapolation (`--taylor`, 8/12 passes, `10.69s`) overshot across exponentially growing `LogitNormal` turbo `dt` intervals and ghosted typography. Rescaling the exact native `LogitNormalSchedule` directly to `--steps 8` (`11.41s`, `2.67 GiB`) delivered the same 8 DiT passes with razor-sharp typography and photorealism.
+
+**Verified real-weight results (`Ideogram-4.6-dev-fp8`, `16.7 GiB` `.udit`, Mac Studio, `0` swapouts, `thermal=nominal`, visually inspected):**
+- `512x512` T2I (exact 12 steps): **`15.54s`** (`33.5 ms/L`, `text=0.64s, dit=14.26s, vae=0.64s`), **`peak_fp = 2.904 GiB`**.
+- `512x512` T2I (native 8 steps): **`11.41s`** (`35.3 ms/L`, `text=0.65s, dit=10.05s, vae=0.70s`), **`peak_fp = 2.666 GiB`**.
+- `512x512` Img2Img Edit (exact 12 steps): **`17.12s`** (`text=0.57s, ref=0.45s, dit=15.45s, vae=0.64s`), **`peak_fp = 2.874 GiB`** (exact background, rock contour, and `UNDERTOW` typography preservation).
+- `1024x1024` T2I (exact 12 steps): **`47.83s`** (`110.3 ms/L`, `text=0.65s, dit=45.64s, vae=1.54s`), DiT steady RAM `3.02-3.24 GiB`, peak during final upsample `4.907 GiB`.
+

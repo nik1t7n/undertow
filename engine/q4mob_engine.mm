@@ -348,8 +348,10 @@ struct Engine::Impl {
     id<MTLComputePipelineState> p_mv_bf16 = nil;
     id<MTLComputePipelineState> p_qmv_q8_t2_fast = nil;
     id<MTLComputePipelineState> p_qmv_q6_t2_fast = nil;
+    id<MTLComputePipelineState> p_qmv_q4_t2_fast = nil;
     id<MTLComputePipelineState> p_qmv_q8_tn = nil;
     id<MTLComputePipelineState> p_qmv_q6_tn = nil;
+    id<MTLComputePipelineState> p_qmv_q4_tn = nil;
     id<MTLComputePipelineState> p_mv_bf16_tn = nil;
     id<MTLComputePipelineState> p_moe_gu = nil;
     id<MTLComputePipelineState> p_moe_down = nil;
@@ -608,14 +610,14 @@ struct Engine::Impl {
         id<MTLComputePipelineState> pipe = nil;
         uint32_t rows_per_tg = 4u;
         if (T == 2) {
-            pipe = (p.bits == 6) ? p_qmv_q6_t2_fast : p_qmv_q8_t2_fast;
+            pipe = (p.bits == 4) ? p_qmv_q4_t2_fast : ((p.bits == 6) ? p_qmv_q6_t2_fast : p_qmv_q8_t2_fast);
             rows_per_tg = 8u;
         } else if (T >= 3) {
-            pipe = (p.bits == 6) ? p_qmv_q6_tn : p_qmv_q8_tn;
+            pipe = (p.bits == 4) ? p_qmv_q4_tn : ((p.bits == 6) ? p_qmv_q6_tn : p_qmv_q8_tn);
             rows_per_tg = 8u;
         } else {
             pipe = (p.bits == 8) ? p_qmv_q8 : (p.bits == 6 ? p_qmv_q6 : p_qmv_q4);
-            rows_per_tg = (p.bits == 8 || p.bits == 6) ? 8u : 4u;
+            rows_per_tg = 8u;
         }
         QMVParams qp{p.out_dim, p.in_dim, p.group_size, p.bits, uint32_t(T)};
         [enc setComputePipelineState:pipe];
@@ -2063,8 +2065,10 @@ bool Engine::load(const std::string& bundle_dir,
             impl_->p_mv_bf16         = make_pipe("mv_bf16");
             impl_->p_qmv_q8_t2_fast  = make_pipe("qmv_q8_t2_fast");
             impl_->p_qmv_q6_t2_fast  = make_pipe("qmv_q6_t2_fast");
+            impl_->p_qmv_q4_t2_fast  = make_pipe("qmv_q4_t2_fast");
             impl_->p_qmv_q8_tn       = make_pipe("qmv_q8_tn");
             impl_->p_qmv_q6_tn       = make_pipe("qmv_q6_tn");
+            impl_->p_qmv_q4_tn       = make_pipe("qmv_q4_tn");
             impl_->p_mv_bf16_tn      = make_pipe("mv_bf16_tn");
             impl_->p_moe_gu          = make_pipe("moe_experts_gate_up_swiglu");
             impl_->p_moe_down        = make_pipe("moe_experts_down_accum");

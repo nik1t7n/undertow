@@ -188,3 +188,36 @@ Spot tests (M5, chat_ru, MTP, cap 2048):
   probe while the hog held memory, then back up 864 -> 1632 in 128-slot steps after it exited; 16.9 tok/s overall.
 The Stage 1 governor on the same calm machine also reached 2048 (19.9 tok/s); the difference shows only when the
 warn flag is up without eviction, as in the first trace.
+
+## D10. Model-agnostic sensitivity-aware resident compression and coalesced Q4 kernels
+
+Problem. On a 16 GiB MacBook M5, `resident.bin` alone occupies 2.243 GiB (1753 MiB Q8 + 364 MiB Q6 `lm_head` + 180 MiB BF16).
+To hold a 1024-slot expert cache (1.77 GiB), total footprint reaches 4.1 GiB; capping footprint under 3.0 GiB leaves only
+~256 cache slots (11.7 tok/s, 26% hits).
+
+Alternatives measured (Studio MLX, EN+RU+Code calibration, baseline ppl 7.11):
+- Blanket Q4 on all resident tensors >= 512 KiB: rejected (dPPL +5.17, KL 0.58). Per-role ablation showed that
+  `hyper_connection` (dPPL +3.84 alone from 80x sequential residual compounding), `k_proj`/`v_proj` (96x higher KL/MB
+  than `lm_head`, only 5 MiB savings each), and `shared_expert` gate/up dominate sensitivity.
+- Experts Q3 (gs=64): rejected for now (dPPL +0.74, KL 0.20 vs 0.09, requires repacking 18.6 GB `experts.bin` and new Q3 MoE
+  kernels), while compressing only resident weights already reaches 2.4-2.85 GiB total RAM.
+
+Choice. Two model-agnostic tools with zero hardcoded layer or model names:
+1. `tools/calibrate_resident.py`: discovers resident quantized roles by replacing numeric layer indices with `*`, measures
+   marginal `delta_KL / saved_MB` across `{Q6, Q4}` on a short EN+RU+Code prompt, and runs sequential greedy selection with
+   live compounding verification (automatically rolling back/re-ranking any move whose live marginal cost spikes). On Qwen4
+   it saves 848.2 MiB (`2.243 -> 1.415 GiB`) in 19 s with calibration dPPL -0.06 and KL 0.092, leaving `experts.bin` untouched.
+2. `tools/repack_resident.py`: pure-NumPy MLX-compatible affine repacker (runs locally in 12.6 s on M5, clones untouched
+   files via APFS `cp -c` with zero extra disk bytes).
+3. `engine/q4mob_kernels.metal` + `engine/q4mob_engine.mm`: zero-barrier L1-direct 8-byte `uint2` coalesced Q4 kernels
+   (`qmv_q4`, `qmv_q4_t2_fast`, `qmv_q4_tn`, 2 rows/sg = 8 rows/TG, supporting `gs=64` and `gs=128`), plus `gs=128` support
+   in `qmv_q6*`, dispatched purely by `p.bits` from `manifest.json`. Microbenchmark on M5 (`16 x [4096, 2048]`, T=2):
+   `qmv_q4_t2_fast` runs 0.704 ms (107.2 GB/s) vs `qmv_q8_t2` 1.530 ms (93.2 GB/s) - 2.17x faster.
+
+Verification (M5, MTP on, 160-token mixed EN+Code prompt, alternating A/B, nominal thermal, 0 swapouts):
+- Same ~2.85 GiB RAM ceiling: Full @ 256 slots = 11.72 tok/s (2.844 GiB, 26.1% hit) vs Lite @ 768 slots = 14.20 tok/s
+  (2.855 GiB, 44.2% hit) -> +21.2% faster at identical RAM.
+- Same 768 / 1024 slot counts: Lite saves 830-850 MiB (3.688 -> 2.855 GiB at 768; 4.058 -> 3.229 GiB at 1024) while
+  matching decode speed (14.20 vs 14.54; 16.19 vs 16.26) and speeding up prefill (+10.5% at 1024) and MTP (-11%).
+- Spot tests on Lite @ 768 (2.81-2.85 GiB): RU 18.12 tok/s (56.3% hit), Code 15.51 tok/s (94.1% accept); EN T=1 vs MTP
+  matched token-for-token at 512 slots (2.33-2.44 GiB).

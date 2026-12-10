@@ -115,6 +115,17 @@ kernel void qmv_q8(
     }
 }
 
+inline float unpack_q4_dot16(uint2 wv, float4 a0, float4 a1, float4 a2, float4 a3) {
+    const uint u0 = wv.x;
+    const uint u1 = wv.y;
+    const float4 f0 = float4(float(u0 & 0xFu), float((u0 >> 4) & 0xFu), float((u0 >> 8) & 0xFu), float((u0 >> 12) & 0xFu));
+    const float4 f1 = float4(float((u0 >> 16) & 0xFu), float((u0 >> 20) & 0xFu), float((u0 >> 24) & 0xFu), float((u0 >> 28) & 0xFu));
+    const float4 f2 = float4(float(u1 & 0xFu), float((u1 >> 4) & 0xFu), float((u1 >> 8) & 0xFu), float((u1 >> 12) & 0xFu));
+    const float4 f3 = float4(float((u1 >> 16) & 0xFu), float((u1 >> 20) & 0xFu), float((u1 >> 24) & 0xFu), float((u1 >> 28) & 0xFu));
+    return dot(f0, a0) + dot(f1, a1) + dot(f2, a2) + dot(f3, a3);
+}
+
+// Coalesced 8-byte uint2 zero-barrier L1-direct Q4 QMV for T=1 (2 rows/sg = 8 rows/TG, supports gs=64 & gs=128)
 kernel void qmv_q4(
     device const float  *x      [[buffer(0)]],
     device const uchar  *w      [[buffer(1)]],
@@ -123,60 +134,56 @@ kernel void qmv_q4(
     device float        *y      [[buffer(4)]],
     constant QMVParams  &p      [[buffer(5)]],
     uint tgid                   [[threadgroup_position_in_grid]],
-    uint tid                    [[thread_index_in_threadgroup]],
     uint sg_id                  [[simdgroup_index_in_threadgroup]],
     uint lane                   [[thread_index_in_simdgroup]]
 ) {
-    threadgroup float4 xs4[512];
-    const uint row = tgid * 4 + sg_id;
+    const uint r0 = (tgid * 4u + sg_id) * 2u;
+    const uint r1 = r0 + 1u;
+    if (r0 >= p.out_dim) return;
+    const bool a1 = (r1 < p.out_dim);
+
     const uint gs = p.group_size;
     const uint ng = p.in_dim / gs;
-    const uint packed_row = p.in_dim >> 1;
-    const bool active = (row < p.out_dim);
+    const uint w2_stride = p.in_dim >> 4; // 16 nibbles per uint2
 
-    device const ushort *wr2 = active ? reinterpret_cast<device const ushort *>(w + ulong(row) * packed_row) : nullptr;
-    device const ushort *sr  = active ? (scales + ulong(row) * ng) : nullptr;
-    device const ushort *br  = active ? (biases + ulong(row) * ng) : nullptr;
-    device const float4 *x4  = reinterpret_cast<device const float4 *>(x);
+    device const uint2  *w0 = reinterpret_cast<device const uint2 *>(w) + ulong(r0) * w2_stride;
+    device const ushort *s0 = scales + ulong(r0) * ng;
+    device const ushort *b0 = biases + ulong(r0) * ng;
 
-    float acc = 0.0f;
-    const uint half_g = lane >> 4;
-    const uint j4 = lane & 15;
-    for (uint tile = 0; tile < p.in_dim; tile += 2048) {
-        const uint tile_len = min(2048u, p.in_dim - tile);
-        const uint tile_v4 = tile_len >> 2;
-        const uint x4_base = tile >> 2;
-        for (uint i = tid; i < tile_v4; i += 128) {
-            xs4[i] = x4[x4_base + i];
+    device const uint2  *w1 = a1 ? (reinterpret_cast<device const uint2 *>(w) + ulong(r1) * w2_stride) : w0;
+    device const ushort *s1 = a1 ? (scales + ulong(r1) * ng) : s0;
+    device const ushort *b1 = a1 ? (biases + ulong(r1) * ng) : b0;
+
+    device const float4 *x4 = reinterpret_cast<device const float4 *>(x);
+    float acc0 = 0.0f;
+    float acc1 = 0.0f;
+
+    const uint g_shift = (gs == 64u) ? 2u : 3u;
+    const uint g_step  = (gs == 64u) ? 8u : 4u;
+    const uint k_shift = (gs == 64u) ? 4u : 5u;
+    const uint g_off = lane >> g_shift;
+    const uint sub = lane & ((1u << g_shift) - 1u);
+
+    for (uint g = g_off; g < ng; g += g_step) {
+        const uint k4 = (g << k_shift) + (sub << 2);
+        const uint widx = (g << g_shift) + sub;
+        const float4 a0 = x4[k4], a1v = x4[k4 + 1u], a2 = x4[k4 + 2u], a3 = x4[k4 + 3u];
+        const float4 sa = a0 + a1v + a2 + a3;
+        const float xsum = (sa.x + sa.y) + (sa.z + sa.w);
+        {
+            const float d = unpack_q4_dot16(w0[widx], a0, a1v, a2, a3);
+            acc0 = fma(d, bf16_to_f32(s0[g]), fma(xsum, bf16_to_f32(b0[g]), acc0));
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        if (active) {
-            const uint tile_g0 = tile / gs;
-            const uint tile_ng = tile_len / gs;
-            for (uint g2 = 0; g2 < tile_ng; g2 += 2) {
-                const uint lg = g2 + half_g;
-                const uint g = tile_g0 + lg;
-                const float sc = bf16_to_f32(sr[g]);
-                const float bi = bf16_to_f32(br[g]);
-                const uint bits16 = uint(wr2[g * 16 + j4]);
-                const float4 xv = xs4[lg * 16 + j4];
-                float gsum = fma(xv.x, float(bits16 & 0xFu),
-                             fma(xv.y, float((bits16 >> 4) & 0xFu),
-                             fma(xv.z, float((bits16 >> 8) & 0xFu),
-                                 xv.w * float((bits16 >> 12) & 0xFu))));
-                float xsum = (xv.x + xv.y) + (xv.z + xv.w);
-                acc = fma(gsum, sc, fma(xsum, bi, acc));
-            }
-        }
-        if (tile + 2048 < p.in_dim) {
-            threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (a1) {
+            const float d = unpack_q4_dot16(w1[widx], a0, a1v, a2, a3);
+            acc1 = fma(d, bf16_to_f32(s1[g]), fma(xsum, bf16_to_f32(b1[g]), acc1));
         }
     }
-
-    if (active) {
-        acc = simd_sum(acc);
-        if (lane == 0) y[row] = acc;
+    acc0 = simd_sum(acc0);
+    if (lane == 0u) y[r0] = acc0;
+    if (a1) {
+        acc1 = simd_sum(acc1);
+        if (lane == 0u) y[r1] = acc1;
     }
 }
 
@@ -204,7 +211,8 @@ kernel void qmv_q6(
     if (r0 >= p.out_dim) return;
     const bool a1 = (r1 < p.out_dim);
 
-    const uint ng = p.in_dim >> 6;
+    const uint gs = p.group_size;
+    const uint ng = p.in_dim / gs;
     const uint u32_row = (p.in_dim * 3u) >> 4;
     device const float4 *x4 = reinterpret_cast<device const float4 *>(x);
 
@@ -216,17 +224,21 @@ kernel void qmv_q6(
     device const ushort *s1 = a1 ? (scales + ulong(r1) * ng) : s0;
     device const ushort *b1 = a1 ? (biases + ulong(r1) * ng) : b0;
 
-    const uint g_off = lane >> 2;
-    const uint sub = lane & 3u;
+    const uint g_shift = (gs == 64u) ? 2u : 3u;
+    const uint g_step  = (gs == 64u) ? 8u : 4u;
+    const uint k_shift = (gs == 64u) ? 4u : 5u;
+    const uint u32_per_g = (gs == 64u) ? 12u : 24u;
+    const uint g_off = lane >> g_shift;
+    const uint sub = lane & ((1u << g_shift) - 1u);
 
     float acc0 = 0.0f;
     float acc1 = 0.0f;
-    for (uint g = g_off; g < ng; g += 8u) {
-        const uint k4 = (g << 4) + (sub << 2);
+    for (uint g = g_off; g < ng; g += g_step) {
+        const uint k4 = (g << k_shift) + (sub << 2);
         const float4 a0 = x4[k4], a1v = x4[k4 + 1u], a2 = x4[k4 + 2u], a3 = x4[k4 + 3u];
         const float4 sv = a0 + a1v + a2 + a3;
         const float xsum = (sv.x + sv.y) + (sv.z + sv.w);
-        const uint uoff = g * 12u + sub * 3u;
+        const uint uoff = g * u32_per_g + sub * 3u;
         {
             float d = unpack_q6_dot16(w0[uoff], w0[uoff + 1u], w0[uoff + 2u], a0, a1v, a2, a3);
             acc0 = fma(d, bf16_to_f32(s0[g]), fma(xsum, bf16_to_f32(b0[g]), acc0));
@@ -1552,6 +1564,218 @@ kernel void qmv_q8_tn(
     }
 }
 
+// Coalesced 8-byte uint2 zero-barrier L1-direct Q4 QMV for T=2 (2 rows/sg = 8 rows/TG, 2.17x faster than Q8 on M5)
+kernel void qmv_q4_t2_fast(
+    device const float  *x      [[buffer(0)]],
+    device const uchar  *w      [[buffer(1)]],
+    device const ushort *scales [[buffer(2)]],
+    device const ushort *biases [[buffer(3)]],
+    device float        *y      [[buffer(4)]],
+    constant QMVParams  &p      [[buffer(5)]],
+    uint tgid                   [[threadgroup_position_in_grid]],
+    uint sg_id                  [[simdgroup_index_in_threadgroup]],
+    uint lane                   [[thread_index_in_simdgroup]]
+) {
+    const uint r0 = (tgid * 4u + sg_id) * 2u;
+    const uint r1 = r0 + 1u;
+    if (r0 >= p.out_dim) return;
+    const bool a1 = (r1 < p.out_dim);
+
+    const uint gs = p.group_size;
+    const uint ng = p.in_dim / gs;
+    const uint in4 = p.in_dim >> 2;
+    const uint w2_stride = p.in_dim >> 4;
+
+    device const uint2  *w0 = reinterpret_cast<device const uint2 *>(w) + ulong(r0) * w2_stride;
+    device const ushort *s0 = scales + ulong(r0) * ng;
+    device const ushort *b0 = biases + ulong(r0) * ng;
+
+    device const uint2  *w1 = a1 ? (reinterpret_cast<device const uint2 *>(w) + ulong(r1) * w2_stride) : w0;
+    device const ushort *s1 = a1 ? (scales + ulong(r1) * ng) : s0;
+    device const ushort *b1 = a1 ? (biases + ulong(r1) * ng) : b0;
+
+    device const float4 *x4_0 = reinterpret_cast<device const float4 *>(x);
+    device const float4 *x4_1 = x4_0 + in4;
+
+    float2 acc0 = float2(0.0f);
+    float2 acc1 = float2(0.0f);
+
+    const uint g_shift = (gs == 64u) ? 2u : 3u;
+    const uint g_step  = (gs == 64u) ? 8u : 4u;
+    const uint k_shift = (gs == 64u) ? 4u : 5u;
+    const uint g_off = lane >> g_shift;
+    const uint sub = lane & ((1u << g_shift) - 1u);
+
+    for (uint g = g_off; g < ng; g += g_step) {
+        const uint k4 = (g << k_shift) + (sub << 2);
+        const uint widx = (g << g_shift) + sub;
+
+        const float4 a0 = x4_0[k4], a1v = x4_0[k4 + 1u], a2 = x4_0[k4 + 2u], a3 = x4_0[k4 + 3u];
+        const float4 c0 = x4_1[k4], c1  = x4_1[k4 + 1u], c2 = x4_1[k4 + 2u], c3 = x4_1[k4 + 3u];
+        const float4 sa = a0 + a1v + a2 + a3;
+        const float4 scv = c0 + c1 + c2 + c3;
+        const float2 xsum = float2((sa.x + sa.y) + (sa.z + sa.w), (scv.x + scv.y) + (scv.z + scv.w));
+
+        {
+            const uint2 wv = w0[widx];
+            const uint u0 = wv.x, u1 = wv.y;
+            const float4 f0 = float4(float(u0 & 0xFu), float((u0 >> 4) & 0xFu), float((u0 >> 8) & 0xFu), float((u0 >> 12) & 0xFu));
+            const float4 f1 = float4(float((u0 >> 16) & 0xFu), float((u0 >> 20) & 0xFu), float((u0 >> 24) & 0xFu), float((u0 >> 28) & 0xFu));
+            const float4 f2 = float4(float(u1 & 0xFu), float((u1 >> 4) & 0xFu), float((u1 >> 8) & 0xFu), float((u1 >> 12) & 0xFu));
+            const float4 f3 = float4(float((u1 >> 16) & 0xFu), float((u1 >> 20) & 0xFu), float((u1 >> 24) & 0xFu), float((u1 >> 28) & 0xFu));
+            float d0 = dot(f0, a0) + dot(f1, a1v) + dot(f2, a2) + dot(f3, a3);
+            float d1 = dot(f0, c0) + dot(f1, c1)  + dot(f2, c2) + dot(f3, c3);
+            acc0 = fma(float2(d0, d1), float2(bf16_to_f32(s0[g])), fma(xsum, float2(bf16_to_f32(b0[g])), acc0));
+        }
+        if (a1) {
+            const uint2 wv = w1[widx];
+            const uint u0 = wv.x, u1 = wv.y;
+            const float4 f0 = float4(float(u0 & 0xFu), float((u0 >> 4) & 0xFu), float((u0 >> 8) & 0xFu), float((u0 >> 12) & 0xFu));
+            const float4 f1 = float4(float((u0 >> 16) & 0xFu), float((u0 >> 20) & 0xFu), float((u0 >> 24) & 0xFu), float((u0 >> 28) & 0xFu));
+            const float4 f2 = float4(float(u1 & 0xFu), float((u1 >> 4) & 0xFu), float((u1 >> 8) & 0xFu), float((u1 >> 12) & 0xFu));
+            const float4 f3 = float4(float((u1 >> 16) & 0xFu), float((u1 >> 20) & 0xFu), float((u1 >> 24) & 0xFu), float((u1 >> 28) & 0xFu));
+            float d0 = dot(f0, a0) + dot(f1, a1v) + dot(f2, a2) + dot(f3, a3);
+            float d1 = dot(f0, c0) + dot(f1, c1)  + dot(f2, c2) + dot(f3, c3);
+            acc1 = fma(float2(d0, d1), float2(bf16_to_f32(s1[g])), fma(xsum, float2(bf16_to_f32(b1[g])), acc1));
+        }
+    }
+
+    acc0 = simd_sum(acc0);
+    if (lane == 0u) {
+        y[r0] = acc0.x;
+        y[p.out_dim + r0] = acc0.y;
+    }
+    if (a1) {
+        acc1 = simd_sum(acc1);
+        if (lane == 0u) {
+            y[r1] = acc1.x;
+            y[p.out_dim + r1] = acc1.y;
+        }
+    }
+}
+
+// Coalesced 8-byte uint2 zero-barrier L1-direct Q4 QMV for T in {3, 4} (2 rows/sg = 8 rows/TG)
+kernel void qmv_q4_tn(
+    device const float  *x      [[buffer(0)]],
+    device const uchar  *w      [[buffer(1)]],
+    device const ushort *scales [[buffer(2)]],
+    device const ushort *biases [[buffer(3)]],
+    device float        *y      [[buffer(4)]],
+    constant QMVParams  &p      [[buffer(5)]],
+    uint tgid                   [[threadgroup_position_in_grid]],
+    uint sg_id                  [[simdgroup_index_in_threadgroup]],
+    uint lane                   [[thread_index_in_simdgroup]]
+) {
+    const uint T = p.batch_t;
+    const uint r0 = (tgid * 4u + sg_id) * 2u;
+    const uint r1 = r0 + 1u;
+    if (r0 >= p.out_dim) return;
+    const bool a1 = (r1 < p.out_dim);
+
+    const uint gs = p.group_size;
+    const uint ng = p.in_dim / gs;
+    const uint in4 = p.in_dim >> 2;
+    const uint w2_stride = p.in_dim >> 4;
+
+    device const uint2  *w0 = reinterpret_cast<device const uint2 *>(w) + ulong(r0) * w2_stride;
+    device const ushort *s0 = scales + ulong(r0) * ng;
+    device const ushort *b0 = biases + ulong(r0) * ng;
+
+    device const uint2  *w1 = a1 ? (reinterpret_cast<device const uint2 *>(w) + ulong(r1) * w2_stride) : w0;
+    device const ushort *s1 = a1 ? (scales + ulong(r1) * ng) : s0;
+    device const ushort *b1 = a1 ? (biases + ulong(r1) * ng) : b0;
+
+    device const float4 *x4 = reinterpret_cast<device const float4 *>(x);
+    device const float4 *x4_0 = x4;
+    device const float4 *x4_1 = x4 + in4;
+    device const float4 *x4_2 = x4 + 2u * in4;
+    device const float4 *x4_3 = x4 + 3u * in4;
+
+    float4 acc0 = float4(0.0f);
+    float4 acc1 = float4(0.0f);
+
+    const uint g_shift = (gs == 64u) ? 2u : 3u;
+    const uint g_step  = (gs == 64u) ? 8u : 4u;
+    const uint k_shift = (gs == 64u) ? 4u : 5u;
+    const uint g_off = lane >> g_shift;
+    const uint sub = lane & ((1u << g_shift) - 1u);
+
+    for (uint g = g_off; g < ng; g += g_step) {
+        const uint k4 = (g << k_shift) + (sub << 2);
+        const uint widx = (g << g_shift) + sub;
+
+        const float4 a0 = x4_0[k4], a1v = x4_0[k4 + 1u], a2 = x4_0[k4 + 2u], a3 = x4_0[k4 + 3u];
+        const float4 b0v = x4_1[k4], b1v = x4_1[k4 + 1u], b2v = x4_1[k4 + 2u], b3v = x4_1[k4 + 3u];
+        const float4 c0 = (T > 2u) ? x4_2[k4] : float4(0.0f);
+        const float4 c1 = (T > 2u) ? x4_2[k4 + 1u] : float4(0.0f);
+        const float4 c2 = (T > 2u) ? x4_2[k4 + 2u] : float4(0.0f);
+        const float4 c3 = (T > 2u) ? x4_2[k4 + 3u] : float4(0.0f);
+        const float4 d0v = (T > 3u) ? x4_3[k4] : float4(0.0f);
+        const float4 d1v = (T > 3u) ? x4_3[k4 + 1u] : float4(0.0f);
+        const float4 d2v = (T > 3u) ? x4_3[k4 + 2u] : float4(0.0f);
+        const float4 d3v = (T > 3u) ? x4_3[k4 + 3u] : float4(0.0f);
+
+        const float4 sa = a0 + a1v + a2 + a3;
+        const float4 sb = b0v + b1v + b2v + b3v;
+        const float4 scv = c0 + c1 + c2 + c3;
+        const float4 sd = d0v + d1v + d2v + d3v;
+        const float4 xsum = float4(
+            (sa.x + sa.y) + (sa.z + sa.w),
+            (sb.x + sb.y) + (sb.z + sb.w),
+            (scv.x + scv.y) + (scv.z + scv.w),
+            (sd.x + sd.y) + (sd.z + sd.w)
+        );
+
+        {
+            const uint2 wv = w0[widx];
+            const uint u0 = wv.x, u1 = wv.y;
+            const float4 f0 = float4(float(u0 & 0xFu), float((u0 >> 4) & 0xFu), float((u0 >> 8) & 0xFu), float((u0 >> 12) & 0xFu));
+            const float4 f1 = float4(float((u0 >> 16) & 0xFu), float((u0 >> 20) & 0xFu), float((u0 >> 24) & 0xFu), float((u0 >> 28) & 0xFu));
+            const float4 f2 = float4(float(u1 & 0xFu), float((u1 >> 4) & 0xFu), float((u1 >> 8) & 0xFu), float((u1 >> 12) & 0xFu));
+            const float4 f3 = float4(float((u1 >> 16) & 0xFu), float((u1 >> 20) & 0xFu), float((u1 >> 24) & 0xFu), float((u1 >> 28) & 0xFu));
+            float4 dv = float4(
+                dot(f0, a0)  + dot(f1, a1v) + dot(f2, a2)  + dot(f3, a3),
+                dot(f0, b0v) + dot(f1, b1v) + dot(f2, b2v) + dot(f3, b3v),
+                dot(f0, c0)  + dot(f1, c1)  + dot(f2, c2)  + dot(f3, c3),
+                dot(f0, d0v) + dot(f1, d1v) + dot(f2, d2v) + dot(f3, d3v)
+            );
+            acc0 = fma(dv, float4(bf16_to_f32(s0[g])), fma(xsum, float4(bf16_to_f32(b0[g])), acc0));
+        }
+        if (a1) {
+            const uint2 wv = w1[widx];
+            const uint u0 = wv.x, u1 = wv.y;
+            const float4 f0 = float4(float(u0 & 0xFu), float((u0 >> 4) & 0xFu), float((u0 >> 8) & 0xFu), float((u0 >> 12) & 0xFu));
+            const float4 f1 = float4(float((u0 >> 16) & 0xFu), float((u0 >> 20) & 0xFu), float((u0 >> 24) & 0xFu), float((u0 >> 28) & 0xFu));
+            const float4 f2 = float4(float(u1 & 0xFu), float((u1 >> 4) & 0xFu), float((u1 >> 8) & 0xFu), float((u1 >> 12) & 0xFu));
+            const float4 f3 = float4(float((u1 >> 16) & 0xFu), float((u1 >> 20) & 0xFu), float((u1 >> 24) & 0xFu), float((u1 >> 28) & 0xFu));
+            float4 dv = float4(
+                dot(f0, a0)  + dot(f1, a1v) + dot(f2, a2)  + dot(f3, a3),
+                dot(f0, b0v) + dot(f1, b1v) + dot(f2, b2v) + dot(f3, b3v),
+                dot(f0, c0)  + dot(f1, c1)  + dot(f2, c2)  + dot(f3, c3),
+                dot(f0, d0v) + dot(f1, d1v) + dot(f2, d2v) + dot(f3, d3v)
+            );
+            acc1 = fma(dv, float4(bf16_to_f32(s1[g])), fma(xsum, float4(bf16_to_f32(b1[g])), acc1));
+        }
+    }
+
+    acc0 = simd_sum(acc0);
+    if (lane == 0u) {
+        y[0u * p.out_dim + r0] = acc0.x;
+        if (T > 1u) y[1u * p.out_dim + r0] = acc0.y;
+        if (T > 2u) y[2u * p.out_dim + r0] = acc0.z;
+        if (T > 3u) y[3u * p.out_dim + r0] = acc0.w;
+    }
+    if (a1) {
+        acc1 = simd_sum(acc1);
+        if (lane == 0u) {
+            y[0u * p.out_dim + r1] = acc1.x;
+            if (T > 1u) y[1u * p.out_dim + r1] = acc1.y;
+            if (T > 2u) y[2u * p.out_dim + r1] = acc1.z;
+            if (T > 3u) y[3u * p.out_dim + r1] = acc1.w;
+        }
+    }
+}
+
 // Stage 4C: 12-byte aligned uint32x3 zero-barrier L1-direct 6-bit lm_head for T=2 (127.5 GB/s on M5!)
 kernel void qmv_q6_t2_fast(
     device const float  *x      [[buffer(0)]],
@@ -1569,7 +1793,8 @@ kernel void qmv_q6_t2_fast(
     if (r0 >= p.out_dim) return;
     const bool a1 = (r1 < p.out_dim);
 
-    const uint ng = p.in_dim >> 6;
+    const uint gs = p.group_size;
+    const uint ng = p.in_dim / gs;
     const uint u32_row = (p.in_dim * 3u) >> 4;
     const uint in4 = p.in_dim >> 2;
 
@@ -1584,19 +1809,23 @@ kernel void qmv_q6_t2_fast(
     device const float4 *x4_0 = reinterpret_cast<device const float4 *>(x);
     device const float4 *x4_1 = x4_0 + in4;
 
-    const uint g_off = lane >> 2;
-    const uint sub = lane & 3u;
+    const uint g_shift = (gs == 64u) ? 2u : 3u;
+    const uint g_step  = (gs == 64u) ? 8u : 4u;
+    const uint k_shift = (gs == 64u) ? 4u : 5u;
+    const uint u32_per_g = (gs == 64u) ? 12u : 24u;
+    const uint g_off = lane >> g_shift;
+    const uint sub = lane & ((1u << g_shift) - 1u);
     float2 acc0 = float2(0.0f);
     float2 acc1 = float2(0.0f);
 
-    for (uint g = g_off; g < ng; g += 8u) {
-        const uint k4 = (g << 4) + (sub << 2);
+    for (uint g = g_off; g < ng; g += g_step) {
+        const uint k4 = (g << k_shift) + (sub << 2);
         const float4 a0 = x4_0[k4], a1v = x4_0[k4 + 1u], a2 = x4_0[k4 + 2u], a3 = x4_0[k4 + 3u];
         const float4 c0 = x4_1[k4], c1  = x4_1[k4 + 1u], c2 = x4_1[k4 + 2u], c3 = x4_1[k4 + 3u];
         const float4 sa = a0 + a1v + a2 + a3;
         const float4 scv = c0 + c1 + c2 + c3;
         const float2 xsum = float2((sa.x + sa.y) + (sa.z + sa.w), (scv.x + scv.y) + (scv.z + scv.w));
-        const uint uoff = g * 12u + sub * 3u;
+        const uint uoff = g * u32_per_g + sub * 3u;
 
         {
             uint u0 = w0[uoff], u1 = w0[uoff + 1u], u2 = w0[uoff + 2u];
@@ -1643,7 +1872,8 @@ kernel void qmv_q6_tn(
     if (r0 >= p.out_dim) return;
     const bool a1 = (r1 < p.out_dim);
 
-    const uint ng = p.in_dim >> 6;
+    const uint gs = p.group_size;
+    const uint ng = p.in_dim / gs;
     const uint u32_row = (p.in_dim * 3u) >> 4;
     const uint in4 = p.in_dim >> 2;
 
@@ -1661,13 +1891,17 @@ kernel void qmv_q6_tn(
     device const float4 *x4_2 = x4 + 2u * in4;
     device const float4 *x4_3 = x4 + 3u * in4;
 
-    const uint g_off = lane >> 2;
-    const uint sub = lane & 3u;
+    const uint g_shift = (gs == 64u) ? 2u : 3u;
+    const uint g_step  = (gs == 64u) ? 8u : 4u;
+    const uint k_shift = (gs == 64u) ? 4u : 5u;
+    const uint u32_per_g = (gs == 64u) ? 12u : 24u;
+    const uint g_off = lane >> g_shift;
+    const uint sub = lane & ((1u << g_shift) - 1u);
     float4 acc0 = float4(0.0f);
     float4 acc1 = float4(0.0f);
 
-    for (uint g = g_off; g < ng; g += 8u) {
-        const uint k4 = (g << 4) + (sub << 2);
+    for (uint g = g_off; g < ng; g += g_step) {
+        const uint k4 = (g << k_shift) + (sub << 2);
         const float4 a0 = x4_0[k4], a1v = x4_0[k4 + 1u], a2 = x4_0[k4 + 2u], a3 = x4_0[k4 + 3u];
         const float4 b0v = x4_1[k4], b1v = x4_1[k4 + 1u], b2v = x4_1[k4 + 2u], b3v = x4_1[k4 + 3u];
         const float4 c0 = (T > 2u) ? x4_2[k4] : float4(0.0f);
@@ -1689,7 +1923,7 @@ kernel void qmv_q6_tn(
             (scv.x + scv.y) + (scv.z + scv.w),
             (sd.x + sd.y) + (sd.z + sd.w)
         );
-        const uint uoff = g * 12u + sub * 3u;
+        const uint uoff = g * u32_per_g + sub * 3u;
 
         {
             uint u0 = w0[uoff], u1 = w0[uoff + 1u], u2 = w0[uoff + 2u];

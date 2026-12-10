@@ -1,0 +1,286 @@
+{
+  "schema": "undertow-resident-policy-v1",
+  "source_model": "/Volumes/DEV_TEST2/dev_test2/qwen38/models/Qwen4-35B-A3B-oQ4e-mtp",
+  "target_save_mb": 840.0,
+  "max_kl": 0.11,
+  "group_size": 64,
+  "summary": {
+    "total_saved_mb": 848.25,
+    "base_ppl": 6.7971,
+    "final_ppl": 6.7373,
+    "delta_ppl": -0.0598,
+    "final_kl": 0.09218,
+    "final_top1_pct": 89.78,
+    "calibration_seconds": 17.05
+  },
+  "roles": {
+    "language_model.lm_head": {
+      "orig_bits": 6,
+      "target_bits": 4,
+      "group_size": 64,
+      "saved_mb": 121.25,
+      "orig_mb": 394.06
+    },
+    "language_model.model.hyper_connection_mixer.input_mix_weight_down": {
+      "orig_bits": 8,
+      "target_bits": 4,
+      "group_size": 64,
+      "saved_mb": 1.0,
+      "orig_mb": 2.12
+    },
+    "language_model.model.hyper_connection_mixer.input_mix_weight_up": {
+      "orig_bits": 8,
+      "target_bits": 4,
+      "group_size": 64,
+      "saved_mb": 1.0,
+      "orig_mb": 2.12
+    },
+    "language_model.model.layers.*.attn_hyper_connection.input_mix_weight_down": {
+      "orig_bits": 8,
+      "target_bits": 4,
+      "group_size": 64,
+      "saved_mb": 40.0,
+      "orig_mb": 85.0
+    },
+    "language_model.model.layers.*.attn_hyper_connection.input_mix_weight_up": {
+      "orig_bits": 8,
+      "target_bits": 8,
+      "group_size": 64,
+      "saved_mb": 0.0,
+      "orig_mb": 85.0
+    },
+    "language_model.model.layers.*.linear_attn.in_proj_qkv": {
+      "orig_bits": 8,
+      "target_bits": 4,
+      "group_size": 64,
+      "saved_mb": 240.0,
+      "orig_mb": 510.0
+    },
+    "language_model.model.layers.*.linear_attn.in_proj_z": {
+      "orig_bits": 8,
+      "target_bits": 4,
+      "group_size": 64,
+      "saved_mb": 120.0,
+      "orig_mb": 255.0
+    },
+    "language_model.model.layers.*.linear_attn.out_proj": {
+      "orig_bits": 8,
+      "target_bits": 4,
+      "group_size": 64,
+      "saved_mb": 120.0,
+      "orig_mb": 255.0
+    },
+    "language_model.model.layers.*.mlp.shared_expert.down_proj": {
+      "orig_bits": 8,
+      "target_bits": 4,
+      "group_size": 64,
+      "saved_mb": 18.75,
+      "orig_mb": 41.25
+    },
+    "language_model.model.layers.*.mlp.shared_expert.gate_proj": {
+      "orig_bits": 8,
+      "target_bits": 8,
+      "group_size": 128,
+      "saved_mb": 0.0,
+      "orig_mb": 41.25
+    },
+    "language_model.model.layers.*.mlp.shared_expert.up_proj": {
+      "orig_bits": 8,
+      "target_bits": 8,
+      "group_size": 128,
+      "saved_mb": 0.0,
+      "orig_mb": 41.25
+    },
+    "language_model.model.layers.*.mlp_hyper_connection.input_mix_weight_down": {
+      "orig_bits": 8,
+      "target_bits": 4,
+      "group_size": 64,
+      "saved_mb": 40.0,
+      "orig_mb": 85.0
+    },
+    "language_model.model.layers.*.mlp_hyper_connection.input_mix_weight_up": {
+      "orig_bits": 8,
+      "target_bits": 6,
+      "group_size": 64,
+      "saved_mb": 20.0,
+      "orig_mb": 85.0
+    },
+    "language_model.model.layers.*.self_attn.indexer.index_qk_proj": {
+      "orig_bits": 8,
+      "target_bits": 4,
+      "group_size": 64,
+      "saved_mb": 6.25,
+      "orig_mb": 13.28
+    },
+    "language_model.model.layers.*.self_attn.k_proj": {
+      "orig_bits": 8,
+      "target_bits": 8,
+      "group_size": 64,
+      "saved_mb": 0.0,
+      "orig_mb": 10.62
+    },
+    "language_model.model.layers.*.self_attn.o_proj": {
+      "orig_bits": 8,
+      "target_bits": 4,
+      "group_size": 64,
+      "saved_mb": 40.0,
+      "orig_mb": 85.0
+    },
+    "language_model.model.layers.*.self_attn.q_proj": {
+      "orig_bits": 8,
+      "target_bits": 4,
+      "group_size": 64,
+      "saved_mb": 80.0,
+      "orig_mb": 170.0
+    },
+    "language_model.model.layers.*.self_attn.v_proj": {
+      "orig_bits": 8,
+      "target_bits": 8,
+      "group_size": 64,
+      "saved_mb": 0.0,
+      "orig_mb": 10.62
+    }
+  },
+  "steps": [
+    {
+      "role": "language_model.model.layers.*.self_attn.indexer.index_qk_proj",
+      "from_bits": 8,
+      "to_bits": 6,
+      "dsave_mb": 3.12,
+      "cum_save_mb": 3.12,
+      "cum_kl": 0.0,
+      "cum_ppl": 6.7971,
+      "top1_pct": 100.0
+    },
+    {
+      "role": "language_model.model.layers.*.self_attn.indexer.index_qk_proj",
+      "from_bits": 6,
+      "to_bits": 4,
+      "dsave_mb": 3.12,
+      "cum_save_mb": 6.25,
+      "cum_kl": 0.0,
+      "cum_ppl": 6.7971,
+      "top1_pct": 100.0
+    },
+    {
+      "role": "language_model.lm_head",
+      "from_bits": 6,
+      "to_bits": 4,
+      "dsave_mb": 121.25,
+      "cum_save_mb": 127.5,
+      "cum_kl": 0.013,
+      "cum_ppl": 6.6512,
+      "top1_pct": 97.33
+    },
+    {
+      "role": "language_model.model.layers.*.linear_attn.in_proj_qkv",
+      "from_bits": 8,
+      "to_bits": 4,
+      "dsave_mb": 240.0,
+      "cum_save_mb": 367.5,
+      "cum_kl": 0.05884,
+      "cum_ppl": 6.256,
+      "top1_pct": 91.11
+    },
+    {
+      "role": "language_model.model.layers.*.linear_attn.in_proj_z",
+      "from_bits": 8,
+      "to_bits": 4,
+      "dsave_mb": 120.0,
+      "cum_save_mb": 487.5,
+      "cum_kl": 0.05559,
+      "cum_ppl": 6.3012,
+      "top1_pct": 90.67
+    },
+    {
+      "role": "language_model.model.layers.*.self_attn.q_proj",
+      "from_bits": 8,
+      "to_bits": 4,
+      "dsave_mb": 80.0,
+      "cum_save_mb": 567.5,
+      "cum_kl": 0.06469,
+      "cum_ppl": 6.1938,
+      "top1_pct": 91.11
+    },
+    {
+      "role": "language_model.model.layers.*.linear_attn.out_proj",
+      "from_bits": 8,
+      "to_bits": 4,
+      "dsave_mb": 120.0,
+      "cum_save_mb": 687.5,
+      "cum_kl": 0.06442,
+      "cum_ppl": 6.3025,
+      "top1_pct": 90.67
+    },
+    {
+      "role": "language_model.model.hyper_connection_mixer.input_mix_weight_down",
+      "from_bits": 8,
+      "to_bits": 4,
+      "dsave_mb": 1.0,
+      "cum_save_mb": 688.5,
+      "cum_kl": 0.06477,
+      "cum_ppl": 6.3139,
+      "top1_pct": 90.67
+    },
+    {
+      "role": "language_model.model.layers.*.attn_hyper_connection.input_mix_weight_down",
+      "from_bits": 8,
+      "to_bits": 4,
+      "dsave_mb": 40.0,
+      "cum_save_mb": 728.5,
+      "cum_kl": 0.07026,
+      "cum_ppl": 6.5434,
+      "top1_pct": 91.56
+    },
+    {
+      "role": "language_model.model.hyper_connection_mixer.input_mix_weight_up",
+      "from_bits": 8,
+      "to_bits": 4,
+      "dsave_mb": 1.0,
+      "cum_save_mb": 729.5,
+      "cum_kl": 0.0707,
+      "cum_ppl": 6.5126,
+      "top1_pct": 90.67
+    },
+    {
+      "role": "language_model.model.layers.*.mlp_hyper_connection.input_mix_weight_down",
+      "from_bits": 8,
+      "to_bits": 4,
+      "dsave_mb": 40.0,
+      "cum_save_mb": 769.5,
+      "cum_kl": 0.06559,
+      "cum_ppl": 6.5325,
+      "top1_pct": 91.11
+    },
+    {
+      "role": "language_model.model.layers.*.self_attn.o_proj",
+      "from_bits": 8,
+      "to_bits": 4,
+      "dsave_mb": 40.0,
+      "cum_save_mb": 809.5,
+      "cum_kl": 0.09155,
+      "cum_ppl": 6.4833,
+      "top1_pct": 90.22
+    },
+    {
+      "role": "language_model.model.layers.*.mlp_hyper_connection.input_mix_weight_up",
+      "from_bits": 8,
+      "to_bits": 6,
+      "dsave_mb": 20.0,
+      "cum_save_mb": 829.5,
+      "cum_kl": 0.08602,
+      "cum_ppl": 6.648,
+      "top1_pct": 90.67
+    },
+    {
+      "role": "language_model.model.layers.*.mlp.shared_expert.down_proj",
+      "from_bits": 8,
+      "to_bits": 4,
+      "dsave_mb": 18.75,
+      "cum_save_mb": 848.25,
+      "cum_kl": 0.09218,
+      "cum_ppl": 6.7373,
+      "top1_pct": 89.78
+    }
+  ]
+}

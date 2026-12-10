@@ -404,24 +404,47 @@ struct InspectorView: View {
 
                 Rectangle().fill(pal.hairline).frame(height: 0.5)
 
-                VStack(alignment: .leading, spacing: 5) {
+                VStack(alignment: .leading, spacing: 7) {
+                    let resBase = (vm.activeModel?.residentGiB ?? vm.residentGiB) + 0.12
+                    let estPeak = resBase + Double(vm.settings.cacheCapSlots) * 0.0016875
                     HStack {
                         HStack(spacing: 5) {
-                            Text(vm.settings.governorEnabled ? "Cache Ceiling" : "Fixed Slots")
+                            Text(vm.settings.governorEnabled ? "RAM Ceiling" : "Fixed Cache")
                                 .font(.system(size: 12, weight: .medium))
                                 .foregroundStyle(pal.textSecondary)
                             InfoTip(
-                                title: "Expert Cache Slots",
-                                explanation: "Maximum expert cache capacity in RAM (about 1.7 MB per slot). 1024 slots use ~1.7 GiB; 2048 slots use ~3.4 GiB and reduce SSD reads."
+                                title: "RAM Ceiling and Cache Slots",
+                                explanation: "Maximum expert cache capacity in RAM (~1.7 MB per slot). Pick a RAM target preset or drag the slider to keep total footprint inside 2-3 GiB with zero swap."
                             )
                         }
                         Spacer()
-                        Text("\(vm.settings.cacheCapSlots)")
+                        Text(String(format: "%d · ~%.1f GiB", vm.settings.cacheCapSlots, estPeak))
                             .font(.system(size: 11.5, weight: .semibold).monospacedDigit())
                             .foregroundStyle(pal.textSecondary)
                             .padding(.horizontal, 7)
                             .padding(.vertical, 1.5)
                             .background(Capsule().fill(pal.subtle))
+                    }
+                    HStack(spacing: 5) {
+                        let presets: [(String, Double)] = [("2.5G", 2.5), ("3.0G", 3.0), ("4.0G", 4.0), ("Max", 6.0)]
+                        ForEach(presets, id: \.0) { label, targetGiB in
+                            let rawSlots = Int(((targetGiB - resBase) / 0.0016875).rounded(.down))
+                            let snapped = max(128, min(2048, (rawSlots / 128) * 128))
+                            let isActive = vm.settings.cacheCapSlots == snapped
+                            Button(label) {
+                                vm.settings.cacheCapSlots = snapped
+                                vm.saveSettings()
+                            }
+                            .buttonStyle(.plain)
+                            .font(.system(size: 11, weight: isActive ? .semibold : .medium).monospacedDigit())
+                            .foregroundStyle(isActive ? pal.accent : pal.textSecondary)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 4)
+                            .background(
+                                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                    .fill(isActive ? pal.accentSoft : pal.subtle)
+                            )
+                        }
                     }
                     Slider(
                         value: Binding(

@@ -90,7 +90,7 @@ struct EngineSettings: Codable, Equatable {
     var manualDrafts: Int = 1          // 1..3 when autoTune == false
     var manualPrefetchK: Int = 8       // 0..12 when autoTune == false
     var governorEnabled: Bool = true   // UNDERTOW_RAM_GOVERNOR=1
-    var cacheCapSlots: Int = 2048      // cap for governor or fixed slots
+    var cacheCapSlots: Int = 768       // ~2.8 GiB total on Lite resident bundle
     var maxSeq: Int = 4096             // KV context limit
     var maxNewTokens: Int = 1024
     var memoryEnabled: Bool = true
@@ -167,14 +167,18 @@ enum PersistenceStore {
         let tensors = resMeta?["tensors"] as? [String: Any]
         let hasMtp = tensors?.keys.contains(where: { $0.hasPrefix("mtp.") }) ?? false
 
+        let hasCompression = (json["resident_compression"] as? [String: Any]) != nil
+
         // Friendly model display name from folder
         let prettyName: String = {
             var base = folderName
             for ext in [".q4mob", ".utow"] {
                 if base.hasSuffix(ext) { base = String(base.dropLast(ext.count)) }
             }
-            if base.lowercased() == "qwen4-35b-a3b" { return "Qwen4 35B-A3B" }
-            return base
+            let lower = base.lowercased()
+            if lower == "qwen4-35b-a3b" { return "Qwen4 35B-A3B" }
+            if lower == "qwen4-35b-a3b-lite" { return "Qwen4 35B-A3B Lite" }
+            return hasCompression && !lower.contains("lite") ? "\(base) Lite" : base
         }()
 
         return LocalModel(
@@ -212,7 +216,12 @@ enum PersistenceStore {
                 found.append(m)
             }
         }
-        found.sort { $0.diskGiB > $1.diskGiB }
+        found.sort {
+            if abs($0.residentGiB - $1.residentGiB) > 0.1 {
+                return $0.residentGiB < $1.residentGiB
+            }
+            return $0.diskGiB > $1.diskGiB
+        }
         return found
     }
 }

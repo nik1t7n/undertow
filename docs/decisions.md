@@ -713,6 +713,25 @@ Measured, M3 Ultra (Mac Studio), single runs, another session's voice engine sha
 Decision: q8h is the default (Nanbeige text unchanged on every task, Ouro pass rate unchanged, KV -47%); q4h is the
 mode for tight memory (KV -72%, same pass rates, Ouro text drifts from fp16 early). fp16 stays available.
 
+P1, Ouro's native early-exit gate (A/B, q8h KV, 7 tasks, single runs, GPU shared with another session):
+  The gate already existed (`--exit-threshold`), but a token that exits after loop r left the KV slots of loops
+  r+1..R-1 unwritten at its position, and later tokens attended to stale rows there. `--exit-kv copy` (default) fills
+  them with the K/V of the last loop that ran, layer by layer (blit copies, ~0.2 MB per token); `none` keeps the old
+  behaviour.
+    R=4: pass 4/7, decode 89-95 tok/s short, ~60 at 3.2K.
+    threshold 0.9: avg loops 4.00 (the gate never fires), copy 4/7, none 4/7.
+    threshold 0.7: avg loops 3.64-4.05, copy 4/7, none 4/7.
+    threshold 0.5: avg loops 3.09-3.88, copy 4/7, none 3/7 (ru_json lost).
+  Speed: no setting beat R=4. Exit mode ends a command buffer and evaluates the gate on the CPU after every loop
+  (4 waits per token instead of 1) and turns off speculative decoding and conversation KV reuse, so even with
+  the gate never firing (0.9) short tasks ran 80-86 against 89-95 tok/s; most exit runs were 35-60 tok/s (prefill
+  also fell from ~1100 to ~600 tok/s in those runs, so GPU contention inflated the gap). At best the gate saves
+  4/3.1 = 1.29x of loop work at 0.5, where KV-less exit already loses a task.
+  Verdict: early exit stays off by default (manifest threshold 1.0); when used, skipped loops get the copied K/V.
+  A real gain needs the gate on the GPU (no per-loop CPU wait, e.g. predicated passes) and a way to combine it
+  with the self-speculative verify, which already gives Ouro +50-90% on the same tasks.
+
 Later list: KV that really grows with the context (separate buffers per position block, or a sparse heap), since
 wrapping wires the whole buffer; why Ultra phys_footprint is 0.3 GiB above the M5's for the same bundle; q4h decode
-speed and real RAM on the M5 and an iPhone.
+speed and real RAM on the M5 and an iPhone; avg_loops prints 4.03-4.10 at R=4 (off-by-one in the
+token count); a GPU-side exit gate.

@@ -1,6 +1,42 @@
 import AppKit
 import SwiftUI
 
+// MARK: - Calibrated Light & Dark Palette (Matches Approved Mockup)
+
+struct AppPalette {
+    let isDark: Bool
+
+    var canvas: Color { isDark ? Color(hex: 0x14161B) : Color(hex: 0xFFFFFF) }
+    var elevated: Color { isDark ? Color(hex: 0x1C2028) : Color(hex: 0xFFFFFF) }
+    var composerBg: Color { isDark ? Color(hex: 0x1B1F27) : Color(hex: 0xFFFFFF) }
+    var codeBg: Color { isDark ? Color(hex: 0x0E1015) : Color(hex: 0xF5F7FA) }
+    var userBubble: Color { isDark ? Color(hex: 0x0A84FF).opacity(0.18) : Color(hex: 0xEEF2FF) }
+    var subtle: Color { isDark ? Color.white.opacity(0.055) : Color(hex: 0x0F172A).opacity(0.045) }
+    var subtleHover: Color { isDark ? Color.white.opacity(0.10) : Color(hex: 0x0F172A).opacity(0.085) }
+    var hairline: Color { isDark ? Color.white.opacity(0.085) : Color(hex: 0x0F172A).opacity(0.085) }
+    var strongBorder: Color { isDark ? Color.white.opacity(0.15) : Color(hex: 0x0F172A).opacity(0.14) }
+    var textPrimary: Color { isDark ? Color(hex: 0xF1F5F9) : Color(hex: 0x0F172A) }
+    var textSecondary: Color { isDark ? Color(hex: 0x9AA6B8) : Color(hex: 0x526075) }
+    var textTertiary: Color { isDark ? Color(hex: 0x667387) : Color(hex: 0x8492A6) }
+    var accent: Color { isDark ? Color(hex: 0x0A84FF) : Color(hex: 0x007AFF) }
+    var accentSoft: Color { isDark ? Color(hex: 0x0A84FF).opacity(0.18) : Color(hex: 0x007AFF).opacity(0.12) }
+    var green: Color { isDark ? Color(hex: 0x30D158) : Color(hex: 0x28A745) }
+    var greenSoft: Color { isDark ? Color(hex: 0x30D158).opacity(0.16) : Color(hex: 0x28A745).opacity(0.13) }
+    var amber: Color { isDark ? Color(hex: 0xFF9F0A) : Color(hex: 0xD97706) }
+    var amberSoft: Color { isDark ? Color(hex: 0xFF9F0A).opacity(0.16) : Color(hex: 0xD97706).opacity(0.13) }
+    var purple: Color { isDark ? Color(hex: 0xBF5AF2) : Color(hex: 0x7C3AED) }
+    var cardShadow: Color { isDark ? Color.black.opacity(0.28) : Color(hex: 0x0F172A).opacity(0.04) }
+}
+
+extension Color {
+    init(hex: UInt32) {
+        let r = Double((hex >> 16) & 0xFF) / 255.0
+        let g = Double((hex >> 8) & 0xFF) / 255.0
+        let b = Double(hex & 0xFF) / 255.0
+        self.init(red: r, green: g, blue: b)
+    }
+}
+
 // MARK: - Authentic macOS Translucent Vibrancy Material
 
 struct VisualEffectView: NSViewRepresentable {
@@ -23,107 +59,321 @@ struct VisualEffectView: NSViewRepresentable {
     }
 }
 
-// MARK: - Instant Pointer-Down Feedback (Apple Fluid Interfaces)
+// MARK: - Window-Level Zero-Focus-Stealing Hover Tooltip Engine
+
+struct ActiveTooltip: Equatable {
+    let id: String
+    let title: String
+    let explanation: String
+    let anchor: CGRect
+}
+
+@MainActor
+final class TooltipController: ObservableObject {
+    @Published var current: ActiveTooltip? = nil
+    private var showWork: DispatchWorkItem? = nil
+    private var hideWork: DispatchWorkItem? = nil
+
+    func show(id: String, title: String, explanation: String, anchor: CGRect) {
+        hideWork?.cancel()
+        showWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            withAnimation(.spring(response: 0.22, dampingFraction: 0.90)) {
+                self?.current = ActiveTooltip(id: id, title: title, explanation: explanation, anchor: anchor)
+            }
+        }
+        showWork = work
+        // Instant if switching between tips, subtle 90ms debounce on fresh entry
+        let delay: Double = (current != nil) ? 0.0 : 0.09
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
+    func hide(id: String) {
+        showWork?.cancel()
+        hideWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard self?.current?.id == id else { return }
+            withAnimation(.easeOut(duration: 0.14)) {
+                self?.current = nil
+            }
+        }
+        hideWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.08, execute: work)
+    }
+
+    func dismissAll() {
+        showWork?.cancel()
+        hideWork?.cancel()
+        current = nil
+    }
+}
+
+struct InfoTip: View {
+    let title: String
+    let explanation: String
+
+    @Environment(\.colorScheme) private var colorScheme
+    @EnvironmentObject private var tooltips: TooltipController
+    @State private var isHovered = false
+    @State private var anchorRect: CGRect = .zero
+
+    private var pal: AppPalette { AppPalette(isDark: colorScheme == .dark) }
+    private var tipId: String { title }
+
+    var body: some View {
+        let active = isHovered || tooltips.current?.id == tipId
+        Text("?")
+            .font(.system(size: 9.5, weight: .bold, design: .rounded))
+            .foregroundStyle(active ? pal.accent : pal.textTertiary)
+            .frame(width: 15, height: 15)
+            .background(Circle().fill(active ? pal.accentSoft : pal.subtle))
+            .overlay(Circle().stroke(active ? pal.accent.opacity(0.45) : pal.strongBorder, lineWidth: 0.6))
+            .scaleEffect(active ? 1.06 : 1.0)
+            .animation(.easeOut(duration: 0.12), value: active)
+            .background(
+                GeometryReader { geo in
+                    Color.clear
+                        .onAppear { anchorRect = geo.frame(in: .named("windowSpace")) }
+                        .onChange(of: geo.frame(in: .named("windowSpace"))) { _, newFrame in
+                            anchorRect = newFrame
+                        }
+                }
+            )
+            .contentShape(Circle().inset(by: -4))
+            .onHover { hovering in
+                isHovered = hovering
+                if hovering {
+                    tooltips.show(id: tipId, title: title, explanation: explanation, anchor: anchorRect)
+                } else {
+                    tooltips.hide(id: tipId)
+                }
+            }
+            .onTapGesture {
+                if tooltips.current?.id == tipId {
+                    tooltips.dismissAll()
+                } else {
+                    tooltips.show(id: tipId, title: title, explanation: explanation, anchor: anchorRect)
+                }
+            }
+    }
+}
+
+struct WindowTooltipOverlay: View {
+    @Environment(\.colorScheme) private var colorScheme
+    @EnvironmentObject private var tooltips: TooltipController
+
+    private var pal: AppPalette { AppPalette(isDark: colorScheme == .dark) }
+
+    var body: some View {
+        GeometryReader { geo in
+            if let tip = tooltips.current {
+                let cardW: CGFloat = 256
+                let estH: CGFloat = 92
+                let pad: CGFloat = 14
+                // Place to the left of the "?" inside the right Inspector, clamped cleanly to window bounds
+                let preferredX = tip.anchor.minX - cardW - 10
+                let x = preferredX >= pad ? preferredX : min(geo.size.width - cardW - pad, tip.anchor.maxX + 10)
+                let rawY = tip.anchor.midY - estH * 0.42
+                let y = max(58, min(geo.size.height - estH - pad, rawY))
+
+                VStack(alignment: .leading, spacing: 5) {
+                    Text(tip.title)
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(pal.textPrimary)
+                    Text(tip.explanation)
+                        .font(.system(size: 11.8, weight: .regular))
+                        .foregroundStyle(pal.textSecondary)
+                        .lineSpacing(2.5)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 10)
+                .frame(width: cardW, alignment: .leading)
+                .background(
+                    RoundedRectangle(cornerRadius: 11, style: .continuous)
+                        .fill(pal.elevated.opacity(pal.isDark ? 0.96 : 0.98))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 11, style: .continuous)
+                        .stroke(pal.strongBorder, lineWidth: 0.7)
+                )
+                .shadow(color: Color.black.opacity(pal.isDark ? 0.52 : 0.16), radius: 22, y: 8)
+                .position(x: x + cardW / 2, y: y + estH / 2)
+                .transition(.opacity.combined(with: .scale(scale: 0.95, anchor: .trailing)))
+            }
+        }
+        .allowsHitTesting(false)
+    }
+}
+
+// MARK: - Tactile Hover & Press-Scale Interactive Controls
 
 struct PressScaleButtonStyle: ButtonStyle {
     var scale: CGFloat = 0.96
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
             .scaleEffect(configuration.isPressed ? scale : 1.0)
-            .animation(.easeOut(duration: 0.10), value: configuration.isPressed)
+            .animation(.easeOut(duration: 0.09), value: configuration.isPressed)
     }
 }
 
-// MARK: - Interactive "?" Hover Tooltip (Plain Russian Explanation on Hover or Click)
+struct MacIconButton: View {
+    let systemName: String
+    var active: Bool = false
+    var size: CGFloat = 30
+    var iconSize: CGFloat = 13.5
+    var tooltip: String? = nil
+    let action: () -> Void
 
-struct InfoTip: View {
-    let title: String
-    let explanation: String
+    @Environment(\.colorScheme) private var colorScheme
+    @State private var hovered = false
 
-    @State private var isHovered = false
-    @State private var isPinned = false
-    @State private var dismissWork: DispatchWorkItem?
-
-    private var isPresented: Binding<Bool> {
-        Binding(
-            get: { isHovered || isPinned },
-            set: { newVal in
-                if !newVal {
-                    isHovered = false
-                    isPinned = false
-                }
-            }
-        )
-    }
+    private var pal: AppPalette { AppPalette(isDark: colorScheme == .dark) }
 
     var body: some View {
-        Button {
-            isPinned.toggle()
-        } label: {
-            Text("?")
-                .font(.system(size: 9.5, weight: .bold, design: .rounded))
-                .foregroundStyle((isHovered || isPinned) ? Color.accentColor : Color.secondary)
-                .frame(width: 15, height: 15)
+        Button(action: action) {
+            Image(systemName: systemName)
+                .font(.system(size: iconSize, weight: .medium))
+                .foregroundStyle(active ? pal.accent : (hovered ? pal.textPrimary : pal.textSecondary))
+                .frame(width: size, height: size)
                 .background(
-                    Circle()
-                        .fill((isHovered || isPinned) ? Color.accentColor.opacity(0.14) : Color.primary.opacity(0.06))
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(active ? pal.accentSoft : (hovered ? pal.subtleHover : Color.clear))
                 )
-                .overlay(
-                    Circle()
-                        .stroke((isHovered || isPinned) ? Color.accentColor.opacity(0.45) : Color.primary.opacity(0.14), lineWidth: 0.6)
-                )
+                .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
         }
-        .buttonStyle(.plain)
-        .onHover { hovering in
-            dismissWork?.cancel()
-            if hovering {
-                isHovered = true
-            } else {
-                let work = DispatchWorkItem { isHovered = false }
-                dismissWork = work
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.12, execute: work)
-            }
-        }
-        .popover(isPresented: isPresented, attachmentAnchor: .rect(.bounds), arrowEdge: .leading) {
-            VStack(alignment: .leading, spacing: 5) {
-                Text(title)
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(.primary)
-                Text(explanation)
-                    .font(.system(size: 12, weight: .regular))
-                    .foregroundStyle(.secondary)
-                    .lineSpacing(2.5)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            .padding(12)
-            .frame(width: 248, alignment: .leading)
-        }
+        .buttonStyle(PressScaleButtonStyle(scale: 0.93))
+        .onHover { hovered = $0 }
+        .animation(.easeOut(duration: 0.11), value: hovered)
+        .help(tooltip ?? "")
     }
 }
 
-// MARK: - Sparkline Visual
+struct MacPillButton<Label: View>: View {
+    var active: Bool = false
+    var height: CGFloat = 28
+    var horizontalPadding: CGFloat = 10
+    var filledIdle: Bool = false
+    let action: () -> Void
+    @ViewBuilder let label: () -> Label
+
+    @Environment(\.colorScheme) private var colorScheme
+    @State private var hovered = false
+
+    private var pal: AppPalette { AppPalette(isDark: colorScheme == .dark) }
+
+    var body: some View {
+        Button(action: action) {
+            label()
+                .padding(.horizontal, horizontalPadding)
+                .frame(height: height)
+                .background(
+                    Capsule().fill(
+                        active ? pal.accentSoft :
+                        (hovered ? pal.subtleHover : (filledIdle ? pal.subtle : Color.clear))
+                    )
+                )
+                .overlay(
+                    Capsule().stroke(
+                        active ? Color.clear : (hovered ? pal.strongBorder : pal.hairline),
+                        lineWidth: 0.6
+                    )
+                )
+                .contentShape(Capsule())
+        }
+        .buttonStyle(PressScaleButtonStyle(scale: 0.96))
+        .onHover { hovered = $0 }
+        .animation(.easeOut(duration: 0.11), value: hovered)
+    }
+}
+
+struct MacActionButton: View {
+    let title: String
+    var prominent: Bool = false
+    var disabled: Bool = false
+    let action: () -> Void
+
+    @Environment(\.colorScheme) private var colorScheme
+    @State private var hovered = false
+
+    private var pal: AppPalette { AppPalette(isDark: colorScheme == .dark) }
+
+    var body: some View {
+        Button(action: action) {
+            Text(title)
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(prominent ? Color.white : pal.textPrimary)
+                .frame(maxWidth: .infinity)
+                .frame(height: 30)
+                .background(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(prominent ? pal.accent.opacity(hovered ? 0.90 : 1.0) : (hovered ? pal.subtleHover : pal.subtle))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .stroke(prominent ? Color.clear : pal.hairline, lineWidth: 0.6)
+                )
+                .opacity(disabled ? 0.45 : 1.0)
+                .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+        }
+        .buttonStyle(PressScaleButtonStyle(scale: 0.97))
+        .disabled(disabled)
+        .onHover { hovered = $0 }
+        .animation(.easeOut(duration: 0.11), value: hovered)
+    }
+}
+
+// MARK: - Sparkline Visual with Subtle Gradient Fill
 
 struct SparklineView: View {
     let values: [Double]
+    @Environment(\.colorScheme) private var colorScheme
+
+    private var pal: AppPalette { AppPalette(isDark: colorScheme == .dark) }
 
     var body: some View {
         GeometryReader { geo in
             let pts = values.isEmpty ? [0.0, 0.0] : (values.count == 1 ? [values[0], values[0]] : values)
-            let minV = max(0, (pts.min() ?? 0) * 0.82)
+            let minV = max(0, (pts.min() ?? 0) * 0.80)
             let maxV = max(minV + 1.0, (pts.max() ?? 1) * 1.08)
             let w = geo.size.width
             let h = geo.size.height
 
-            Path { path in
-                for (i, v) in pts.enumerated() {
-                    let x = w * CGFloat(i) / CGFloat(max(1, pts.count - 1))
-                    let norm = (v - minV) / (maxV - minV)
-                    let y = h - CGFloat(norm) * (h - 4) - 2
-                    if i == 0 { path.move(to: CGPoint(x: x, y: y)) }
-                    else { path.addLine(to: CGPoint(x: x, y: y)) }
-                }
+            let coords: [CGPoint] = pts.enumerated().map { (i, v) in
+                let x = w * CGFloat(i) / CGFloat(max(1, pts.count - 1))
+                let norm = (v - minV) / (maxV - minV)
+                let y = h - CGFloat(norm) * (h - 6) - 3
+                return CGPoint(x: x, y: y)
             }
-            .stroke(Color.accentColor, style: StrokeStyle(lineWidth: 2, lineCap: .round, lineJoin: .round))
+
+            ZStack {
+                if !values.isEmpty {
+                    Path { path in
+                        guard let first = coords.first, let last = coords.last else { return }
+                        path.move(to: CGPoint(x: first.x, y: h))
+                        for p in coords { path.addLine(to: p) }
+                        path.addLine(to: CGPoint(x: last.x, y: h))
+                        path.closeSubpath()
+                    }
+                    .fill(
+                        LinearGradient(
+                            colors: [pal.accent.opacity(0.22), pal.accent.opacity(0.0)],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                    )
+                }
+
+                Path { path in
+                    for (i, p) in coords.enumerated() {
+                        if i == 0 { path.move(to: p) } else { path.addLine(to: p) }
+                    }
+                }
+                .stroke(
+                    values.isEmpty ? pal.hairline : pal.accent,
+                    style: StrokeStyle(lineWidth: 2, lineCap: .round, lineJoin: .round)
+                )
+            }
         }
     }
 }
@@ -136,27 +386,34 @@ struct GovernorBarView: View {
     let capSlots: Int
     let isShrinking: Bool
 
+    @Environment(\.colorScheme) private var colorScheme
+    private var pal: AppPalette { AppPalette(isDark: colorScheme == .dark) }
+
     var body: some View {
         let slotGiB = 1_769_472.0 / 1_073_741_824.0
         let cacheGiB = Double(activeSlots) * slotGiB
         let maxGiB = max(residentGiB + Double(max(capSlots, 128)) * slotGiB, 3.0)
-        let resFrac = min(1.0, max(0.05, residentGiB / maxGiB))
-        let cacheFrac = min(1.0 - resFrac, max(0.02, cacheGiB / maxGiB))
+        let resFrac = residentGiB > 0 ? min(1.0, max(0.06, residentGiB / maxGiB)) : 0.0
+        let cacheFrac = activeSlots > 0 ? min(1.0 - resFrac, max(0.03, cacheGiB / maxGiB)) : 0.0
 
         GeometryReader { geo in
             HStack(spacing: 2) {
-                Capsule()
-                    .fill(Color.accentColor)
-                    .frame(width: max(8, geo.size.width * resFrac))
-                Capsule()
-                    .fill(isShrinking ? Color.orange : Color.green)
-                    .frame(width: max(4, geo.size.width * cacheFrac))
+                if resFrac > 0 {
+                    Capsule()
+                        .fill(pal.accent)
+                        .frame(width: max(6, geo.size.width * resFrac))
+                }
+                if cacheFrac > 0 {
+                    Capsule()
+                        .fill(isShrinking ? pal.amber : pal.green)
+                        .frame(width: max(4, geo.size.width * cacheFrac))
+                }
                 Spacer(minLength: 0)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background(Capsule().fill(Color.primary.opacity(0.07)))
+            .background(Capsule().fill(pal.subtle))
             .clipShape(Capsule())
-            .animation(.spring(response: 0.40, dampingFraction: 0.90), value: activeSlots)
+            .animation(.spring(response: 0.42, dampingFraction: 0.88), value: activeSlots)
         }
         .frame(height: 8)
     }
@@ -169,33 +426,29 @@ struct LatencySplitBarView: View {
     let gpuMs: Double
     let mtpMs: Double
 
-    var body: some View {
-        let sum = max(0.1, ioMs + gpuMs + mtpMs)
-        let fIo = ioMs / sum
-        let fGpu = gpuMs / sum
-        let fMtp = mtpMs / sum
+    @Environment(\.colorScheme) private var colorScheme
+    private var pal: AppPalette { AppPalette(isDark: colorScheme == .dark) }
 
+    var body: some View {
+        let sum = ioMs + gpuMs + mtpMs
         GeometryReader { geo in
             let usable = max(1, geo.size.width - 4)
             HStack(spacing: 2) {
-                if ioMs > 0.05 {
-                    Capsule()
-                        .fill(Color.orange)
-                        .frame(width: max(4, usable * fIo))
+                if sum > 0.05 {
+                    if ioMs > 0.05 {
+                        Capsule().fill(pal.amber).frame(width: max(4, usable * (ioMs / sum)))
+                    }
+                    if gpuMs > 0.05 {
+                        Capsule().fill(pal.accent).frame(width: max(4, usable * (gpuMs / sum)))
+                    }
+                    if mtpMs > 0.05 {
+                        Capsule().fill(pal.purple).frame(width: max(4, usable * (mtpMs / sum)))
+                    }
                 }
-                if gpuMs > 0.05 {
-                    Capsule()
-                        .fill(Color.accentColor)
-                        .frame(width: max(4, usable * fGpu))
-                }
-                if mtpMs > 0.05 {
-                    Capsule()
-                        .fill(Color.purple)
-                        .frame(width: max(4, usable * fMtp))
-                }
+                Spacer(minLength: 0)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
-            .background(Capsule().fill(Color.primary.opacity(0.07)))
+            .background(Capsule().fill(pal.subtle))
             .clipShape(Capsule())
             .animation(.spring(response: 0.35, dampingFraction: 0.92), value: ioMs)
         }
@@ -246,13 +499,74 @@ func splitMarkdownSegments(_ text: String) -> [MessageSegment] {
     return result
 }
 
+struct CodeBlockCard: View {
+    let lang: String
+    let code: String
+    var onCopy: (String) -> Void
+
+    @Environment(\.colorScheme) private var colorScheme
+    @State private var copied = false
+    @State private var hoverCopy = false
+
+    private var pal: AppPalette { AppPalette(isDark: colorScheme == .dark) }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack {
+                Text(lang)
+                    .font(.system(size: 11.5, weight: .medium, design: .monospaced))
+                    .foregroundStyle(pal.textTertiary)
+                Spacer()
+                Button {
+                    onCopy(code)
+                    copied = true
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { copied = false }
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: copied ? "checkmark" : "doc.on.doc")
+                            .font(.system(size: 10, weight: .medium))
+                        Text(copied ? "Copied" : "Copy")
+                            .font(.system(size: 11, weight: .medium))
+                    }
+                    .foregroundStyle(copied ? pal.green : (hoverCopy ? pal.textPrimary : pal.textSecondary))
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 3)
+                    .background(RoundedRectangle(cornerRadius: 6).fill(hoverCopy ? pal.subtleHover : Color.clear))
+                }
+                .buttonStyle(PressScaleButtonStyle(scale: 0.95))
+                .onHover { hoverCopy = $0 }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+
+            Rectangle().fill(pal.hairline).frame(height: 0.5)
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                Text(code)
+                    .font(.system(size: 12.5, design: .monospaced))
+                    .foregroundStyle(pal.textPrimary)
+                    .lineSpacing(3)
+                    .textSelection(.enabled)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 12)
+            }
+        }
+        .background(RoundedRectangle(cornerRadius: 11, style: .continuous).fill(pal.codeBg))
+        .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous).stroke(pal.hairline, lineWidth: 0.6))
+    }
+}
+
 struct AssistantContentView: View {
     let text: String
     let thinking: String
     let isStreaming: Bool
     var onCopy: (String) -> Void
 
+    @Environment(\.colorScheme) private var colorScheme
     @State private var showThought = false
+    @State private var hoverThought = false
+
+    private var pal: AppPalette { AppPalette(isDark: colorScheme == .dark) }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -271,22 +585,24 @@ struct AssistantContentView: View {
                             Image(systemName: showThought ? "chevron.up" : "chevron.down")
                                 .font(.system(size: 9, weight: .bold))
                         }
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(hoverThought ? pal.textPrimary : pal.textSecondary)
                         .padding(.horizontal, 10)
                         .padding(.vertical, 5)
-                        .background(Capsule().fill(Color.primary.opacity(0.055)))
+                        .background(Capsule().fill(hoverThought ? pal.subtleHover : pal.subtle))
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(PressScaleButtonStyle())
+                    .onHover { hoverThought = $0 }
 
                     if showThought {
                         Text(thinking)
                             .font(.system(size: 12.5))
-                            .foregroundStyle(.secondary)
-                            .lineSpacing(3)
+                            .foregroundStyle(pal.textSecondary)
+                            .lineSpacing(3.5)
                             .textSelection(.enabled)
-                            .padding(10)
+                            .padding(11)
                             .frame(maxWidth: .infinity, alignment: .leading)
-                            .background(RoundedRectangle(cornerRadius: 10).fill(Color.primary.opacity(0.035)))
+                            .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(pal.subtle))
+                            .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(pal.hairline, lineWidth: 0.5))
                             .transition(.opacity.combined(with: .move(edge: .top)))
                     }
                 }
@@ -294,49 +610,21 @@ struct AssistantContentView: View {
 
             let segments = splitMarkdownSegments(text)
             if segments.isEmpty && isStreaming && thinking.isEmpty {
-                HStack(spacing: 6) {
+                HStack(spacing: 7) {
                     ProgressView().controlSize(.small)
-                    Text("Streaming...")
+                    Text("Generating...")
                         .font(.system(size: 12.5))
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(pal.textSecondary)
                 }
             } else {
                 ForEach(segments) { seg in
                     if seg.isCode {
-                        VStack(alignment: .leading, spacing: 0) {
-                            HStack {
-                                Text(seg.lang)
-                                    .font(.system(size: 11, weight: .medium, design: .monospaced))
-                                    .foregroundStyle(.secondary)
-                                Spacer()
-                                Button {
-                                    onCopy(seg.content)
-                                } label: {
-                                    Text("Copy")
-                                        .font(.system(size: 11, weight: .medium))
-                                        .foregroundStyle(.secondary)
-                                }
-                                .buttonStyle(.plain)
-                            }
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 6)
-                            .background(Color.primary.opacity(0.04))
-
-                            Divider().opacity(0.4)
-
-                            ScrollView(.horizontal, showsIndicators: false) {
-                                Text(seg.content)
-                                    .font(.system(size: 12.5, design: .monospaced))
-                                    .textSelection(.enabled)
-                                    .padding(12)
-                            }
-                        }
-                        .background(RoundedRectangle(cornerRadius: 10).fill(Color.primary.opacity(0.035)))
-                        .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.primary.opacity(0.09), lineWidth: 0.6))
+                        CodeBlockCard(lang: seg.lang, code: seg.content, onCopy: onCopy)
                     } else {
                         Text(markdownAttributed(seg.content))
                             .font(.system(size: 14.5))
-                            .lineSpacing(4)
+                            .foregroundStyle(pal.textPrimary)
+                            .lineSpacing(4.5)
                             .textSelection(.enabled)
                             .frame(maxWidth: .infinity, alignment: .leading)
                     }

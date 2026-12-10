@@ -3,28 +3,48 @@ import SwiftUI
 
 struct ContentView: View {
     @ObservedObject var vm: UndertowViewModel
+    @Environment(\.colorScheme) private var colorScheme
+    @StateObject private var tooltips = TooltipController()
+
     @FocusState private var searchFocused: Bool
     @FocusState private var composerFocused: Bool
     @State private var showModelPopover = false
     @State private var hoveredThreadId: UUID? = nil
     @State private var hoveredMsgId: UUID? = nil
+    @State private var hoveredFootMem = false
+    @State private var hoveredFootModels = false
+    @State private var hoveredPopoverModelId: String? = nil
+    @State private var hoveredAddModelRow = false
+    @State private var hoveredStatMsgId: UUID? = nil
+    @State private var hoveredCopyMsgId: UUID? = nil
+    @State private var copiedMsgId: UUID? = nil
+
+    private var pal: AppPalette { AppPalette(isDark: colorScheme == .dark) }
 
     var body: some View {
-        HStack(spacing: 0) {
-            if vm.sidebarOpen {
-                sidebarView
-                    .transition(.move(edge: .leading).combined(with: .opacity))
-            }
+        ZStack {
+            HStack(spacing: 0) {
+                if vm.sidebarOpen {
+                    sidebarView
+                        .transition(.move(edge: .leading).combined(with: .opacity))
+                }
 
-            mainCanvas
+                mainCanvas
 
-            if vm.inspectorOpen {
-                Divider().opacity(0.4)
-                InspectorView(vm: vm)
-                    .transition(.move(edge: .trailing).combined(with: .opacity))
+                if vm.inspectorOpen {
+                    InspectorView(vm: vm)
+                        .transition(.move(edge: .trailing).combined(with: .opacity))
+                }
             }
+            .ignoresSafeArea(.container, edges: .top)
+
+            // Window-level non-activating glass tooltip overlay (never clipped, never steals focus)
+            WindowTooltipOverlay()
+                .zIndex(90)
         }
-        .frame(minWidth: 860, minHeight: 580)
+        .coordinateSpace(name: "windowSpace")
+        .environmentObject(tooltips)
+        .frame(minWidth: 880, minHeight: 590)
         .preferredColorScheme(vm.settings.theme.colorScheme)
         .sheet(isPresented: $vm.showAddModelSheet) {
             addModelSheet
@@ -35,74 +55,66 @@ struct ContentView: View {
             }
             searchFocused = true
         }
+        .onAppear {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                composerFocused = true
+            }
+        }
     }
 
     // MARK: - Left Translucent Sidebar
 
     private var sidebarView: some View {
         VStack(spacing: 0) {
-            // Top bar aligned with native macOS traffic lights
+            // Top bar (52pt height, laser-aligned with main topbar and traffic lights)
             HStack(spacing: 4) {
                 Spacer()
-                Button {
+                MacIconButton(systemName: "sidebar.left", tooltip: "Hide Sidebar (⌘S)") {
                     withAnimation(.spring(response: 0.30, dampingFraction: 0.90)) {
                         vm.sidebarOpen = false
                     }
-                } label: {
-                    Image(systemName: "sidebar.left")
-                        .font(.system(size: 13.5, weight: .medium))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 28, height: 28)
-                        .contentShape(Rectangle())
                 }
-                .buttonStyle(PressScaleButtonStyle())
-                .help("Hide Sidebar (⌘S)")
-
-                Button {
+                MacIconButton(systemName: "square.and.pencil", tooltip: "New Chat (⌘N)") {
                     vm.newChat()
                     composerFocused = true
-                } label: {
-                    Image(systemName: "square.and.pencil")
-                        .font(.system(size: 13.5, weight: .medium))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 28, height: 28)
-                        .contentShape(Rectangle())
                 }
-                .buttonStyle(PressScaleButtonStyle())
-                .help("New Chat (⌘N)")
             }
             .padding(.horizontal, 12)
-            .frame(height: 46)
+            .frame(height: 52)
 
             // Search box
             HStack(spacing: 6) {
                 Image(systemName: "magnifyingglass")
                     .font(.system(size: 11.5, weight: .medium))
-                    .foregroundStyle(.tertiary)
+                    .foregroundStyle(pal.textTertiary)
                 TextField("Search chats", text: $vm.searchQuery)
                     .textFieldStyle(.plain)
                     .font(.system(size: 12.5))
+                    .foregroundStyle(pal.textPrimary)
                     .focused($searchFocused)
                 if !vm.searchQuery.isEmpty {
                     Button { vm.searchQuery = "" } label: {
                         Image(systemName: "xmark.circle.fill")
                             .font(.system(size: 11))
-                            .foregroundStyle(.tertiary)
+                            .foregroundStyle(pal.textTertiary)
                     }
                     .buttonStyle(.plain)
                 } else {
                     Text("⌘K")
                         .font(.system(size: 10, design: .monospaced))
-                        .foregroundStyle(.tertiary)
-                        .padding(.horizontal, 4)
-                        .padding(.vertical, 1)
-                        .background(RoundedRectangle(cornerRadius: 4).fill(Color.primary.opacity(0.06)))
+                        .foregroundStyle(pal.textTertiary)
+                        .padding(.horizontal, 4.5)
+                        .padding(.vertical, 1.5)
+                        .background(RoundedRectangle(cornerRadius: 4).fill(pal.subtle))
                 }
             }
             .padding(.horizontal, 9)
-            .frame(height: 29)
-            .background(RoundedRectangle(cornerRadius: 8).fill(Color.primary.opacity(0.055)))
-            .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.primary.opacity(0.08), lineWidth: 0.5))
+            .frame(height: 30)
+            .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(pal.subtle))
+            .overlay(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .stroke(searchFocused ? pal.accent.opacity(0.65) : pal.hairline, lineWidth: searchFocused ? 1.1 : 0.6)
+            )
             .padding(.horizontal, 12)
             .padding(.bottom, 8)
 
@@ -112,7 +124,8 @@ struct ContentView: View {
                     ForEach(groupedThreads, id: \.0) { groupTitle, items in
                         Text(groupTitle)
                             .font(.system(size: 11, weight: .semibold))
-                            .foregroundStyle(.tertiary)
+                            .tracking(0.2)
+                            .foregroundStyle(pal.textTertiary)
                             .padding(.horizontal, 10)
                             .padding(.top, 10)
                             .padding(.bottom, 3)
@@ -126,7 +139,7 @@ struct ContentView: View {
                 .padding(.bottom, 12)
             }
 
-            Divider().opacity(0.45)
+            Rectangle().fill(pal.hairline).frame(height: 0.5)
 
             // Footer: Memory & Models
             VStack(spacing: 2) {
@@ -137,51 +150,65 @@ struct ContentView: View {
                     }
                 } label: {
                     HStack {
-                        Label("Memory", systemImage: "brain")
-                            .font(.system(size: 12.5, weight: .medium))
-                            .foregroundStyle(.secondary)
+                        HStack(spacing: 8) {
+                            Image(systemName: "brain")
+                                .font(.system(size: 12.5, weight: .medium))
+                            Text("Memory")
+                                .font(.system(size: 12.5, weight: .medium))
+                        }
+                        .foregroundStyle(hoveredFootMem ? pal.textPrimary : pal.textSecondary)
                         Spacer()
                         let enabledCount = vm.memories.filter(\.enabled).count
                         Text(vm.settings.memoryEnabled ? "\(enabledCount)" : "Off")
                             .font(.system(size: 10.5, weight: .semibold).monospacedDigit())
-                            .foregroundStyle(vm.settings.memoryEnabled ? Color.green : Color.secondary)
+                            .foregroundStyle(vm.settings.memoryEnabled ? pal.green : pal.textSecondary)
                             .padding(.horizontal, 7)
                             .padding(.vertical, 1.5)
-                            .background(Capsule().fill((vm.settings.memoryEnabled ? Color.green : Color.primary).opacity(0.12)))
+                            .background(Capsule().fill(vm.settings.memoryEnabled ? pal.greenSoft : pal.subtle))
                     }
                     .padding(.horizontal, 9)
                     .padding(.vertical, 7)
-                    .contentShape(Rectangle())
+                    .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(hoveredFootMem ? pal.subtle : Color.clear))
+                    .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
                 }
-                .buttonStyle(PressScaleButtonStyle(scale: 0.98))
+                .buttonStyle(PressScaleButtonStyle(scale: 0.985))
+                .onHover { hoveredFootMem = $0 }
+                .animation(.easeOut(duration: 0.11), value: hoveredFootMem)
 
                 Button {
                     vm.showAddModelSheet = true
                 } label: {
                     HStack {
-                        Label("Models", systemImage: "cpu")
-                            .font(.system(size: 12.5, weight: .medium))
-                            .foregroundStyle(.secondary)
+                        HStack(spacing: 8) {
+                            Image(systemName: "cpu")
+                                .font(.system(size: 12.5, weight: .medium))
+                            Text("Models")
+                                .font(.system(size: 12.5, weight: .medium))
+                        }
+                        .foregroundStyle(hoveredFootModels ? pal.textPrimary : pal.textSecondary)
                         Spacer()
                         Text("\(vm.models.count)")
                             .font(.system(size: 10.5, weight: .semibold).monospacedDigit())
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(pal.textSecondary)
                             .padding(.horizontal, 7)
                             .padding(.vertical, 1.5)
-                            .background(Capsule().fill(Color.primary.opacity(0.07)))
+                            .background(Capsule().fill(pal.subtle))
                     }
                     .padding(.horizontal, 9)
                     .padding(.vertical, 7)
-                    .contentShape(Rectangle())
+                    .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(hoveredFootModels ? pal.subtle : Color.clear))
+                    .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
                 }
-                .buttonStyle(PressScaleButtonStyle(scale: 0.98))
+                .buttonStyle(PressScaleButtonStyle(scale: 0.985))
+                .onHover { hoveredFootModels = $0 }
+                .animation(.easeOut(duration: 0.11), value: hoveredFootModels)
             }
             .padding(8)
         }
         .frame(width: 248)
         .background(VisualEffectView(material: .sidebar, blendingMode: .behindWindow))
         .overlay(alignment: .trailing) {
-            Rectangle().fill(Color.primary.opacity(0.08)).frame(width: 0.5)
+            Rectangle().fill(pal.hairline).frame(width: 0.5)
         }
     }
 
@@ -191,7 +218,7 @@ struct ContentView: View {
         return HStack(spacing: 6) {
             Text(thread.title)
                 .font(.system(size: 13, weight: isActive ? .medium : .regular))
-                .foregroundStyle(.primary)
+                .foregroundStyle(pal.textPrimary)
                 .lineLimit(1)
                 .truncationMode(.tail)
 
@@ -203,25 +230,26 @@ struct ContentView: View {
                 } label: {
                     Image(systemName: "trash")
                         .font(.system(size: 11))
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(pal.textSecondary)
                 }
                 .buttonStyle(.plain)
             } else if let t = thread.lastTokS {
                 Text(String(format: "%.1f", t))
                     .font(.system(size: 10.5).monospacedDigit())
-                    .foregroundStyle(.tertiary)
+                    .foregroundStyle(pal.textTertiary)
             }
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 7)
         .background(
-            RoundedRectangle(cornerRadius: 8)
-                .fill(isActive ? Color.primary.opacity(0.09) : (isHover ? Color.primary.opacity(0.045) : Color.clear))
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(isActive ? pal.subtleHover : (isHover ? pal.subtle : Color.clear))
         )
-        .contentShape(Rectangle())
+        .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
         .onHover { hovering in
             hoveredThreadId = hovering ? thread.id : (hoveredThreadId == thread.id ? nil : hoveredThreadId)
         }
+        .animation(.easeOut(duration: 0.11), value: isHover)
         .onTapGesture {
             vm.selectThread(thread.id)
         }
@@ -252,31 +280,27 @@ struct ContentView: View {
 
     private var mainCanvas: some View {
         ZStack(alignment: .top) {
-            Color(nsColor: .textBackgroundColor)
-                .ignoresSafeArea()
+            pal.canvas
 
-            // Chat Scroll Stream
             chatStreamView
 
-            // Floating Translucent Top Bar
             topBarView
 
             // Floating Toast
             if let toast = vm.toastText {
                 Text(toast)
                     .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(Color(nsColor: .windowBackgroundColor))
+                    .foregroundStyle(pal.canvas)
                     .padding(.horizontal, 14)
-                    .padding(.vertical, 7)
-                    .background(Capsule().fill(Color.primary.opacity(0.88)))
-                    .shadow(color: .black.opacity(0.16), radius: 12, y: 4)
-                    .padding(.top, 58)
+                    .padding(.vertical, 6.5)
+                    .background(Capsule().fill(pal.textPrimary.opacity(0.92)))
+                    .shadow(color: .black.opacity(0.18), radius: 14, y: 5)
+                    .padding(.top, 60)
                     .transition(.move(edge: .top).combined(with: .opacity))
                     .zIndex(30)
             }
 
-            // Floating Glass Composer Dock at Bottom
-            VStack {
+            VStack(spacing: 0) {
                 Spacer()
                 composerDock
             }
@@ -287,53 +311,45 @@ struct ContentView: View {
     private var topBarView: some View {
         HStack(spacing: 8) {
             if !vm.sidebarOpen {
-                // Leave room for native macOS traffic lights
-                Spacer().frame(width: 68)
-                Button {
+                // Native macOS traffic light clearance
+                Spacer().frame(width: 70)
+                MacIconButton(systemName: "sidebar.left", tooltip: "Show Sidebar (⌘S)") {
                     withAnimation(.spring(response: 0.30, dampingFraction: 0.90)) {
                         vm.sidebarOpen = true
                     }
-                } label: {
-                    Image(systemName: "sidebar.left")
-                        .font(.system(size: 13.5, weight: .medium))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 28, height: 28)
                 }
-                .buttonStyle(PressScaleButtonStyle())
             }
 
             // Anchored Model Switcher Pill
-            Button {
+            MacPillButton(height: 31, horizontalPadding: 11, filledIdle: true) {
                 showModelPopover.toggle()
             } label: {
                 HStack(spacing: 7) {
                     Circle()
                         .fill(statusDotColor)
                         .frame(width: 7, height: 7)
+                        .shadow(color: statusDotColor.opacity(0.45), radius: 3)
                     Text(vm.activeModel?.name ?? "No Model")
                         .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(.primary)
+                        .tracking(-0.15)
+                        .foregroundStyle(pal.textPrimary)
                     Image(systemName: "chevron.down")
                         .font(.system(size: 9.5, weight: .bold))
-                        .foregroundStyle(.tertiary)
+                        .foregroundStyle(pal.textTertiary)
                 }
-                .padding(.horizontal, 11)
-                .frame(height: 30)
-                .background(Capsule().fill(Color.primary.opacity(0.055)))
-                .overlay(Capsule().stroke(Color.primary.opacity(0.08), lineWidth: 0.5))
             }
-            .buttonStyle(PressScaleButtonStyle())
             .popover(isPresented: $showModelPopover, arrowEdge: .bottom) {
                 modelPopoverView
             }
 
             Spacer()
 
-            // Compact Live Speed + RAM Chip (click -> Progressive Disclosure Inspector)
-            Button {
+            // Live Speed + RAM Chip (opens Progressive Disclosure Inspector)
+            MacPillButton(active: vm.inspectorOpen && vm.inspectorTab == .live, height: 28, horizontalPadding: 10) {
                 withAnimation(.spring(response: 0.30, dampingFraction: 0.90)) {
                     if vm.inspectorOpen && vm.inspectorTab == .live {
                         vm.inspectorOpen = false
+                        tooltips.dismissAll()
                     } else {
                         vm.inspectorTab = .live
                         vm.inspectorOpen = true
@@ -347,72 +363,49 @@ struct ContentView: View {
                     } else {
                         Text(vm.decodeTokS > 0 ? String(format: "%.1f t/s", vm.decodeTokS) : (vm.engineLoaded ? "Ready" : "Idle"))
                         if vm.footprintGiB > 0 {
-                            Text("·").foregroundStyle(.tertiary)
+                            Text("·").foregroundStyle(pal.textTertiary)
                             Text(String(format: "%.1f GiB", vm.footprintGiB))
                         }
                     }
                 }
                 .font(.system(size: 12, weight: .medium).monospacedDigit())
-                .foregroundStyle((vm.inspectorOpen && vm.inspectorTab == .live) ? Color.accentColor : Color.secondary)
-                .padding(.horizontal, 10)
-                .frame(height: 28)
-                .background(
-                    Capsule().fill((vm.inspectorOpen && vm.inspectorTab == .live) ? Color.accentColor.opacity(0.13) : Color.primary.opacity(0.045))
-                )
-                .overlay(Capsule().stroke(Color.primary.opacity(0.07), lineWidth: 0.5))
+                .foregroundStyle((vm.inspectorOpen && vm.inspectorTab == .live) ? pal.accent : pal.textSecondary)
             }
-            .buttonStyle(PressScaleButtonStyle())
             .help("Engine Telemetry (⌘I)")
 
-            Button {
+            MacIconButton(systemName: vm.settings.theme.icon, tooltip: "Theme: \(vm.settings.theme.rawValue.capitalized) (⌘⇧L)") {
                 vm.settings.theme = vm.settings.theme.next
                 vm.saveSettings()
-            } label: {
-                Image(systemName: vm.settings.theme.icon)
-                    .font(.system(size: 13.5, weight: .medium))
-                    .foregroundStyle(.secondary)
-                    .frame(width: 28, height: 28)
             }
-            .buttonStyle(PressScaleButtonStyle())
-            .help("Theme: \(vm.settings.theme.rawValue.capitalized) (⌘⇧L)")
 
-            Button {
+            MacIconButton(systemName: "sidebar.right", active: vm.inspectorOpen, tooltip: "Inspector (⌘I)") {
+                if vm.inspectorOpen { tooltips.dismissAll() }
                 withAnimation(.spring(response: 0.30, dampingFraction: 0.90)) {
                     vm.inspectorOpen.toggle()
                 }
-            } label: {
-                Image(systemName: "sidebar.right")
-                    .font(.system(size: 13.5, weight: .medium))
-                    .foregroundStyle(vm.inspectorOpen ? Color.accentColor : Color.secondary)
-                    .frame(width: 28, height: 28)
-                    .background(
-                        RoundedRectangle(cornerRadius: 7)
-                            .fill(vm.inspectorOpen ? Color.accentColor.opacity(0.13) : Color.clear)
-                    )
             }
-            .buttonStyle(PressScaleButtonStyle())
-            .help("Inspector (⌘I)")
         }
         .padding(.horizontal, 14)
         .frame(height: 52)
         .background(VisualEffectView(material: .headerView, blendingMode: .withinWindow))
         .overlay(alignment: .bottom) {
-            Rectangle().fill(Color.primary.opacity(0.07)).frame(height: 0.5)
+            Rectangle().fill(pal.hairline).frame(height: 0.5)
         }
         .zIndex(15)
     }
 
     private var statusDotColor: Color {
-        if vm.isGenerating { return .blue }
-        if vm.isLoadingModel { return .orange }
-        if vm.engineLoaded { return .green }
-        return .secondary
+        if vm.isGenerating { return pal.accent }
+        if vm.isLoadingModel { return pal.amber }
+        if vm.engineLoaded { return pal.green }
+        return pal.textTertiary
     }
 
     private var modelPopoverView: some View {
-        VStack(alignment: .leading, spacing: 4) {
+        VStack(alignment: .leading, spacing: 3) {
             ForEach(vm.models) { model in
                 let isSelected = model.path == vm.activeModel?.path
+                let isHov = hoveredPopoverModelId == model.id
                 Button {
                     showModelPopover = false
                     vm.selectModel(model)
@@ -421,77 +414,86 @@ struct ContentView: View {
                         VStack(alignment: .leading, spacing: 2) {
                             Text(model.name)
                                 .font(.system(size: 13, weight: .semibold))
-                                .foregroundStyle(.primary)
+                                .foregroundStyle(pal.textPrimary)
                             Text(model.specLine)
                                 .font(.system(size: 11).monospacedDigit())
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(pal.textSecondary)
                         }
                         Spacer()
                         if isSelected {
                             Image(systemName: "checkmark")
                                 .font(.system(size: 11, weight: .bold))
-                                .foregroundStyle(Color.accentColor)
+                                .foregroundStyle(pal.accent)
                         }
                     }
                     .padding(.horizontal, 10)
                     .padding(.vertical, 8)
-                    .background(RoundedRectangle(cornerRadius: 8).fill(isSelected ? Color.accentColor.opacity(0.12) : Color.clear))
-                    .contentShape(Rectangle())
+                    .background(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .fill(isSelected ? pal.accentSoft : (isHov ? pal.subtle : Color.clear))
+                    )
+                    .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
                 }
                 .buttonStyle(.plain)
+                .onHover { hoveredPopoverModelId = $0 ? model.id : (hoveredPopoverModelId == model.id ? nil : hoveredPopoverModelId) }
             }
 
-            Divider().padding(.vertical, 4)
+            Rectangle().fill(pal.hairline).frame(height: 0.5).padding(.vertical, 4).padding(.horizontal, 6)
 
             Button {
                 showModelPopover = false
                 vm.showAddModelSheet = true
             } label: {
-                HStack {
+                HStack(spacing: 6) {
                     Image(systemName: "plus.circle")
                     Text("Add Local Model Bundle...")
                 }
                 .font(.system(size: 12.5, weight: .medium))
-                .foregroundStyle(Color.accentColor)
+                .foregroundStyle(pal.accent)
                 .padding(.horizontal, 10)
-                .padding(.vertical, 6)
+                .padding(.vertical, 7)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .contentShape(Rectangle())
+                .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(hoveredAddModelRow ? pal.subtle : Color.clear))
+                .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
             }
             .buttonStyle(.plain)
+            .onHover { hoveredAddModelRow = $0 }
         }
-        .padding(8)
-        .frame(width: 296)
+        .padding(7)
+        .frame(width: 304)
     }
 
     // MARK: - Chat Stream
 
     private var chatStreamView: some View {
         ScrollViewReader { proxy in
-            ScrollView {
-                let messages = vm.activeThread?.messages ?? []
-                if messages.isEmpty {
-                    emptyStateView
-                } else {
-                    LazyVStack(alignment: .leading, spacing: 22) {
-                        ForEach(messages) { msg in
-                            messageRow(msg, isLast: msg.id == messages.last?.id)
-                                .id(msg.id)
+            GeometryReader { geo in
+                ScrollView {
+                    let messages = vm.activeThread?.messages ?? []
+                    if messages.isEmpty {
+                        emptyStateView
+                            .frame(minHeight: max(360, geo.size.height - 120))
+                    } else {
+                        LazyVStack(alignment: .leading, spacing: 22) {
+                            ForEach(messages) { msg in
+                                messageRow(msg, isLast: msg.id == messages.last?.id)
+                                    .id(msg.id)
+                            }
+                            Color.clear.frame(height: 146).id("bottomAnchor")
                         }
-                        Color.clear.frame(height: 128).id("bottomAnchor")
+                        .frame(maxWidth: 720)
+                        .padding(.top, 70)
+                        .padding(.horizontal, 28)
+                        .frame(maxWidth: .infinity)
                     }
-                    .frame(maxWidth: 720)
-                    .padding(.top, 68)
-                    .padding(.horizontal, 28)
-                    .frame(maxWidth: .infinity)
                 }
-            }
-            .onChange(of: vm.activeThread?.messages.last?.text) { _, _ in
-                proxy.scrollTo("bottomAnchor", anchor: .bottom)
-            }
-            .onChange(of: vm.activeThread?.messages.count) { _, _ in
-                withAnimation(.easeOut(duration: 0.18)) {
+                .onChange(of: vm.activeThread?.messages.last?.text) { _, _ in
                     proxy.scrollTo("bottomAnchor", anchor: .bottom)
+                }
+                .onChange(of: vm.activeThread?.messages.count) { _, _ in
+                    withAnimation(.easeOut(duration: 0.18)) {
+                        proxy.scrollTo("bottomAnchor", anchor: .bottom)
+                    }
                 }
             }
         }
@@ -499,32 +501,34 @@ struct ContentView: View {
 
     private var emptyStateView: some View {
         VStack(spacing: 14) {
-            Spacer().frame(height: 150)
+            Spacer()
 
             ZStack {
-                RoundedRectangle(cornerRadius: 16)
-                    .fill(Color.primary.opacity(0.055))
-                    .frame(width: 52, height: 52)
-                    .overlay(RoundedRectangle(cornerRadius: 16).stroke(Color.primary.opacity(0.08), lineWidth: 0.6))
-                Image(systemName: "sparkles")
-                    .font(.system(size: 22, weight: .medium))
-                    .foregroundStyle(.primary)
+                RoundedRectangle(cornerRadius: 15, style: .continuous)
+                    .fill(pal.subtle)
+                    .frame(width: 50, height: 50)
+                    .overlay(RoundedRectangle(cornerRadius: 15, style: .continuous).stroke(pal.hairline, lineWidth: 0.6))
+                Circle()
+                    .fill(statusDotColor)
+                    .frame(width: 9, height: 9)
+                    .shadow(color: statusDotColor.opacity(0.55), radius: 5)
             }
 
             Text(vm.activeModel?.name ?? "Undertow")
                 .font(.system(size: 21, weight: .semibold))
-                .tracking(-0.3)
+                .tracking(-0.35)
+                .foregroundStyle(pal.textPrimary)
 
             if vm.isLoadingModel {
                 HStack(spacing: 8) {
                     ProgressView().controlSize(.small)
                     Text("Loading Metal engine...")
                         .font(.system(size: 12.5, weight: .medium))
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(pal.textSecondary)
                 }
                 .padding(.horizontal, 12)
                 .padding(.vertical, 6)
-                .background(Capsule().fill(Color.primary.opacity(0.05)))
+                .background(Capsule().fill(pal.subtle))
             } else if let err = vm.loadError {
                 Text(err)
                     .font(.system(size: 12.5))
@@ -532,11 +536,13 @@ struct ContentView: View {
                     .multilineTextAlignment(.center)
                     .frame(maxWidth: 420)
             } else if vm.models.isEmpty {
-                Button("Add Local Model Bundle") {
+                MacActionButton(title: "Add Local Model Bundle", prominent: true) {
                     vm.showAddModelSheet = true
                 }
-                .buttonStyle(.borderedProminent)
+                .frame(width: 210)
             }
+
+            Spacer()
         }
         .frame(maxWidth: .infinity)
     }
@@ -548,13 +554,20 @@ struct ContentView: View {
                     Spacer(minLength: 96)
                     Text(msg.text)
                         .font(.system(size: 14.5))
+                        .foregroundStyle(pal.textPrimary)
                         .lineSpacing(3.5)
                         .textSelection(.enabled)
                         .padding(.horizontal, 15)
                         .padding(.vertical, 10)
                         .background(
-                            RoundedRectangle(cornerRadius: 18, style: .continuous)
-                                .fill(Color.accentColor.opacity(0.14))
+                            UnevenRoundedRectangle(
+                                topLeadingRadius: 18,
+                                bottomLeadingRadius: 18,
+                                bottomTrailingRadius: 5,
+                                topTrailingRadius: 18,
+                                style: .continuous
+                            )
+                            .fill(pal.userBubble)
                         )
                 }
             } else {
@@ -566,12 +579,17 @@ struct ContentView: View {
                         onCopy: { str in
                             NSPasteboard.general.clearContents()
                             NSPasteboard.general.setString(str, forType: .string)
-                            vm.showToast("Copied")
+                            vm.showToast("Code copied")
                         }
                     )
 
                     if let st = msg.stats {
-                        HStack(spacing: 10) {
+                        let hovRow = hoveredMsgId == msg.id
+                        let hovStat = hoveredStatMsgId == msg.id
+                        let hovCopy = hoveredCopyMsgId == msg.id
+                        let isCopied = copiedMsgId == msg.id
+
+                        HStack(spacing: 4) {
                             Button {
                                 withAnimation(.spring(response: 0.30, dampingFraction: 0.90)) {
                                     vm.inspectorTab = .live
@@ -580,23 +598,36 @@ struct ContentView: View {
                             } label: {
                                 Text(String(format: "%.1f t/s · %.2f t/step · %.1fs", st.tokPerSec, st.tokPerStep, st.elapsedSec))
                                     .font(.system(size: 11.5).monospacedDigit())
-                                    .foregroundStyle(.secondary)
+                                    .foregroundStyle(hovStat ? pal.textPrimary : pal.textTertiary)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2.5)
+                                    .background(RoundedRectangle(cornerRadius: 6).fill(hovStat ? pal.subtle : Color.clear))
                             }
                             .buttonStyle(.plain)
+                            .padding(.leading, -6)
+                            .onHover { hoveredStatMsgId = $0 ? msg.id : (hoveredStatMsgId == msg.id ? nil : hoveredStatMsgId) }
 
                             Button {
                                 NSPasteboard.general.clearContents()
                                 NSPasteboard.general.setString(msg.text, forType: .string)
+                                copiedMsgId = msg.id
                                 vm.showToast("Copied")
+                                DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
+                                    if copiedMsgId == msg.id { copiedMsgId = nil }
+                                }
                             } label: {
-                                Text("Copy")
-                                    .font(.system(size: 11.5))
-                                    .foregroundStyle(.secondary)
+                                Text(isCopied ? "Copied" : "Copy")
+                                    .font(.system(size: 11.5, weight: isCopied ? .medium : .regular))
+                                    .foregroundStyle(isCopied ? pal.green : (hovCopy ? pal.textPrimary : pal.textTertiary))
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2.5)
+                                    .background(RoundedRectangle(cornerRadius: 6).fill(hovCopy ? pal.subtle : Color.clear))
                             }
                             .buttonStyle(.plain)
+                            .onHover { hoveredCopyMsgId = $0 ? msg.id : (hoveredCopyMsgId == msg.id ? nil : hoveredCopyMsgId) }
                         }
-                        .opacity(hoveredMsgId == msg.id ? 1.0 : 0.45)
-                        .animation(.easeOut(duration: 0.14), value: hoveredMsgId == msg.id)
+                        .opacity(hovRow ? 1.0 : 0.50)
+                        .animation(.easeOut(duration: 0.14), value: hovRow)
                     }
                 }
                 .onHover { h in
@@ -624,71 +655,53 @@ struct ContentView: View {
                         }
                         .buttonStyle(.plain)
                     }
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(pal.textSecondary)
                     .padding(.horizontal, 9)
                     .padding(.vertical, 4)
-                    .background(Capsule().fill(Color.primary.opacity(0.07)))
+                    .background(Capsule().fill(pal.subtle))
                 }
 
                 TextField("Message \(vm.activeModel?.name ?? "model")...", text: $vm.composerText, axis: .vertical)
                     .textFieldStyle(.plain)
                     .font(.system(size: 14.5))
+                    .foregroundStyle(pal.textPrimary)
                     .lineLimit(1...6)
                     .focused($composerFocused)
+                    .padding(.horizontal, 2)
                     .onSubmit {
                         vm.sendMessage()
                     }
 
-                HStack(spacing: 6) {
-                    Button {
+                HStack(spacing: 5) {
+                    MacIconButton(systemName: "plus", size: 26, iconSize: 12.5, tooltip: "Attach UTF-8 file context") {
                         vm.attachFile()
-                    } label: {
-                        Image(systemName: "plus")
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundStyle(.secondary)
-                            .frame(width: 26, height: 26)
-                            .background(Circle().fill(Color.primary.opacity(0.055)))
                     }
-                    .buttonStyle(PressScaleButtonStyle())
-                    .help("Attach UTF-8 file context")
 
-                    Button {
+                    MacPillButton(active: vm.settings.memoryEnabled, height: 26, horizontalPadding: 9) {
                         vm.settings.memoryEnabled.toggle()
                         vm.saveSettings()
                     } label: {
-                        HStack(spacing: 4) {
+                        HStack(spacing: 4.5) {
                             Image(systemName: "brain")
                                 .font(.system(size: 10.5, weight: .medium))
                             Text("Memory")
                                 .font(.system(size: 11.5, weight: .medium))
                         }
-                        .foregroundStyle(vm.settings.memoryEnabled ? Color.accentColor : Color.secondary)
-                        .padding(.horizontal, 9)
-                        .frame(height: 25)
-                        .background(
-                            Capsule().fill(vm.settings.memoryEnabled ? Color.accentColor.opacity(0.14) : Color.primary.opacity(0.05))
-                        )
+                        .foregroundStyle(vm.settings.memoryEnabled ? pal.accent : pal.textSecondary)
                     }
-                    .buttonStyle(PressScaleButtonStyle())
 
-                    Button {
+                    MacPillButton(active: vm.settings.reasoningEnabled, height: 26, horizontalPadding: 9) {
                         vm.settings.reasoningEnabled.toggle()
                         vm.saveSettings()
                     } label: {
-                        HStack(spacing: 4) {
+                        HStack(spacing: 4.5) {
                             Image(systemName: "sparkles")
                                 .font(.system(size: 10.5, weight: .medium))
                             Text("Reasoning")
                                 .font(.system(size: 11.5, weight: .medium))
                         }
-                        .foregroundStyle(vm.settings.reasoningEnabled ? Color.accentColor : Color.secondary)
-                        .padding(.horizontal, 9)
-                        .frame(height: 25)
-                        .background(
-                            Capsule().fill(vm.settings.reasoningEnabled ? Color.accentColor.opacity(0.14) : Color.primary.opacity(0.05))
-                        )
+                        .foregroundStyle(vm.settings.reasoningEnabled ? pal.accent : pal.textSecondary)
                     }
-                    .buttonStyle(PressScaleButtonStyle())
 
                     Spacer()
 
@@ -697,12 +710,13 @@ struct ContentView: View {
                             vm.stopGeneration()
                         } label: {
                             Image(systemName: "stop.fill")
-                                .font(.system(size: 11, weight: .bold))
+                                .font(.system(size: 10.5, weight: .bold))
                                 .foregroundStyle(.white)
                                 .frame(width: 30, height: 30)
                                 .background(Circle().fill(Color.red.opacity(0.9)))
                         }
                         .buttonStyle(PressScaleButtonStyle(scale: 0.92))
+                        .help("Stop generating")
                     } else {
                         let canSend = vm.engineLoaded && (!vm.composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || vm.attachedSnippet != nil)
                         Button {
@@ -712,24 +726,27 @@ struct ContentView: View {
                                 .font(.system(size: 13, weight: .bold))
                                 .foregroundStyle(.white)
                                 .frame(width: 30, height: 30)
-                                .background(Circle().fill(canSend ? Color.accentColor : Color.primary.opacity(0.16)))
+                                .background(Circle().fill(canSend ? pal.accent : pal.subtleHover))
                         }
                         .buttonStyle(PressScaleButtonStyle(scale: 0.92))
                         .disabled(!canSend)
+                        .help("Send (Return)")
                     }
                 }
             }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 11)
-            .background(
-                RoundedRectangle(cornerRadius: 18, style: .continuous)
-                    .fill(Color(nsColor: .controlBackgroundColor).opacity(0.94))
-            )
+            .padding(.horizontal, 13)
+            .padding(.vertical, 10)
+            .background(RoundedRectangle(cornerRadius: 18, style: .continuous).fill(pal.composerBg))
             .overlay(
                 RoundedRectangle(cornerRadius: 18, style: .continuous)
-                    .stroke(Color.primary.opacity(0.11), lineWidth: 0.7)
+                    .stroke(composerFocused ? pal.accent.opacity(0.82) : pal.hairline, lineWidth: composerFocused ? 1.4 : 0.7)
             )
-            .shadow(color: .black.opacity(0.09), radius: 20, y: 6)
+            .shadow(
+                color: composerFocused ? pal.accent.opacity(pal.isDark ? 0.22 : 0.12) : Color.black.opacity(pal.isDark ? 0.34 : 0.08),
+                radius: composerFocused ? 22 : 18,
+                y: 6
+            )
+            .animation(.easeOut(duration: 0.16), value: composerFocused)
             .frame(maxWidth: 720)
             .padding(.horizontal, 24)
             .padding(.bottom, 16)
@@ -737,7 +754,7 @@ struct ContentView: View {
         }
         .background(
             LinearGradient(
-                colors: [Color(nsColor: .textBackgroundColor).opacity(0), Color(nsColor: .textBackgroundColor).opacity(0.95)],
+                colors: [pal.canvas.opacity(0), pal.canvas.opacity(0.92), pal.canvas],
                 startPoint: .top,
                 endPoint: .bottom
             )
@@ -752,48 +769,45 @@ struct ContentView: View {
             HStack {
                 Text("Local Models")
                     .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(pal.textPrimary)
                 Spacer()
-                Button { vm.showAddModelSheet = false } label: {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 24, height: 24)
-                        .background(Circle().fill(Color.primary.opacity(0.06)))
+                MacIconButton(systemName: "xmark", size: 26, iconSize: 11) {
+                    vm.showAddModelSheet = false
                 }
-                .buttonStyle(.plain)
             }
 
             if vm.models.isEmpty {
-                Text("No bundles found in ~/undertow-data yet.")
+                Text("No model bundles found in ~/undertow-data.")
                     .font(.system(size: 12.5))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(pal.textSecondary)
             } else {
                 VStack(spacing: 6) {
                     ForEach(vm.models) { m in
+                        let isCur = m.path == vm.activeModel?.path && vm.engineLoaded
                         HStack {
                             VStack(alignment: .leading, spacing: 2) {
-                                Text(m.name).font(.system(size: 13, weight: .semibold))
+                                Text(m.name)
+                                    .font(.system(size: 13, weight: .semibold))
+                                    .foregroundStyle(pal.textPrimary)
                                 Text("\(m.specLine) · \(m.numLayers)L · \(m.numExperts)E\(m.hasMtp ? " · MTP" : "")")
                                     .font(.system(size: 11).monospacedDigit())
-                                    .foregroundStyle(.secondary)
+                                    .foregroundStyle(pal.textSecondary)
                             }
                             Spacer()
-                            Button(m.path == vm.activeModel?.path && vm.engineLoaded ? "Active" : "Load") {
+                            MacActionButton(title: isCur ? "Active" : "Load", prominent: !isCur, disabled: isCur) {
                                 vm.selectModel(m)
                                 vm.showAddModelSheet = false
                             }
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
-                            .disabled(m.path == vm.activeModel?.path && vm.engineLoaded)
+                            .frame(width: 68)
                         }
                         .padding(10)
-                        .background(RoundedRectangle(cornerRadius: 10).fill(Color.primary.opacity(0.045)))
+                        .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(pal.subtle))
                     }
                 }
             }
 
             HStack(spacing: 8) {
-                Button("Add Bundle Folder...") {
+                MacActionButton(title: "Add Bundle Folder...", prominent: true) {
                     let panel = NSOpenPanel()
                     panel.canChooseFiles = false
                     panel.canChooseDirectories = true
@@ -802,19 +816,20 @@ struct ContentView: View {
                         vm.addModelFolder(url)
                     }
                 }
-                .buttonStyle(.borderedProminent)
+                .frame(width: 158)
 
-                Button("Rescan ~/undertow-data") {
+                MacActionButton(title: "Rescan ~/undertow-data") {
                     vm.models = PersistenceStore.discoverModels(extraPaths: vm.extraModelPaths)
                     vm.showToast("Found \(vm.models.count) model(s)")
                 }
-                .buttonStyle(.bordered)
+                .frame(width: 164)
 
                 Spacer()
             }
         }
         .padding(20)
-        .frame(width: 450)
+        .frame(width: 460)
+        .background(pal.elevated)
     }
 }
 

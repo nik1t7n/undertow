@@ -2,11 +2,16 @@ import SwiftUI
 
 struct InspectorView: View {
     @ObservedObject var vm: UndertowViewModel
+    @Environment(\.colorScheme) private var colorScheme
+    @EnvironmentObject private var tooltips: TooltipController
     @State private var newMemoryText = ""
+    @State private var hoveredMemId: UUID? = nil
+
+    private var pal: AppPalette { AppPalette(isDark: colorScheme == .dark) }
 
     var body: some View {
         VStack(spacing: 0) {
-            // Inspector Header with Segmented Tabs
+            // Inspector Header (52pt height, aligned with main topbar and sidebar)
             HStack(spacing: 8) {
                 Picker("", selection: $vm.inspectorTab) {
                     ForEach(InspectorTab.allCases, id: \.self) { tab in
@@ -15,24 +20,21 @@ struct InspectorView: View {
                 }
                 .pickerStyle(.segmented)
                 .labelsHidden()
+                .onChange(of: vm.inspectorTab) { _, _ in
+                    tooltips.dismissAll()
+                }
 
-                Button {
+                MacIconButton(systemName: "xmark", size: 26, iconSize: 11, tooltip: "Close Inspector (⌘I)") {
+                    tooltips.dismissAll()
                     withAnimation(.spring(response: 0.30, dampingFraction: 0.90)) {
                         vm.inspectorOpen = false
                     }
-                } label: {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 24, height: 24)
-                        .background(Circle().fill(Color.primary.opacity(0.06)))
                 }
-                .buttonStyle(PressScaleButtonStyle())
             }
             .padding(.horizontal, 14)
             .frame(height: 52)
 
-            Divider().opacity(0.45)
+            Rectangle().fill(pal.hairline).frame(height: 0.5)
 
             ScrollView {
                 VStack(spacing: 12) {
@@ -50,6 +52,9 @@ struct InspectorView: View {
         }
         .frame(width: 324)
         .background(VisualEffectView(material: .sidebar, blendingMode: .withinWindow))
+        .overlay(alignment: .leading) {
+            Rectangle().fill(pal.hairline).frame(width: 0.5)
+        }
     }
 
     // MARK: - LIVE TAB
@@ -62,31 +67,33 @@ struct InspectorView: View {
                     HStack(spacing: 5) {
                         Text("Decode")
                             .font(.system(size: 11.5, weight: .semibold))
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(pal.textSecondary)
                         InfoTip(
-                            title: "Decode (tok/s)",
-                            explanation: "Скорость генерации ответа в токенах в секунду (примерно 0.75 слова). Учитывает и GPU, и подгрузку экспертов с SSD, и проверку черновиков MTP."
+                            title: "Decode Speed (tok/s)",
+                            explanation: "End-to-end generation speed in tokens per second (roughly 0.75 words). Includes GPU compute, SSD expert streaming, and speculative draft checks."
                         )
                     }
                     Spacer()
                     if vm.tokPerStep > 0 {
                         Text(String(format: "%.2f tok/step", vm.tokPerStep))
                             .font(.system(size: 11.5, weight: .semibold).monospacedDigit())
-                            .foregroundStyle(.green)
+                            .foregroundStyle(pal.green)
                     }
                 }
 
                 HStack(alignment: .bottom) {
                     HStack(alignment: .firstTextBaseline, spacing: 4) {
                         Text(vm.decodeTokS > 0 ? String(format: "%.1f", vm.decodeTokS) : "-")
-                            .font(.system(size: 28, weight: .semibold).monospacedDigit())
+                            .font(.system(size: 27, weight: .semibold).monospacedDigit())
+                            .tracking(-0.6)
+                            .foregroundStyle(pal.textPrimary)
                         Text("tok/s")
                             .font(.system(size: 12, weight: .medium))
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(pal.textTertiary)
                     }
                     Spacer()
                     SparklineView(values: vm.sparkline)
-                        .frame(width: 112, height: 30)
+                        .frame(width: 116, height: 32)
                 }
             }
 
@@ -96,20 +103,21 @@ struct InspectorView: View {
                     HStack(spacing: 5) {
                         Text("Memory Governor")
                             .font(.system(size: 11.5, weight: .semibold))
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(pal.textSecondary)
                         InfoTip(
                             title: "Memory Governor",
-                            explanation: "Живой менеджер памяти: сам расширяет кэш экспертов в свободной RAM для скорости и мгновенно возвращает память macOS через MADV_FREE_REUSABLE, если другие приложения начинают вытесняться в сжатие или своп."
+                            explanation: "Automatically grows the expert cache into spare RAM for speed, and immediately yields pages back to macOS via MADV_FREE_REUSABLE when other apps start getting compressed or swapped."
                         )
                     }
                     Spacer()
-                    let statusText = vm.settings.governorEnabled ? (vm.activeSlots < vm.capSlots ? "Adaptive" : "Full") : "Fixed"
-                    Text(statusText)
+                    let isGov = vm.settings.governorEnabled
+                    let label = isGov ? (vm.activeSlots < vm.capSlots ? "Adaptive" : "Calm") : "Fixed"
+                    Text(label)
                         .font(.system(size: 10.5, weight: .semibold))
-                        .foregroundStyle(vm.settings.governorEnabled ? Color.green : Color.secondary)
+                        .foregroundStyle(isGov ? pal.green : pal.textSecondary)
                         .padding(.horizontal, 7)
                         .padding(.vertical, 2)
-                        .background(Capsule().fill((vm.settings.governorEnabled ? Color.green : Color.primary).opacity(0.12)))
+                        .background(Capsule().fill(isGov ? pal.greenSoft : pal.subtle))
                 }
 
                 GovernorBarView(
@@ -120,18 +128,18 @@ struct InspectorView: View {
                 )
 
                 HStack {
-                    HStack(spacing: 4) {
-                        Circle().fill(Color.accentColor).frame(width: 6, height: 6)
+                    HStack(spacing: 5) {
+                        Circle().fill(pal.accent).frame(width: 6.5, height: 6.5)
                         Text(String(format: "Res %.2f GiB", vm.residentGiB))
                     }
                     Spacer()
-                    HStack(spacing: 4) {
-                        Circle().fill(Color.green).frame(width: 6, height: 6)
-                        Text("\(vm.activeSlots)/\(vm.capSlots) slots")
+                    HStack(spacing: 5) {
+                        Circle().fill(pal.green).frame(width: 6.5, height: 6.5)
+                        Text("\(vm.activeSlots) / \(vm.capSlots) slots")
                     }
                 }
-                .font(.system(size: 11).monospacedDigit())
-                .foregroundStyle(.secondary)
+                .font(.system(size: 11.5).monospacedDigit())
+                .foregroundStyle(pal.textSecondary)
 
                 HStack {
                     Text(String(format: "Footprint %.2f GiB", vm.footprintGiB))
@@ -139,7 +147,7 @@ struct InspectorView: View {
                     Text("↑\(vm.govGrows)  ↓\(vm.govShrinks)")
                 }
                 .font(.system(size: 11).monospacedDigit())
-                .foregroundStyle(.tertiary)
+                .foregroundStyle(pal.textTertiary)
             }
 
             // Per-Token Latency Split Card
@@ -149,38 +157,37 @@ struct InspectorView: View {
                     HStack(spacing: 5) {
                         Text("Per-Token Split")
                             .font(.system(size: 11.5, weight: .semibold))
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(pal.textSecondary)
                         InfoTip(
-                            title: "Раскладка времени на токен",
-                            explanation: "Показывает, куда уходит время каждого токена: IO это чтение редких экспертов с SSD, GPU это матричные вычисления на чипе, MTP это быстрая голова спекулятивного предсказания."
+                            title: "Per-Token Latency Split",
+                            explanation: "Where each token's milliseconds go: IO is streaming uncached experts from NVMe SSD, GPU is matrix math on Apple Silicon, and MTP is drafting the next token."
                         )
                     }
                     Spacer()
                     Text(totalMs > 0 ? String(format: "%.1f ms", totalMs) : "-")
                         .font(.system(size: 11.5).monospacedDigit())
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(pal.textSecondary)
                 }
 
                 LatencySplitBarView(ioMs: vm.ioMsPerTok, gpuMs: vm.gpuMsPerTok, mtpMs: vm.mtpMsPerTok)
 
                 HStack {
                     HStack(spacing: 4) {
-                        Circle().fill(Color.orange).frame(width: 6, height: 6)
-                        Text(String(format: "IO %.1f", vm.ioMsPerTok))
+                        Circle().fill(pal.amber).frame(width: 6.5, height: 6.5)
+                        Text("IO ").foregroundStyle(pal.textSecondary) + Text(String(format: "%.1f", vm.ioMsPerTok)).fontWeight(.semibold).foregroundStyle(pal.textPrimary)
                     }
                     Spacer()
                     HStack(spacing: 4) {
-                        Circle().fill(Color.accentColor).frame(width: 6, height: 6)
-                        Text(String(format: "GPU %.1f", vm.gpuMsPerTok))
+                        Circle().fill(pal.accent).frame(width: 6.5, height: 6.5)
+                        Text("GPU ").foregroundStyle(pal.textSecondary) + Text(String(format: "%.1f", vm.gpuMsPerTok)).fontWeight(.semibold).foregroundStyle(pal.textPrimary)
                     }
                     Spacer()
                     HStack(spacing: 4) {
-                        Circle().fill(Color.purple).frame(width: 6, height: 6)
-                        Text(String(format: "MTP %.1f", vm.mtpMsPerTok))
+                        Circle().fill(pal.purple).frame(width: 6.5, height: 6.5)
+                        Text("MTP ").foregroundStyle(pal.textSecondary) + Text(String(format: "%.1f", vm.mtpMsPerTok)).fontWeight(.semibold).foregroundStyle(pal.textPrimary)
                     }
                 }
-                .font(.system(size: 11).monospacedDigit())
-                .foregroundStyle(.secondary)
+                .font(.system(size: 11.5).monospacedDigit())
             }
 
             // 2x2 Compact Metrics Grid
@@ -188,43 +195,48 @@ struct InspectorView: View {
                 miniStatCard(
                     label: "Cache Hit",
                     value: vm.cacheHitPct > 0 ? String(format: "%.1f%%", vm.cacheHitPct) : "-",
-                    tipTitle: "Cache Hit (Попадания в RAM)",
-                    tipBody: "Доля экспертов MoE, которые уже лежали в быстрой RAM и не потребовали чтения с SSD. Чем больше слотов кэша, тем выше этот процент."
+                    valueColor: pal.textPrimary,
+                    tipTitle: "Expert Cache Hit Rate",
+                    tipBody: "Share of needed MoE experts already resident in fast RAM, skipping NVMe SSD reads. Larger cache slots increase this rate."
                 )
                 miniStatCard(
                     label: "MTP Accept",
                     value: vm.mtpAcceptPct > 0 ? String(format: "%.1f%%", vm.mtpAcceptPct) : "-",
-                    tipTitle: "MTP Accept (Принятие черновиков)",
-                    tipBody: "Как часто основная модель соглашалась с предсказанием головы MTP. Высокий процент означает больше токенов за один проход GPU без потери качества."
+                    valueColor: pal.textPrimary,
+                    tipTitle: "Draft Acceptance Rate",
+                    tipBody: "How often the main model agreed with the fast MTP draft head. Higher acceptance emits more exact tokens per GPU pass."
                 )
                 miniStatCard(
                     label: "Autotuner",
                     value: "T=\(vm.mtpDraftsNow + 1) · K=\(vm.prefetchKNow)",
-                    tipTitle: "Autotuner (T и K)",
-                    tipBody: "Текущие рабочие параметры: T это сколько токенов проверяется за шаг, K это сколько экспертов следующего слоя подгружается с диска заранее. Автотюнер меняет их сам только при доказанном выигрыше >2 SE."
+                    valueColor: pal.textPrimary,
+                    tipTitle: "Online Autotuner (T and K)",
+                    tipBody: "Active batch size T (tokens checked per step) and lookahead prefetch depth K (next-layer experts preloaded from SSD). Updates only when a gain beats 2 standard errors."
                 )
                 miniStatCard(
                     label: "Policy · Thermal",
                     value: "\(vm.cacheIsLRU ? "LRU" : "LFU") · \(vm.thermalLabel)",
-                    tipTitle: "Политика кэша и нагрев",
-                    tipBody: "LFU хранит самых частых экспертов (лучше при тесной памяти), LRU хранит самых свежих (быстрее при большом кэше). Движок переключает их сам по размеру рабочего набора. Справа тепловой статус Mac."
+                    valueColor: vm.thermalState == 0 ? pal.green : pal.amber,
+                    tipTitle: "Cache Policy and Thermal State",
+                    tipBody: "LFU keeps the most frequent experts when RAM is tighter than one step's working set; LRU keeps the most recent when the cache is large. Thermal shows macOS sensor state."
                 )
             }
 
+            // Context Footer
             HStack {
                 HStack(spacing: 5) {
                     Text("Context")
                         .font(.system(size: 11.5, weight: .semibold))
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(pal.textSecondary)
                     InfoTip(
-                        title: "Контекст диалога",
-                        explanation: "Сколько токенов текущего чата сейчас лежит в KV-кэше и рекуррентном состоянии GDN. Повторные вопросы в том же чате продолжаются мгновенно без пересчёта истории."
+                        title: "Active KV Context",
+                        explanation: "Tokens currently held in attention KV cache and recurrent GDN state for this conversation. Follow-up messages continue immediately without re-processing earlier turns."
                     )
                 }
                 Spacer()
                 Text("\(vm.contextUsed) / \(vm.contextLimit) tok")
                     .font(.system(size: 11.5).monospacedDigit())
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(pal.textSecondary)
             }
             .padding(.horizontal, 4)
         }
@@ -236,9 +248,9 @@ struct InspectorView: View {
         VStack(spacing: 12) {
             if vm.needsReload {
                 HStack(spacing: 8) {
-                    Text("Reload required")
+                    Text("Engine reload needed")
                         .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(.orange)
+                        .foregroundStyle(pal.amber)
                     Spacer()
                     Button("Apply") {
                         vm.loadActiveModel()
@@ -247,7 +259,7 @@ struct InspectorView: View {
                     .controlSize(.small)
                 }
                 .padding(10)
-                .background(RoundedRectangle(cornerRadius: 10).fill(Color.orange.opacity(0.12)))
+                .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(pal.amberSoft))
             }
 
             // Autotuner & Speculative Decoding
@@ -256,9 +268,10 @@ struct InspectorView: View {
                     HStack(spacing: 5) {
                         Text("Autotuner (2·SE)")
                             .font(.system(size: 13, weight: .medium))
+                            .foregroundStyle(pal.textPrimary)
                         InfoTip(
-                            title: "Онлайн-автотюнер (2·SE)",
-                            explanation: "Сам подбирает оптимальные длину черновика (T) и глубину упреждения (K) по живой скорости на твоём тексте и железе. Выключи, чтобы крутить параметры вручную."
+                            title: "Online Autotuner (2·SE)",
+                            explanation: "Continuously measures live ms/token and picks the fastest draft count (T) and SSD prefetch depth (K) for your current text and hardware. Turn off to tune manually."
                         )
                     }
                     Spacer()
@@ -272,16 +285,16 @@ struct InspectorView: View {
                 }
 
                 if !vm.settings.autoTune {
-                    Divider().opacity(0.4)
+                    Rectangle().fill(pal.hairline).frame(height: 0.5)
 
                     HStack {
                         HStack(spacing: 5) {
                             Text("Drafts")
                                 .font(.system(size: 12, weight: .medium))
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(pal.textSecondary)
                             InfoTip(
-                                title: "Глубина черновика MTP",
-                                explanation: "Сколько черновых токенов проверять за один проход (1..3). 1 черновик (T=2) экономит чтения с SSD, 2-3 могут ускорить предсказуемый код."
+                                title: "Manual MTP Drafts",
+                                explanation: "How many speculative tokens to verify per pass (1 to 3). 1 draft (T=2) minimizes SSD reads; 2 or 3 can speed up predictable code when RAM cache is large."
                             )
                         }
                         Spacer()
@@ -295,24 +308,27 @@ struct InspectorView: View {
                         }
                         .pickerStyle(.segmented)
                         .labelsHidden()
-                        .frame(width: 110)
+                        .frame(width: 112)
                     }
 
-                    VStack(alignment: .leading, spacing: 4) {
+                    VStack(alignment: .leading, spacing: 5) {
                         HStack {
                             HStack(spacing: 5) {
                                 Text("Prefetch K")
                                     .font(.system(size: 12, weight: .medium))
-                                    .foregroundStyle(.secondary)
+                                    .foregroundStyle(pal.textSecondary)
                                 InfoTip(
-                                    title: "Глубина упреждения (Prefetch K)",
-                                    explanation: "Сколько вероятных экспертов следующего слоя подгружать с SSD заранее, пока GPU считает текущий слой. 0 отключает упреждение, обычно оптимум 6-9."
+                                    title: "Cross-Layer Prefetch K",
+                                    explanation: "How many predicted experts for layer L+1 to preload from NVMe while GPU computes layer L. 0 disables lookahead; 6 to 9 is typical on Apple Silicon."
                                 )
                             }
                             Spacer()
                             Text("\(vm.settings.manualPrefetchK)")
                                 .font(.system(size: 11.5, weight: .semibold).monospacedDigit())
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(pal.textSecondary)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 1.5)
+                                .background(Capsule().fill(pal.subtle))
                         }
                         Slider(
                             value: Binding(
@@ -325,15 +341,16 @@ struct InspectorView: View {
                     }
                 }
 
-                Divider().opacity(0.4)
+                Rectangle().fill(pal.hairline).frame(height: 0.5)
 
                 HStack {
                     HStack(spacing: 5) {
                         Text("MTP Speculative")
                             .font(.system(size: 13, weight: .medium))
+                            .foregroundStyle(pal.textPrimary)
                         InfoTip(
-                            title: "Спекулятивная голова MTP",
-                            explanation: "Встроенная быстрая голова предсказания следующего токена. Позволяет проверять сразу несколько токенов за одно чтение весов без потери точности ответа."
+                            title: "Multi-Token Prediction (MTP)",
+                            explanation: "Uses the model's built-in fast draft head to verify multiple tokens in one forward pass, speeding up decode with identical greedy output."
                         )
                     }
                     Spacer()
@@ -353,9 +370,10 @@ struct InspectorView: View {
                     HStack(spacing: 5) {
                         Text("Memory Governor")
                             .font(.system(size: 13, weight: .medium))
+                            .foregroundStyle(pal.textPrimary)
                         InfoTip(
-                            title: "Губернатор памяти",
-                            explanation: "Автоматически подстраивает размер кэша экспертов под свободную RAM MacBook и не даёт другим приложениям тормозить из-за свопа. Выключи, чтобы зафиксировать слоты вручную."
+                            title: "Live Memory Governor",
+                            explanation: "Dynamically adjusts expert cache slots to fit spare RAM without pushing other apps into swap. Turn off to hold a fixed number of slots."
                         )
                     }
                     Spacer()
@@ -368,23 +386,26 @@ struct InspectorView: View {
                     .controlSize(.small)
                 }
 
-                Divider().opacity(0.4)
+                Rectangle().fill(pal.hairline).frame(height: 0.5)
 
-                VStack(alignment: .leading, spacing: 4) {
+                VStack(alignment: .leading, spacing: 5) {
                     HStack {
                         HStack(spacing: 5) {
                             Text(vm.settings.governorEnabled ? "Cache Ceiling" : "Fixed Slots")
                                 .font(.system(size: 12, weight: .medium))
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(pal.textSecondary)
                             InfoTip(
-                                title: "Потолок слотов кэша",
-                                explanation: "Максимум слотов экспертов в RAM (1 слот ~1.7 МБ). 1024 слота ~1.7 ГБ кэша, 2048 слотов ~3.4 ГБ кэша. Больше слотов = меньше обращений к SSD."
+                                title: "Expert Cache Slots",
+                                explanation: "Maximum expert cache capacity in RAM (about 1.7 MB per slot). 1024 slots use ~1.7 GiB; 2048 slots use ~3.4 GiB and reduce SSD reads."
                             )
                         }
                         Spacer()
                         Text("\(vm.settings.cacheCapSlots)")
                             .font(.system(size: 11.5, weight: .semibold).monospacedDigit())
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(pal.textSecondary)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 1.5)
+                            .background(Capsule().fill(pal.subtle))
                     }
                     Slider(
                         value: Binding(
@@ -403,9 +424,10 @@ struct InspectorView: View {
                     HStack(spacing: 5) {
                         Text("Context Limit")
                             .font(.system(size: 12.5, weight: .medium))
+                            .foregroundStyle(pal.textPrimary)
                         InfoTip(
-                            title: "Лимит контекста (токены)",
-                            explanation: "Максимальная длина одного диалога в памяти KV-кэша. Чем выше лимит, тем длиннее разговор без сброса, ценой небольшого роста RAM."
+                            title: "Context Window Limit",
+                            explanation: "Maximum conversation length in tokens allocated for the attention KV cache. Larger limits allow longer chats at a modest RAM cost."
                         )
                     }
                     Spacer()
@@ -422,16 +444,16 @@ struct InspectorView: View {
                     .frame(width: 126)
                 }
 
-                Divider().opacity(0.4)
+                Rectangle().fill(pal.hairline).frame(height: 0.5)
 
                 VStack(alignment: .leading, spacing: 6) {
                     HStack(spacing: 5) {
                         Text("System Prompt")
                             .font(.system(size: 12, weight: .medium))
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(pal.textSecondary)
                         InfoTip(
-                            title: "Системная инструкция",
-                            explanation: "Постоянное правило для модели (стиль ответа, язык, роль), которое добавляется в начало каждого нового чата вместе с включённой памятью."
+                            title: "System Prompt",
+                            explanation: "Standing instructions for tone, language, or role injected at the start of every new conversation alongside active Memory facts."
                         )
                     }
                     TextEditor(text: Binding(
@@ -439,38 +461,23 @@ struct InspectorView: View {
                         set: { vm.settings.systemPrompt = $0; vm.saveSettings() }
                     ))
                     .font(.system(size: 12))
+                    .foregroundStyle(pal.textPrimary)
                     .frame(height: 64)
                     .scrollContentBackground(.hidden)
                     .padding(6)
-                    .background(RoundedRectangle(cornerRadius: 8).fill(Color.primary.opacity(0.04)))
-                    .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.primary.opacity(0.08), lineWidth: 0.6))
+                    .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(pal.subtle))
+                    .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).stroke(pal.hairline, lineWidth: 0.6))
                 }
             }
 
             // Actions
             HStack(spacing: 8) {
-                Button {
+                MacActionButton(title: "Copy Stats") {
                     vm.copyTelemetryReport()
-                } label: {
-                    Text("Copy Stats")
-                        .font(.system(size: 12, weight: .medium))
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 7)
-                        .background(RoundedRectangle(cornerRadius: 8).fill(Color.primary.opacity(0.06)))
                 }
-                .buttonStyle(PressScaleButtonStyle())
-
-                Button {
+                MacActionButton(title: vm.engineLoaded ? "Unload" : "Load", prominent: !vm.engineLoaded) {
                     if vm.engineLoaded { vm.unloadModel() } else { vm.loadActiveModel() }
-                } label: {
-                    Text(vm.engineLoaded ? "Unload" : "Load")
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(vm.engineLoaded ? Color.primary : Color.accentColor)
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 7)
-                        .background(RoundedRectangle(cornerRadius: 8).fill(Color.primary.opacity(0.06)))
                 }
-                .buttonStyle(PressScaleButtonStyle())
             }
         }
     }
@@ -484,9 +491,10 @@ struct InspectorView: View {
                     HStack(spacing: 5) {
                         Text("Persistent Memory")
                             .font(.system(size: 13, weight: .medium))
+                            .foregroundStyle(pal.textPrimary)
                         InfoTip(
-                            title: "Базовая память",
-                            explanation: "Короткие факты о тебе и твоих предпочтениях. Все активные факты автоматически подмешиваются в системный контекст новых чатов, чтобы не повторять одно и то же."
+                            title: "Persistent Memory",
+                            explanation: "Short facts about you and your preferences stored locally. Enabled facts are automatically included in new chats so you do not have to repeat context."
                         )
                     }
                     Spacer()
@@ -504,46 +512,51 @@ struct InspectorView: View {
                 TextField("Add memory fact...", text: $newMemoryText)
                     .textFieldStyle(.plain)
                     .font(.system(size: 12.5))
+                    .foregroundStyle(pal.textPrimary)
                     .padding(.horizontal, 10)
-                    .padding(.vertical, 7)
-                    .background(RoundedRectangle(cornerRadius: 8).fill(Color.primary.opacity(0.05)))
-                    .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.primary.opacity(0.09), lineWidth: 0.6))
+                    .frame(height: 30)
+                    .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(pal.elevated))
+                    .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).stroke(pal.hairline, lineWidth: 0.7))
                     .onSubmit {
                         vm.addMemory(newMemoryText)
                         newMemoryText = ""
                     }
 
-                Button("Add") {
+                MacActionButton(
+                    title: "Add",
+                    prominent: true,
+                    disabled: newMemoryText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                ) {
                     vm.addMemory(newMemoryText)
                     newMemoryText = ""
                 }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.small)
-                .disabled(newMemoryText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                .frame(width: 56)
             }
 
             if vm.memories.isEmpty {
                 Text("No saved facts yet")
                     .font(.system(size: 12))
-                    .foregroundStyle(.tertiary)
+                    .foregroundStyle(pal.textTertiary)
                     .padding(.top, 18)
             } else {
                 VStack(spacing: 7) {
                     ForEach(vm.memories) { fact in
+                        let isHov = hoveredMemId == fact.id
                         HStack(alignment: .top, spacing: 8) {
                             Button {
                                 vm.toggleMemory(fact.id)
                             } label: {
                                 Image(systemName: fact.enabled ? "checkmark.circle.fill" : "circle")
                                     .font(.system(size: 13))
-                                    .foregroundStyle(fact.enabled ? Color.accentColor : Color.secondary)
+                                    .foregroundStyle(fact.enabled ? pal.accent : pal.textTertiary)
                             }
                             .buttonStyle(.plain)
                             .padding(.top, 1)
 
                             Text(fact.text)
                                 .font(.system(size: 12.5))
-                                .foregroundStyle(fact.enabled ? .primary : .tertiary)
+                                .foregroundStyle(fact.enabled ? pal.textPrimary : pal.textTertiary)
+                                .lineSpacing(2)
                                 .frame(maxWidth: .infinity, alignment: .leading)
 
                             Button {
@@ -551,13 +564,16 @@ struct InspectorView: View {
                             } label: {
                                 Image(systemName: "xmark")
                                     .font(.system(size: 10, weight: .semibold))
-                                    .foregroundStyle(.tertiary)
+                                    .foregroundStyle(isHov ? pal.textSecondary : pal.textTertiary)
                             }
                             .buttonStyle(.plain)
+                            .opacity(isHov ? 1.0 : 0.45)
                             .padding(.top, 2)
                         }
                         .padding(9)
-                        .background(RoundedRectangle(cornerRadius: 9).fill(Color.primary.opacity(0.045)))
+                        .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(isHov ? pal.subtleHover : pal.subtle))
+                        .onHover { hoveredMemId = $0 ? fact.id : (hoveredMemId == fact.id ? nil : hoveredMemId) }
+                        .animation(.easeOut(duration: 0.11), value: isHov)
                     }
                 }
             }
@@ -572,27 +588,30 @@ struct InspectorView: View {
         }
         .padding(12)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(RoundedRectangle(cornerRadius: 12).fill(Color(nsColor: .controlBackgroundColor).opacity(0.75)))
-        .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.primary.opacity(0.08), lineWidth: 0.6))
+        .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(pal.elevated))
+        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(pal.hairline, lineWidth: 0.6))
+        .shadow(color: pal.cardShadow, radius: 6, y: 2)
     }
 
-    private func miniStatCard(label: String, value: String, tipTitle: String, tipBody: String) -> some View {
+    private func miniStatCard(label: String, value: String, valueColor: Color, tipTitle: String, tipBody: String) -> some View {
         VStack(alignment: .leading, spacing: 5) {
             HStack(spacing: 4) {
                 Text(label)
                     .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(pal.textSecondary)
                     .lineLimit(1)
                 InfoTip(title: tipTitle, explanation: tipBody)
             }
             Text(value)
                 .font(.system(size: 14.5, weight: .semibold).monospacedDigit())
+                .foregroundStyle(valueColor)
                 .lineLimit(1)
-                .minimumScaleFactor(0.85)
+                .minimumScaleFactor(0.82)
         }
         .padding(10)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(RoundedRectangle(cornerRadius: 10).fill(Color(nsColor: .controlBackgroundColor).opacity(0.75)))
-        .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.primary.opacity(0.08), lineWidth: 0.6))
+        .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(pal.elevated))
+        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(pal.hairline, lineWidth: 0.6))
+        .shadow(color: pal.cardShadow, radius: 4, y: 1)
     }
 }

@@ -67,6 +67,7 @@ int main(int argc, char** argv) {
     bool ok = eng.generate(p, [](const std::string& piece, int, int) {
         fwrite(piece.data(), 1, piece.size(), stdout);
         fflush(stdout);
+        return true;
     });
     return ok ? 0 : 1;
 }

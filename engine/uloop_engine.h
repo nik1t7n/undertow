@@ -5,9 +5,15 @@
 #include <string>
 #include <vector>
 
+struct UloopTurn {
+    std::string role;                // "user" or "assistant"
+    std::string content;
+};
+
 struct UloopGenParams {
-    std::string prompt;
+    std::string prompt;              // the new user message
     std::string system_prompt;
+    std::vector<UloopTurn> history;  // earlier turns of the conversation, oldest first
     int max_tokens = 256;
     int max_seq = 4096;
     int override_loops = 0;          // 0 = use manifest default (2 for Nanbeige, 4 for Ouro)
@@ -27,6 +33,7 @@ struct UloopGenParams {
 
 struct UloopGenStats {
     int prompt_tokens = 0;
+    int reused_tokens = 0;           // prompt tokens whose KV was kept from the previous call
     int generated_tokens = 0;
     double prefill_sec = 0.0;
     double decode_sec = 0.0;
@@ -50,9 +57,17 @@ public:
                      const std::string& metal_shader_path,
                      int max_seq = 4096);
 
+    // on_token returns false to stop. The KV cache of the conversation stays in the engine: a later call whose
+    // prompt starts with the same tokens (the next turn of the same chat) prefills only the new part.
     bool generate(const UloopGenParams& params,
-                  std::function<void(const std::string& piece, int token_id, int loops_used)> on_token = nullptr,
+                  std::function<bool(const std::string& piece, int token_id, int loops_used)> on_token = nullptr,
                   UloopGenStats* stats_out = nullptr);
+
+    void reset();                      // forget the cached conversation
+    int context_tokens() const;        // positions with valid KV
+    int max_seq() const;
+    std::string model_type() const;
+    int count_tokens(const UloopGenParams& params) const;   // prompt tokens the params would render to
 
 private:
     struct Impl;

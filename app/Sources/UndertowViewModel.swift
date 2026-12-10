@@ -14,6 +14,67 @@ final class TokenizerBox: @unchecked Sendable {
     deinit { utow_tok_destroy(ptr) }
 }
 
+// Undertow-Loop engine: runs the whole decode loop itself and keeps the chat's KV cache between turns.
+final class LoopBox: @unchecked Sendable {
+    let ptr: OpaquePointer
+    // One generation at a time: after Stop the old call returns at its next token, a new send waits for it.
+    let busy = NSLock()
+    init() { self.ptr = utow_loop_create() }
+    deinit { utow_loop_destroy(ptr) }
+}
+
+// One loop generation: the engine calls back on its own thread for every token; the UI gets throttled snapshots.
+final class LoopRun: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stopped = false
+    var bytes: [UInt8] = []          // touched only on the generating thread
+    var tokens = 0
+    var firstTokenAt: CFAbsoluteTime = 0
+    var lastUI: CFAbsoluteTime = 0
+    let onProgress: @Sendable ([UInt8], Int, Double) -> Void
+
+    init(onProgress: @escaping @Sendable ([UInt8], Int, Double) -> Void) { self.onProgress = onProgress }
+
+    var isStopped: Bool { lock.lock(); defer { lock.unlock() }; return stopped }
+    func stop() { lock.lock(); stopped = true; lock.unlock() }
+
+    func received(_ piece: UnsafePointer<CChar>?, _ len: Int32) {
+        let now = CFAbsoluteTimeGetCurrent()
+        if tokens == 0 { firstTokenAt = now }
+        if let piece, len > 0 {
+            piece.withMemoryRebound(to: UInt8.self, capacity: Int(len)) {
+                bytes.append(contentsOf: UnsafeBufferPointer(start: $0, count: Int(len)))
+            }
+        }
+        tokens += 1
+        if tokens <= 4 || now - lastUI >= 0.045 {
+            lastUI = now
+            let tps = tokens > 1 ? Double(tokens - 1) / max(0.001, now - firstTokenAt) : 0
+            onProgress(bytes, tokens, tps)
+        }
+    }
+
+    // Splits raw model output into (answer, thinking). Reasoning sits before "</think>"; a model may open it itself.
+    static func split(_ raw: String, thinkingPrompted: Bool) -> (String, String) {
+        if let end = raw.range(of: "</think>") {
+            let th = String(raw[..<end.lowerBound]).replacingOccurrences(of: "<think>", with: "")
+            return (String(raw[end.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines),
+                    th.trimmingCharacters(in: .whitespacesAndNewlines))
+        }
+        if thinkingPrompted || raw.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("<think>") {
+            return ("", raw.replacingOccurrences(of: "<think>", with: "").trimmingCharacters(in: .whitespacesAndNewlines))
+        }
+        return (raw.trimmingCharacters(in: .whitespacesAndNewlines), "")
+    }
+}
+
+private let loopTokenCallback: UtowLoopTokenFn = { ctx, piece, len, _ in
+    guard let ctx else { return 0 }
+    let run = Unmanaged<LoopRun>.fromOpaque(ctx).takeUnretainedValue()
+    run.received(piece, len)
+    return run.isStopped ? 0 : 1
+}
+
 struct LoadedConfigSignature: Equatable {
     var modelPath: String
     var mtpEnabled: Bool
@@ -49,6 +110,9 @@ final class UndertowViewModel: ObservableObject {
     @Published var engineLoaded: Bool = false
     @Published var loadError: String? = nil
     @Published var loadedSig: LoadedConfigSignature? = nil
+    @Published var loadedKind: String = "moe"
+    @Published var prefillTokS: Double = 0.0
+    @Published var reusedTokens: Int = 0
 
     // Live telemetry
     @Published var decodeTokS: Double = 0.0
@@ -78,6 +142,10 @@ final class UndertowViewModel: ObservableObject {
 
     private var engineBox: EngineBox? = nil
     private var tokBox: TokenizerBox? = nil
+    private var loopBox: LoopBox? = nil
+    private var loopRun: LoopRun? = nil
+
+    var isLoopLoaded: Bool { engineLoaded && loopBox != nil }
     private var runTask: Task<Void, Never>? = nil
     private var pollTask: Task<Void, Never>? = nil
     private var activeEngineThreadId: UUID? = nil
@@ -99,6 +167,7 @@ final class UndertowViewModel: ObservableObject {
 
     var needsReload: Bool {
         guard engineLoaded, let sig = loadedSig, let cur = activeModel else { return false }
+        if cur.isLoop || loopBox != nil { return sig.modelPath != cur.path || sig.maxSeq != settings.maxSeq }
         return sig != LoadedConfigSignature(
             modelPath: cur.path,
             mtpEnabled: settings.mtpEnabled,
@@ -193,6 +262,10 @@ final class UndertowViewModel: ObservableObject {
 
     func refreshEngineState() {
         thermalState = Int(utow_thermal_state())
+        if let lb = loopBox {
+            if !isGenerating { contextUsed = Int(utow_loop_context_tokens(lb.ptr)) }
+            return
+        }
         guard let eb = engineBox, !isGenerating else { return }
         var st = UtowEngineState()
         utow_get_state(eb.ptr, &st)
@@ -217,7 +290,7 @@ final class UndertowViewModel: ObservableObject {
     }
 
     func applyLiveTuningKnobs() {
-        guard let eb = engineBox else { return }
+        guard let eb = engineBox, loopBox == nil else { return }
         let prefK: Int32 = settings.autoTune ? -1 : Int32(settings.manualPrefetchK)
         let tailSkipRank: Int32 = settings.turboTailSkip ? 6 : 8
         utow_set_prefetch_k(eb.ptr, prefK)
@@ -243,6 +316,10 @@ final class UndertowViewModel: ObservableObject {
         }
         guard !isLoadingModel else { return }
         stopGeneration()
+        if model.isLoop {
+            loadLoopModel(model)
+            return
+        }
 
         guard let metalPath = metalShaderPath() else {
             loadError = "Metal shader q4mob_kernels.metal not found"
@@ -264,6 +341,7 @@ final class UndertowViewModel: ObservableObject {
         // Release previous engine FIRST so RAM never doubles
         engineBox = nil
         tokBox = nil
+        loopBox = nil
         engineLoaded = false
         activeEngineThreadId = nil
 
@@ -315,6 +393,7 @@ final class UndertowViewModel: ObservableObject {
             await MainActor.run {
                 self.engineBox = eb
                 self.tokBox = tb
+                self.loadedKind = "moe"
                 self.loadedSig = targetSig
                 self.engineLoaded = true
                 self.isLoadingModel = false
@@ -324,10 +403,61 @@ final class UndertowViewModel: ObservableObject {
         }
     }
 
+    private func loopShaderPath() -> String? {
+        if let p = Bundle.main.path(forResource: "uloop_kernels", ofType: "metal") { return p }
+        let repoFallback = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Projects/undertow/engine/uloop_kernels.metal").path
+        return FileManager.default.fileExists(atPath: repoFallback) ? repoFallback : nil
+    }
+
+    private func loadLoopModel(_ model: LocalModel) {
+        guard let shader = loopShaderPath() else {
+            loadError = "Metal shader uloop_kernels.metal not found"
+            return
+        }
+        let sig = LoadedConfigSignature(modelPath: model.path, mtpEnabled: false,
+                                        governorEnabled: settings.governorEnabled,
+                                        cacheCapSlots: settings.cacheCapSlots, maxSeq: settings.maxSeq)
+        isLoadingModel = true
+        loadError = nil
+        engineBox = nil
+        tokBox = nil
+        loopBox = nil
+        engineLoaded = false
+        activeEngineThreadId = nil
+
+        Task.detached(priority: .userInitiated) {
+            let t0 = CFAbsoluteTimeGetCurrent()
+            let lb = LoopBox()
+            var errBuf = [CChar](repeating: 0, count: 512)
+            let ok = utow_loop_load(lb.ptr, sig.modelPath, shader, Int32(sig.maxSeq), &errBuf, Int32(errBuf.count))
+            let msg = String(decoding: errBuf.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }, as: UTF8.self)
+            let maxSeq = Int(utow_loop_max_seq(lb.ptr))
+            let dt = CFAbsoluteTimeGetCurrent() - t0
+            await MainActor.run {
+                self.isLoadingModel = false
+                guard ok != 0 else {
+                    self.loadError = "Engine load error: \(msg)"
+                    return
+                }
+                self.loopBox = lb
+                self.loadedKind = "loop"
+                self.loadedSig = sig
+                self.engineLoaded = true
+                self.residentGiB = model.residentGiB
+                self.footprintGiB = model.residentGiB
+                self.contextUsed = 0
+                self.contextLimit = maxSeq
+                self.showToast(String(format: "Loaded %@ in %.1fs", model.name, dt))
+            }
+        }
+    }
+
     func unloadModel() {
         stopGeneration()
         engineBox = nil
         tokBox = nil
+        loopBox = nil
         engineLoaded = false
         loadedSig = nil
         activeEngineThreadId = nil
@@ -347,7 +477,7 @@ final class UndertowViewModel: ObservableObject {
 
     func addModelFolder(_ url: URL) {
         guard let model = PersistenceStore.inspectBundle(at: url) else {
-            showToast("Folder must contain manifest.json + tiktoken.model")
+            showToast("Folder must contain manifest.json and a tokenizer")
             return
         }
         if !extraModelPaths.contains(model.path) {
@@ -463,6 +593,8 @@ final class UndertowViewModel: ObservableObject {
     // MARK: - Generation
 
     func stopGeneration() {
+        loopRun?.stop()
+        loopRun = nil
         runTask?.cancel()
         runTask = nil
         isGenerating = false
@@ -499,6 +631,10 @@ final class UndertowViewModel: ObservableObject {
         let raw = composerText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !raw.isEmpty || attachedSnippet != nil else { return }
         guard !isGenerating else { return }
+        if engineLoaded, let lb = loopBox {
+            sendLoopMessage(lb, raw: raw)
+            return
+        }
         guard engineLoaded, let eb = engineBox, let tb = tokBox else {
             showToast("Load a model first")
             return
@@ -763,6 +899,101 @@ final class UndertowViewModel: ObservableObject {
                 self.activeEngineThreadId = threadId
                 self.pendingFollowupTok = savedPending
                 self.isGenerating = false
+                self.saveThreads()
+            }
+        }
+    }
+
+    // Loop models: the engine renders the chat template from the turns and reuses the KV of the earlier turns.
+    private func sendLoopMessage(_ lb: LoopBox, raw: String) {
+        var fullUserText = raw
+        if let fname = attachedFileName, let snip = attachedSnippet {
+            let fileBlock = "Attached file (\(fname)):\n```\n\(snip)\n```"
+            fullUserText = raw.isEmpty ? fileBlock : "\(raw)\n\n\(fileBlock)"
+        }
+        composerText = ""
+        clearAttachment()
+
+        guard let tIdx = activeThreadIndex else { return }
+        if threads[tIdx].messages.isEmpty {
+            let titleBase = raw.isEmpty ? (attachedFileName ?? "New chat") : raw
+            threads[tIdx].title = String(titleBase.prefix(42))
+        }
+        let prior = threads[tIdx].messages.filter { $0.role == "user" || $0.role == "assistant" }
+        let assistantId = UUID()
+        threads[tIdx].messages.append(ChatMessage(role: "user", text: fullUserText))
+        threads[tIdx].messages.append(ChatMessage(id: assistantId, role: "assistant", text: ""))
+        threads[tIdx].updatedAt = Date()
+        saveThreads()
+
+        let threadId = threads[tIdx].id
+        let systemCtx = buildSystemContext()
+        let useThinking = settings.reasoningEnabled
+        let maxNew = settings.maxNewTokens
+        isGenerating = true
+        sparkline = []
+
+        let run = LoopRun { [weak self] bytes, tokens, tps in
+            let (ans, th) = LoopRun.split(String(decoding: bytes, as: UTF8.self), thinkingPrompted: useThinking)
+            Task { @MainActor in
+                guard let self else { return }
+                if tps > 0 {
+                    self.decodeTokS = tps
+                    self.sparkline.append(tps)
+                    if self.sparkline.count > 28 { self.sparkline.removeFirst() }
+                }
+                self.updateAssistantMessage(threadId: threadId, msgId: assistantId, text: ans, thinking: th, stats: nil)
+            }
+        }
+        loopRun = run
+
+        runTask = Task.detached(priority: .userInitiated) {
+            func dup(_ s: String) -> UnsafePointer<CChar>? { UnsafePointer(strdup(s)) }
+            let roles = prior.map { dup($0.role) }
+            let contents = prior.map { dup($0.text) }
+            defer { (roles + contents).forEach { free(UnsafeMutablePointer(mutating: $0)) } }
+            var st = UtowLoopStats()
+            var errBuf = [CChar](repeating: 0, count: 512)
+            var t0 = CFAbsoluteTimeGetCurrent()
+            let ok = lb.busy.withLock {
+                t0 = CFAbsoluteTimeGetCurrent()
+                return roles.withUnsafeBufferPointer { rp in
+                    contents.withUnsafeBufferPointer { cp in
+                        utow_loop_generate(lb.ptr, systemCtx, rp.baseAddress, cp.baseAddress, Int32(prior.count),
+                                           fullUserText, useThinking ? 1 : 0, Int32(maxNew), loopTokenCallback,
+                                           Unmanaged.passUnretained(run).toOpaque(), &st, &errBuf, Int32(errBuf.count))
+                    }
+                }
+            }
+            let elapsed = CFAbsoluteTimeGetCurrent() - t0
+            let err = String(decoding: errBuf.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }, as: UTF8.self)
+            let (ans, th) = LoopRun.split(String(decoding: run.bytes, as: UTF8.self), thinkingPrompted: useThinking)
+            let stats = MessageStats(tokPerSec: st.decode_tok_s, tokPerStep: max(1.0, st.tok_per_step),
+                                     elapsedSec: elapsed, tokens: Int(st.generated_tokens), ioMs: 0, gpuMs: 0, mtpMs: 0)
+            await MainActor.run {
+                if ok == 0 {
+                    self.updateAssistantMessage(threadId: threadId, msgId: assistantId, text: err, thinking: "", stats: nil)
+                    self.showToast("Generation failed")
+                } else {
+                    self.updateAssistantMessage(threadId: threadId, msgId: assistantId, text: ans, thinking: th, stats: stats)
+                    self.decodeTokS = st.decode_tok_s
+                    self.tokPerStep = st.tok_per_step
+                    self.mtpAcceptPct = st.accept_rate * 100
+                    self.prefillTokS = st.prefill_tok_s
+                    self.reusedTokens = Int(st.reused_tokens)
+                    self.contextUsed = Int(st.context_tokens)
+                    self.contextLimit = Int(st.max_seq)
+                    self.footprintGiB = st.peak_footprint_gib
+                    if let idx = self.threads.firstIndex(where: { $0.id == threadId }) {
+                        self.threads[idx].lastTokS = st.decode_tok_s
+                        self.threads[idx].updatedAt = Date()
+                    }
+                }
+                // A stopped run finishing late must not end the run that replaced it.
+                if self.loopRun === run || self.loopRun == nil {
+                    self.loopRun = nil
+                    self.isGenerating = false
+                }
                 self.saveThreads()
             }
         }

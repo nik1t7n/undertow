@@ -102,6 +102,38 @@ struct InspectorView: View {
                 }
             }
 
+            if vm.isLoopLoaded {
+                LazyVGrid(columns: [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)], spacing: 8) {
+                    miniStatCard(
+                        label: "Tokens / Pass",
+                        value: vm.tokPerStep > 0 ? String(format: "%.2f", vm.tokPerStep) : "-",
+                        valueColor: pal.textPrimary,
+                        tipTitle: "Tokens per Weight Pass",
+                        tipBody: "The first loop drafts the next tokens and the remaining loops check them all in one pass, so one read of the weights can emit several tokens. The output is the same as plain decoding."
+                    )
+                    miniStatCard(
+                        label: "Draft Accept",
+                        value: vm.mtpAcceptPct > 0 ? String(format: "%.1f%%", vm.mtpAcceptPct) : "-",
+                        valueColor: pal.textPrimary,
+                        tipTitle: "Draft Acceptance",
+                        tipBody: "Share of drafted tokens the full model agreed with. The draft width is chosen from live measurements on this Mac."
+                    )
+                    miniStatCard(
+                        label: "Prefill",
+                        value: vm.prefillTokS > 0 ? String(format: "%.0f tok/s", vm.prefillTokS) : "-",
+                        valueColor: pal.textPrimary,
+                        tipTitle: "Prompt Reading Speed",
+                        tipBody: "Speed of reading the new part of the prompt. Earlier turns of the chat stay in the KV cache and are not read again."
+                    )
+                    miniStatCard(
+                        label: "Reused · Thermal",
+                        value: "\(vm.reusedTokens) · \(vm.thermalLabel)",
+                        valueColor: vm.thermalState == 0 ? pal.green : pal.amber,
+                        tipTitle: "Reused Context and Thermal State",
+                        tipBody: "Prompt tokens of the last turn taken from the cached conversation instead of being read again, and the macOS thermal state."
+                    )
+                }
+            } else {
             // Memory Governor Card
             inspectorCard {
                 HStack {
@@ -225,6 +257,8 @@ struct InspectorView: View {
                     tipTitle: "Cache Policy and Thermal State",
                     tipBody: "LFU keeps the most frequent experts when RAM is tighter than one step's working set; LRU keeps the most recent when the cache is large. Thermal shows macOS sensor state."
                 )
+            }
+
             }
 
             // Context Footer + 1-click Copy Telemetry

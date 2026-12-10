@@ -1196,7 +1196,7 @@ struct ContentView: View {
                                 Text(m.name)
                                     .font(.system(size: 13, weight: .semibold))
                                     .foregroundStyle(pal.textPrimary)
-                                Text("\(m.specLine) · \(m.numLayers)L · \(m.numExperts)E\(m.hasMtp ? " · MTP" : "")")
+                                Text(m.detailLine)
                                     .font(.system(size: 11).monospacedDigit())
                                     .foregroundStyle(pal.textSecondary)
                             }

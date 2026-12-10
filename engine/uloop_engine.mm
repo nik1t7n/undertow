@@ -408,6 +408,9 @@ static F32Ref parse_f32(NSDictionary* d) {
 struct UloopEngine::Impl {
     std::string bundle_dir;
     std::string model_type;
+    // Token ids whose KV is valid in every loop slot, from the previous generate() (D18: conversation reuse).
+    std::vector<int32_t> kv_ids;
+    uint32_t kv_loops = 0;
     id<MTLDevice> dev = nil;
     id<MTLCommandQueue> cmdQ = nil;
 
@@ -423,6 +426,8 @@ struct UloopEngine::Impl {
     // an M3 Ultra wants 32 everywhere, the M5 wants 8 on short contexts and 32 on long ones.
     static constexpr uint32_t kAttnLongCtx = 1024;
     id<MTLComputePipelineState> pso_attn_n[3] = {nil, nil, nil};
+    id<MTLComputePipelineState> pso_attn_rope_n[3] = {nil, nil, nil};   // small-T attention with RoPE + KV write (D18)
+    static constexpr uint32_t kAttnRopeMaxT = 16;
     uint8_t attn_pick[2] = {0, 0};
     void tune_attn() {
         if (!pso_attn_n[0] || !pso_attn_n[1] || !pso_attn_n[2]) return;
@@ -580,8 +585,7 @@ struct UloopEngine::Impl {
     bool exact_batch = false;   // true: batched GEMM bit-identical to T=1 (slower); false: simdgroup-matrix GEMM
     id<MTLComputePipelineState> pso_argmax = nil;
     id<MTLComputePipelineState> pso_rmsnorm = nil;
-    id<MTLComputePipelineState> pso_rmsnorm_add = nil;
-    id<MTLComputePipelineState> pso_add = nil;
+    id<MTLComputePipelineState> pso_add_norm = nil;
     id<MTLComputePipelineState> pso_silu_mul = nil;
     id<MTLComputePipelineState> pso_rope_kv = nil;
 
@@ -741,27 +745,23 @@ struct UloopEngine::Impl {
         [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     }
 
-    void encode_rmsnorm_add(id<MTLCommandBuffer> cb, id<MTLBuffer> h, id<MTLBuffer> x, const F32Ref& w, uint32_t T) {
+    // h += (w_post ? rmsnorm(projOut, w_post) : projOut); then optionally h = rmsnorm(h, w_final) and
+    // xNorm = rmsnorm(h, w_next), all in one stage (D18).
+    void encode_add_norm(id<MTLCommandBuffer> cb, const F32Ref* w_post, const F32Ref* w_final, const F32Ref* w_next, uint32_t T) {
         id<MTLComputeCommandEncoder> enc = E(cb);
-        [enc setComputePipelineState:pso_rmsnorm_add];
-        [enc setBuffer:h offset:0 atIndex:0];
-        [enc setBuffer:x offset:0 atIndex:1];
-        [enc setBuffer:wBuf offset:w.off atIndex:2];
-        [enc setBytes:&hidden_size length:4 atIndex:3];
-        [enc setBytes:&rms_eps length:4 atIndex:4];
+        const uint32_t flags = (w_post ? 1u : 0u) | (w_final ? 2u : 0u) | (w_next ? 4u : 0u);
+        [enc setComputePipelineState:pso_add_norm];
+        [enc setBuffer:hBuf offset:0 atIndex:0];
+        [enc setBuffer:projOut offset:0 atIndex:1];
+        [enc setBuffer:wBuf offset:(w_post ? w_post->off : 0) atIndex:2];
+        [enc setBuffer:wBuf offset:(w_final ? w_final->off : 0) atIndex:3];
+        [enc setBuffer:wBuf offset:(w_next ? w_next->off : 0) atIndex:4];
+        [enc setBuffer:xNorm offset:0 atIndex:5];
+        [enc setBytes:&hidden_size length:4 atIndex:6];
+        [enc setBytes:&rms_eps length:4 atIndex:7];
+        [enc setBytes:&flags length:4 atIndex:8];
         B(enc);
         [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-    }
-
-    void encode_add_inplace(id<MTLCommandBuffer> cb, id<MTLBuffer> a, id<MTLBuffer> b, uint32_t N) {
-        uint32_t N4 = (N + 3u) >> 2;
-        id<MTLComputeCommandEncoder> enc = E(cb);
-        [enc setComputePipelineState:pso_add];
-        [enc setBuffer:a offset:0 atIndex:0];
-        [enc setBuffer:b offset:0 atIndex:1];
-        [enc setBytes:&N length:4 atIndex:2];
-        B(enc);
-        [enc dispatchThreads:MTLSizeMake(N4, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     }
 
     // Encode one full loop pass (all num_layers layers + loop final norm if enabled)
@@ -770,8 +770,8 @@ struct UloopEngine::Impl {
             const auto& lay = layers[l];
             uint32_t kv_slot = loop_idx * num_layers + l;
 
-            // 1. Attention block
-            encode_rmsnorm(cb, hBuf, lay.input_ln, xNorm, T);
+            // 1. Attention block (xNorm of layers > 0 comes from the previous layer's add_norm)
+            if (l == 0) encode_rmsnorm(cb, hBuf, lay.input_ln, xNorm, T);
             if (T == 1u && pso_qkv_t1 && fuse_t1 && lay.k_proj.out_dim == lay.v_proj.out_dim) {
                 encode_qkv_t1(cb, lay);
             } else {
@@ -779,6 +779,28 @@ struct UloopEngine::Impl {
                 skip_barrier = true; encode_q4_linear(cb, xNorm, lay.k_proj, kBuf, T);
                 skip_barrier = true; encode_q4_linear(cb, xNorm, lay.v_proj, vBuf, T);
             }
+            const uint32_t ab = (pos0 + T > kAttnLongCtx) ? 1u : 0u;
+            if (T <= kAttnRopeMaxT) {
+                // RoPE, KV write and attention in one stage (D18)
+                id<MTLComputeCommandEncoder> enc = E(cb);
+                [enc setComputePipelineState:pso_attn_rope_n[attn_pick[ab]]];
+                [enc setBuffer:qBuf offset:0 atIndex:0];
+                [enc setBuffer:kBuf offset:0 atIndex:1];
+                [enc setBuffer:vBuf offset:0 atIndex:2];
+                [enc setBuffer:kCache offset:0 atIndex:3];
+                [enc setBuffer:vCache offset:0 atIndex:4];
+                [enc setBuffer:attnOut offset:0 atIndex:5];
+                [enc setBytes:&T length:4 atIndex:6];
+                [enc setBytes:&pos0 length:4 atIndex:7];
+                [enc setBytes:&num_heads length:4 atIndex:8];
+                [enc setBytes:&num_kv_heads length:4 atIndex:9];
+                [enc setBytes:&kv_slot length:4 atIndex:10];
+                [enc setBytes:&max_seq length:4 atIndex:11];
+                [enc setBytes:&log_rope_theta length:4 atIndex:12];
+                B(enc);
+                [enc dispatchThreadgroups:MTLSizeMake(T, num_heads, 1)
+                    threadsPerThreadgroup:MTLSizeMake(32u * (8u << attn_pick[ab]), 1, 1)];
+            } else {
             {
                 id<MTLComputeCommandEncoder> enc = E(cb);
                 [enc setComputePipelineState:pso_rope_kv];
@@ -801,7 +823,6 @@ struct UloopEngine::Impl {
             }
             {
                 id<MTLComputeCommandEncoder> enc = E(cb);
-                const uint32_t ab = (pos0 + T > kAttnLongCtx) ? 1u : 0u;
                 [enc setComputePipelineState:pso_attn_n[attn_pick[ab]]];
                 [enc setBuffer:qBuf offset:0 atIndex:0];
                 [enc setBuffer:kCache offset:0 atIndex:1];
@@ -817,15 +838,11 @@ struct UloopEngine::Impl {
                 [enc dispatchThreadgroups:MTLSizeMake(T, num_heads, 1)
                                                              threadsPerThreadgroup:MTLSizeMake(32u * (8u << attn_pick[ab]), 1, 1)];
             }
-            encode_q4_linear(cb, attnOut, lay.o_proj, projOut, T);
-            if (sandwich_norm) {
-                encode_rmsnorm_add(cb, hBuf, projOut, lay.input_ln_2, T);
-            } else {
-                encode_add_inplace(cb, hBuf, projOut, T * hidden_size);
             }
+            encode_q4_linear(cb, attnOut, lay.o_proj, projOut, T);
+            encode_add_norm(cb, sandwich_norm ? &lay.input_ln_2 : nullptr, nullptr, &lay.post_attn_ln, T);
 
             // 2. SwiGLU MLP block
-            encode_rmsnorm(cb, hBuf, lay.post_attn_ln, xNorm, T);
             if (T == 1u && pso_gateup_t1 && fuse_t1) {
                 encode_gateup_silu_t1(cb, lay);
             } else {
@@ -844,16 +861,12 @@ struct UloopEngine::Impl {
                 }
             }
             encode_q4_linear(cb, gateBuf, lay.down_proj, projOut, T);
-            if (sandwich_norm) {
-                encode_rmsnorm_add(cb, hBuf, projOut, lay.post_attn_ln_2, T);
-            } else {
-                encode_add_inplace(cb, hBuf, projOut, T * hidden_size);
-            }
-        }
-
-        if (loop_final_norm) {
-            // Apply model.norm at end of every loop (matches both Nanbeige & Ouro!)
-            encode_rmsnorm(cb, hBuf, final_norm, hBuf, T);
+            // Residual add, then model.norm at the end of every loop (Nanbeige and Ouro), else the next layer's
+            // input norm.
+            const bool last = (l + 1u == num_layers);
+            encode_add_norm(cb, sandwich_norm ? &lay.post_attn_ln_2 : nullptr,
+                            (last && loop_final_norm) ? &final_norm : nullptr,
+                            last ? nullptr : &layers[l + 1u].input_ln, T);
         }
     }
 
@@ -924,12 +937,15 @@ struct UloopEngine::Impl {
         } else if (model_type == "ouro") {
             s += "<|im_start|>system\nYou are a helpful assistant.<|im_end|>\n";
         }
-        s += "<|im_start|>user\n" + p.prompt + "<|im_end|>\n<|im_start|>assistant\n";
-        if (p.enable_thinking) {
-            s += "<think>\n";
-        } else if (model_type == "nanbeige") {
-            s += "<think>\n\n</think>\n\n";
+        // Earlier assistant turns are rendered the way a no-thinking answer was generated, so the tokens of the
+        // previous turn match the KV cache and only the new message is prefilled.
+        const std::string empty_think = (model_type == "nanbeige") ? "<think>\n\n</think>\n\n" : "";
+        for (const auto& t : p.history) {
+            if (t.role == "assistant") s += "<|im_start|>assistant\n" + empty_think + t.content + "<|im_end|>\n";
+            else                       s += "<|im_start|>user\n" + t.content + "<|im_end|>\n";
         }
+        s += "<|im_start|>user\n" + p.prompt + "<|im_end|>\n<|im_start|>assistant\n";
+        s += p.enable_thinking ? std::string("<think>\n") : empty_think;
         return s;
     }
 };
@@ -977,13 +993,15 @@ bool UloopEngine::load_bundle(const std::string& bundle_dir,
         impl_->pso_copy        = mkPso(@"uloop_copy_f32");
         impl_->pso_argmax      = mkPso(@"uloop_argmax_f32");
         impl_->pso_rmsnorm     = mkPso(@"uloop_rmsnorm_f32");
-        impl_->pso_rmsnorm_add = mkPso(@"uloop_rmsnorm_add_f32");
-        impl_->pso_add         = mkPso(@"uloop_add_inplace_f32");
+        impl_->pso_add_norm    = mkPso(@"uloop_add_norm_f32");
         impl_->pso_silu_mul    = mkPso(@"uloop_silu_mul_f32");
         impl_->pso_rope_kv     = mkPso(@"uloop_rope_kv_write");
         impl_->pso_attn_n[0]   = mkPso(@"uloop_gqa_attn_d128_s8");
         impl_->pso_attn_n[1]   = mkPso(@"uloop_gqa_attn_d128_s16");
         impl_->pso_attn_n[2]   = mkPso(@"uloop_gqa_attn_d128_s32");
+        impl_->pso_attn_rope_n[0] = mkPso(@"uloop_gqa_attn_rope_d128_s8");
+        impl_->pso_attn_rope_n[1] = mkPso(@"uloop_gqa_attn_rope_d128_s16");
+        impl_->pso_attn_rope_n[2] = mkPso(@"uloop_gqa_attn_rope_d128_s32");
 
         NSData* mdata = [NSData dataWithContentsOfFile:@((bundle_dir + "/manifest.json").c_str())];
         if (!mdata) { fprintf(stderr, "Missing manifest.json\n"); return false; }
@@ -1130,8 +1148,16 @@ bool UloopEngine::load_bundle(const std::string& bundle_dir,
     }
 }
 
+void UloopEngine::reset() { impl_->kv_ids.clear(); }
+int UloopEngine::context_tokens() const { return (int)impl_->kv_ids.size(); }
+int UloopEngine::max_seq() const { return (int)impl_->max_seq; }
+std::string UloopEngine::model_type() const { return impl_->model_type; }
+int UloopEngine::count_tokens(const UloopGenParams& params) const {
+    return (int)impl_->tokenizer.encode(impl_->format_chat(params)).size();
+}
+
 bool UloopEngine::generate(const UloopGenParams& params,
-                           std::function<void(const std::string&, int, int)> on_token,
+                           std::function<bool(const std::string&, int, int)> on_token,
                            UloopGenStats* stats_out) {
     @autoreleasepool {
         uint64_t sw0 = get_swapouts();
@@ -1162,9 +1188,20 @@ bool UloopEngine::generate(const UloopGenParams& params,
             fflush(stdout);
         }
 
+        // Reuse the KV of the previous call for the common token prefix (same chat, next turn). At least the last
+        // prompt token is always run, it gives the first logits. Early exit leaves later loop slots unwritten, so
+        // no reuse after it.
+        uint32_t reuse = 0;
+        if (impl_->kv_loops == run_loops && exit_thr >= 0.999f) {
+            const size_t lim = std::min(impl_->kv_ids.size(), ids.size() - 1);
+            while (reuse < lim && impl_->kv_ids[reuse] == ids[reuse]) ++reuse;
+        }
+        impl_->kv_ids.clear();
+        st.reused_tokens = (int)reuse;
+
         // Phase 1: Batched prefill in chunks of up to 8 tokens!
         double tPre0 = now_sec();
-        uint32_t pos = 0;
+        uint32_t pos = reuse;
         const uint32_t n_prompt = (uint32_t)ids.size();
         while (pos < n_prompt) {
             @autoreleasepool {
@@ -1195,7 +1232,7 @@ bool UloopEngine::generate(const UloopGenParams& params,
             }
         }
         st.prefill_sec = now_sec() - tPre0;
-        st.prefill_tok_s = (st.prefill_sec > 0) ? (double)n_prompt / st.prefill_sec : 0.0;
+        st.prefill_tok_s = (st.prefill_sec > 0) ? (double)(n_prompt - reuse) / st.prefill_sec : 0.0;
         peak_fp = std::max(peak_fp, get_footprint_gib());
 
         // Phase 2: Autoregressive looped decode (Baseline T=1, or Stage 2 Self-Speculative Loop + BurstEdit!)
@@ -1211,6 +1248,10 @@ bool UloopEngine::generate(const UloopGenParams& params,
         // Context history for BurstEdit n-gram drafting (prompt + emitted tokens)
         std::vector<int32_t> history = ids;
         history.reserve(ids.size() + (size_t)params.max_tokens + 16);
+        bool cancelled = false;
+        auto emit = [&](const std::string& piece, int32_t tok) {
+            if (on_token && !on_token(piece, tok, (int)run_loops)) cancelled = true;
+        };
 
         auto find_burst_draft = [&](uint32_t max_drafts, std::vector<int32_t>& out_drafts) {
             out_drafts.clear();
@@ -1358,7 +1399,7 @@ bool UloopEngine::generate(const UloopGenParams& params,
                 }
             }
             // Persist measurements between requests: a 20-token tool call spent most of its steps probing (-11% on
-            // Nanbeige). Times, acceptance counts and probe schedule carry over; everything keeps adapting online.
+            // Nanbeige). Only the measured costs carry over (see load).
             bool save(const std::string& path) const {
                 FILE* f = fopen(path.c_str(), "w"); if (!f) return false;
                 fprintf(f, "ksel1 %.6f %.6f\n", t_plain, t_dpass);
@@ -1374,7 +1415,11 @@ bool UloopEngine::generate(const UloopGenParams& params,
                 good = good && fscanf(f, "%u %u", &probe_gap, &bprobe_gap) == 2;
                 fclose(f);
                 if (!good) { *this = KSel{kmax}; return false; }
-                next_probe = probe_gap; bnext_probe = bprobe_gap;   // known state: no probe on the first step
+                // Only costs carry over: they belong to the machine. Acceptance belongs to the content, so each
+                // request starts from the prior and probes at once, as a fresh selector does (D18: carrying
+                // acceptance over made an exact-mode code task after a prose task skip drafting, 127 -> 106 tok/s).
+                for (int j = 0; j < 9; ++j) reach[j] = ok[j] = breach[j] = bok[j] = 0;
+                probe_gap = bprobe_gap = 32; next_probe = bnext_probe = 0;
                 return true;
             }
         } ksel{k_max};
@@ -1405,15 +1450,15 @@ bool UloopEngine::generate(const UloopGenParams& params,
             std::vector<int32_t> burst_cand;
             int32_t draft_in[8];
 
-            while (st.generated_tokens < params.max_tokens) {
+            while (st.generated_tokens < params.max_tokens && !cancelled) {
                 if (is_eos(next_tok) || pos >= impl_->max_seq) break;
                 @autoreleasepool {
                     // Emit current confirmed token
                     std::string piece = impl_->tokenizer.decode_token(next_tok);
                     st.generated_tokens++;
                     history.push_back(next_tok);
-                    if (on_token) on_token(piece, next_tok, (int)run_loops);
-                    if (st.generated_tokens >= params.max_tokens || pos + 1 >= impl_->max_seq) break;
+                    emit(piece, next_tok);
+                    if (cancelled || st.generated_tokens >= params.max_tokens || pos + 1 >= impl_->max_seq) break;
 
                     uint32_t rem_tok = (uint32_t)(params.max_tokens - st.generated_tokens);
                     uint32_t rem_seq = impl_->max_seq - pos;
@@ -1586,7 +1631,7 @@ bool UloopEngine::generate(const UloopGenParams& params,
                                 std::string p2 = impl_->tokenizer.decode_token(true_tok);
                                 st.generated_tokens++;
                                 history.push_back(true_tok);
-                                if (on_token) on_token(p2, true_tok, (int)run_loops);
+                                emit(p2, true_tok);
                                 continue;
                             } else {
                                 // Mismatch: true_tok becomes next step's confirmed token (KV past pos will be overwritten)
@@ -1604,14 +1649,15 @@ bool UloopEngine::generate(const UloopGenParams& params,
                 }
             }
         } else {
-            for (int step = 0; step < params.max_tokens; ++step) {
+            for (int step = 0; step < params.max_tokens && !cancelled; ++step) {
                 if (is_eos(next_tok) || pos >= impl_->max_seq) break;
                 @autoreleasepool {
                     std::string piece = impl_->tokenizer.decode_token(next_tok);
                     st.generated_tokens++;
-                    if (on_token) on_token(piece, next_tok, (int)run_loops);
+                    history.push_back(next_tok);
+                    emit(piece, next_tok);
 
-                    if (step + 1 >= params.max_tokens) break;
+                    if (cancelled || step + 1 >= params.max_tokens) break;
 
                     impl_->read_embeddings_ssd(&next_tok, 1, (float*)impl_->hBuf.contents);
 
@@ -1673,6 +1719,13 @@ bool UloopEngine::generate(const UloopGenParams& params,
         st.swapouts_delta = get_swapouts() - sw0;
         st.thermal_end = thermal_str();
 
+        // KV is valid for the positions that were fed through every loop: the first pos tokens of history. A stop
+        // from the caller can land inside a verify step, so then only the prompt is kept.
+        if (exit_thr >= 0.999f) {
+            const size_t keep = cancelled ? n_prompt : std::min<size_t>(pos, history.size());
+            impl_->kv_ids.assign(history.begin(), history.begin() + (std::ptrdiff_t)keep);
+            impl_->kv_loops = run_loops;
+        }
         if (use_spec && auto_spec && !ksel_path.empty()) ksel.save(ksel_path);
         if (use_spec && auto_spec && getenv("ULOOP_KSEL_TRACE")) {
             fprintf(stderr, "KSEL t_plain=%.2f t_dpass=%.2f verify:", ksel.t_plain, ksel.t_dpass);

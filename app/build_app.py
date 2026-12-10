@@ -75,6 +75,7 @@ def main():
     cxx_sources = [
         ROOT / "engine/q4mob_engine.mm",
         ROOT / "engine/q4mob_tokenizer.mm",
+        ROOT / "engine/uloop_engine.mm",
         APP_SRC / "bridge/undertow_bridge.mm",
     ]
     cxx_objs = []
@@ -123,6 +124,7 @@ def main():
     write_info_plist(APP_BUNDLE / "Contents/Info.plist")
     shutil.copy2(ROOT / "engine/q4mob_kernels.metal", res_dir / "q4mob_kernels.metal")
     shutil.copy2(ROOT / "engine/udit_kernels.metal", res_dir / "udit_kernels.metal")
+    shutil.copy2(ROOT / "engine/uloop_kernels.metal", res_dir / "uloop_kernels.metal")
     shutil.copy2(ROOT / "out/undertow_dit", res_dir / "undertow_dit")
     (res_dir / "undertow_dit").chmod(0o755)
     icon_src = APP_SRC / "Resources/AppIcon.icns"

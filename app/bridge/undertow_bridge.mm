@@ -2,6 +2,7 @@
 #include "undertow_bridge.h"
 #include "q4mob_engine.h"
 #include "q4mob_tokenizer.h"
+#include "uloop_engine.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -289,4 +290,83 @@ int utow_tok_decode(UtowTokenizerHandle* t,
     if (n > 0) std::memcpy(out_utf8, acc.data(), size_t(n));
     out_utf8[n] = '\0';
     return n;
+}
+
+// =============================================================================
+// Undertow-Loop
+// =============================================================================
+struct UtowLoopHandle {
+    UloopEngine engine;
+};
+
+static void put_err(char* buf, int cap, const std::string& msg) {
+    if (buf && cap > 0) snprintf(buf, (size_t)cap, "%s", msg.c_str());
+}
+
+static UloopGenParams loop_params(const char* system_utf8, const char* const* roles, const char* const* contents,
+                                  int n_turns, const char* prompt_utf8, int enable_thinking) {
+    UloopGenParams p;
+    p.system_prompt = system_utf8 ? system_utf8 : "";
+    p.prompt = prompt_utf8 ? prompt_utf8 : "";
+    for (int i = 0; i < n_turns; ++i)
+        p.history.push_back({roles[i] ? roles[i] : "user", contents[i] ? contents[i] : ""});
+    p.enable_thinking = enable_thinking != 0;
+    p.verbose = false;
+    return p;
+}
+
+UtowLoopHandle* utow_loop_create(void) { return new UtowLoopHandle(); }
+void utow_loop_destroy(UtowLoopHandle* h) { delete h; }
+
+int utow_loop_load(UtowLoopHandle* h, const char* bundle_dir, const char* metal_path, int max_seq,
+                   char* err_buf, int err_cap) {
+    if (!h || !bundle_dir || !metal_path) { put_err(err_buf, err_cap, "bad arguments"); return 0; }
+    if (!h->engine.load_bundle(bundle_dir, metal_path, max_seq > 0 ? max_seq : 4096)) {
+        put_err(err_buf, err_cap, std::string("cannot load ") + bundle_dir);
+        return 0;
+    }
+    return 1;
+}
+
+void utow_loop_reset(UtowLoopHandle* h) { if (h) h->engine.reset(); }
+int utow_loop_context_tokens(UtowLoopHandle* h) { return h ? h->engine.context_tokens() : 0; }
+int utow_loop_max_seq(UtowLoopHandle* h) { return h ? h->engine.max_seq() : 0; }
+
+int utow_loop_count_tokens(UtowLoopHandle* h, const char* system_utf8, const char* const* roles,
+                           const char* const* contents, int n_turns, const char* prompt_utf8, int enable_thinking) {
+    if (!h) return 0;
+    return h->engine.count_tokens(loop_params(system_utf8, roles, contents, n_turns, prompt_utf8, enable_thinking));
+}
+
+int utow_loop_generate(UtowLoopHandle* h, const char* system_utf8, const char* const* roles,
+                       const char* const* contents, int n_turns, const char* prompt_utf8, int enable_thinking,
+                       int max_tokens, UtowLoopTokenFn fn, void* ctx, UtowLoopStats* out_stats,
+                       char* err_buf, int err_cap) {
+    if (!h) { put_err(err_buf, err_cap, "no engine"); return 0; }
+    UloopGenParams p = loop_params(system_utf8, roles, contents, n_turns, prompt_utf8, enable_thinking);
+    p.max_tokens = max_tokens > 0 ? max_tokens : 1024;
+    const int need = h->engine.count_tokens(p);
+    if (need >= h->engine.max_seq()) {
+        put_err(err_buf, err_cap, "The conversation is " + std::to_string(need) + " tokens, the context window is " +
+                std::to_string(h->engine.max_seq()) + ". Start a new chat or raise the context limit.");
+        return 0;
+    }
+    UloopGenStats st;
+    bool ok = h->engine.generate(p, [&](const std::string& piece, int tok, int) {
+        return fn ? fn(ctx, piece.data(), (int32_t)piece.size(), tok) != 0 : true;
+    }, &st);
+    if (!ok) { put_err(err_buf, err_cap, "generation failed"); return 0; }
+    if (out_stats) {
+        out_stats->prompt_tokens = st.prompt_tokens;
+        out_stats->reused_tokens = st.reused_tokens;
+        out_stats->generated_tokens = st.generated_tokens;
+        out_stats->prefill_tok_s = st.prefill_tok_s;
+        out_stats->decode_tok_s = st.decode_tok_s;
+        out_stats->tok_per_step = st.avg_toks_per_step;
+        out_stats->accept_rate = st.spec_accept_rate;
+        out_stats->peak_footprint_gib = st.peak_footprint_gib;
+        out_stats->context_tokens = h->engine.context_tokens();
+        out_stats->max_seq = h->engine.max_seq();
+    }
+    return 1;
 }

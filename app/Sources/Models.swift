@@ -76,6 +76,15 @@ struct LocalModel: Identifiable, Codable, Equatable {
     var numExperts: Int
     var hasMtp: Bool
     var isDemo: Bool = false
+    var kind: String = "moe"        // "moe" (q4mob, streamed experts) or "loop" (uloop, looped transformer)
+    var numLoops: Int = 0
+
+    var isLoop: Bool { kind == "loop" }
+
+    var detailLine: String {
+        if isLoop { return "\(specLine) · \(numLayers)L × \(numLoops) loops" }
+        return "\(specLine) · \(numLayers)L · \(numExperts)E\(hasMtp ? " · MTP" : "")"
+    }
 
     var specLine: String {
         let disk = String(format: "%.1f GB NVMe", diskGiB)
@@ -150,9 +159,54 @@ enum PersistenceStore {
         }
     }
 
+    static func bundleDiskGiB(_ url: URL) -> Double {
+        var totalBytes: UInt64 = 0
+        if let items = try? FileManager.default.contentsOfDirectory(at: url, includingPropertiesForKeys: [.fileSizeKey]) {
+            for item in items {
+                if let vals = try? item.resourceValues(forKeys: [.fileSizeKey]), let sz = vals.fileSize {
+                    totalBytes += UInt64(sz)
+                }
+            }
+        }
+        return Double(totalBytes) / 1_073_741_824.0
+    }
+
+    // "ouro-1.4b.uloop" -> "Ouro 1.4B", "nanbeige-4.3-3b.uloop" -> "Nanbeige 4.3 3B"
+    static func prettyLoopName(_ folder: String) -> String {
+        let base = folder.hasSuffix(".uloop") ? String(folder.dropLast(6)) : folder
+        return base.split(separator: "-").enumerated().map { i, part -> String in
+            let p = String(part)
+            if let last = p.last, "bmBM".contains(last), Double(p.dropLast()) != nil { return p.uppercased() }
+            return i == 0 ? p.prefix(1).uppercased() + p.dropFirst() : p
+        }.joined(separator: " ")
+    }
+
+    static func inspectLoopBundle(at url: URL, manifest json: [String: Any]) -> LocalModel? {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: url.appendingPathComponent("tokenizer.json").path) else { return nil }
+        let weights = (json["weights_bytes"] as? NSNumber)?.doubleValue ?? 0
+        return LocalModel(
+            id: url.standardizedFileURL.path,
+            name: prettyLoopName(url.lastPathComponent),
+            path: url.standardizedFileURL.path,
+            diskGiB: bundleDiskGiB(url),
+            residentGiB: weights / 1_073_741_824.0,
+            numLayers: (json["num_layers"] as? NSNumber)?.intValue ?? 0,
+            numExperts: 0,
+            hasMtp: false,
+            kind: "loop",
+            numLoops: (json["num_loops"] as? NSNumber)?.intValue ?? 1
+        )
+    }
+
     static func inspectBundle(at url: URL) -> LocalModel? {
         let fm = FileManager.default
         let manifestURL = url.appendingPathComponent("manifest.json")
+        if let data = try? Data(contentsOf: manifestURL),
+           let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           (json["format"] as? String)?.hasPrefix("uloop") == true {
+            return inspectLoopBundle(at: url, manifest: json)
+        }
         let tokURL = url.appendingPathComponent("tiktoken.model")
         guard fm.fileExists(atPath: manifestURL.path),
               fm.fileExists(atPath: tokURL.path),

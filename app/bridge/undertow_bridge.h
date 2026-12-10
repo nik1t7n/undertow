@@ -87,6 +87,44 @@ int utow_step_mtp_n(UtowEngineHandle* h,
 void utow_get_state(UtowEngineHandle* h, UtowEngineState* out_state);
 int utow_thermal_state(void);
 
+// Undertow-Loop engine (looped transformers: Ouro, Nanbeige). The engine runs the whole decode loop with its own
+// tokenizer and chat template and keeps the conversation's KV cache: the next turn of the same chat prefills only
+// the new message.
+typedef struct UtowLoopHandle UtowLoopHandle;
+
+typedef struct UtowLoopStats {
+    int32_t prompt_tokens;
+    int32_t reused_tokens;      // prompt tokens kept from the previous turn's KV cache
+    int32_t generated_tokens;
+    double prefill_tok_s;       // over the newly prefilled tokens
+    double decode_tok_s;
+    double tok_per_step;        // tokens emitted per weight pass (self-speculative drafting)
+    double accept_rate;         // share of drafted tokens accepted, 0..1
+    double peak_footprint_gib;
+    int32_t context_tokens;     // positions with valid KV after this call
+    int32_t max_seq;
+} UtowLoopStats;
+
+// Called for every emitted token with its UTF-8 bytes (a piece can end inside a multi-byte character).
+// Return 0 to stop generation.
+typedef int (*UtowLoopTokenFn)(void* ctx, const char* piece, int32_t piece_len, int32_t token_id);
+
+UtowLoopHandle* utow_loop_create(void);
+void utow_loop_destroy(UtowLoopHandle* h);
+int utow_loop_load(UtowLoopHandle* h, const char* bundle_dir, const char* metal_path, int max_seq,
+                   char* err_buf, int err_cap);
+void utow_loop_reset(UtowLoopHandle* h);
+int utow_loop_context_tokens(UtowLoopHandle* h);
+int utow_loop_max_seq(UtowLoopHandle* h);
+// Earlier turns as parallel arrays of roles ("user" / "assistant") and contents, oldest first.
+int utow_loop_count_tokens(UtowLoopHandle* h, const char* system_utf8, const char* const* roles,
+                           const char* const* contents, int n_turns, const char* prompt_utf8, int enable_thinking);
+// Returns 1 on success, 0 on error (message in err_buf, e.g. the conversation no longer fits the context window).
+int utow_loop_generate(UtowLoopHandle* h, const char* system_utf8, const char* const* roles,
+                       const char* const* contents, int n_turns, const char* prompt_utf8, int enable_thinking,
+                       int max_tokens, UtowLoopTokenFn fn, void* ctx, UtowLoopStats* out_stats,
+                       char* err_buf, int err_cap);
+
 // Tokenizer
 UtowTokenizerHandle* utow_tok_create(void);
 void utow_tok_destroy(UtowTokenizerHandle* t);

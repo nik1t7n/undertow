@@ -501,3 +501,46 @@ Where the time goes now (Ultra, Ouro, plain step 11.4 ms vs 3.8 ms memory floor)
 ~10 us each. Later list: fold RMSNorm and residual adds into the neighbouring matmuls (10 -> 6-8 stages); draft and
 verify overlap on the GPU; 8-bit KV for long contexts on the M5; a drafting policy for prose on Nanbeige (its r=0
 draft costs half a step, context drafts pay only on code/JSON).
+
+## D18. Undertow-Loop Stage 4: fewer stages per layer, conversation KV reuse, the engine in Undertow.app
+
+Context. After D17 a plain Ouro step on the M3 Ultra took 11.4 ms of GPU time against a 3.8 ms memory floor and
+was bound by the chain of dependent dispatches (10 per layer, 96 layer passes per token). Measured by skipping one
+kind of stage at a time (timing only, wrong text): matmuls 7.6 ms, residual adds and norms 1.4 ms, attention 0.9 ms
+of 9.9. The Nanbeige/Ouro engine was CLI-only; the app ran only the MoE engine.
+
+1. Residual add fused with the norms around it (`uloop_add_norm_f32`): h += x or h += rmsnorm(x) (sandwich), then
+   the loop-final norm and the next block's input norm, in one stage. All norms share one reduction helper
+   (`tg_inv_rms`) with the old thread layout and order, so the fused kernel gives the same bits.
+2. RoPE and the KV write folded into attention for T <= 16 (`gqa_attn_rope_d128`): Q and the new keys are rotated in
+   registers (dims d and d+64 live in lanes l and l^16), new positions are read from the projection buffers, and
+   one query head per KV group writes the token's K/V for later steps. Same rope helpers as the separate kernel.
+   Prefill chunks above 16 keep the two-kernel path.
+   Result: 10 -> 7 stages per layer. Generated text identical to the Stage 3 build on both models (80-200 tokens,
+   M5 and Ultra); the 5-task eval keeps parity in auto and exact modes. GPU ms per plain token: Ultra Ouro
+   11.4 -> 9.5, Nanbeige -> 8.6; M5 Ouro 35.9 -> 32.5, Nanbeige 34.7 -> 34.4 (M5 Nanbeige is at ~124 GB/s, near its
+   bandwidth). Ultra plain decode Ouro 84 -> 92-96 tok/s.
+   Rejected (measured): T=1 GEMV layouts with 1/2/4/8 rows per simdgroup and 2-16 simdgroups (bit-identical
+   variants; the current 2x4 is best or within noise on both machines); prefetching the next layer's weights
+   into the system cache (small matrices cost ~7-10 us hot or cold, the floor is the dispatch chain, not DRAM).
+   Next lever on fast GPUs is a persistent multi-layer kernel with grid barriers; on the M5 the step is near
+   bandwidth, so speed there comes from tokens per pass.
+3. Selector memory between requests keeps only costs (plain step, draft pass, verify widths). Carrying acceptance
+   and the probe schedule made an exact-mode code task after prose never draft (127 -> 106 tok/s); with costs only,
+   Nanbeige exact code 139 tok/s on the Ultra.
+4. Conversation KV reuse: the engine keeps the token ids whose KV is valid in every loop slot (the first pos fed
+   tokens) and the next call prefills only after the common prefix. History turns are rendered the way a
+   no-thinking answer was generated, so the previous answer is reused too. A caller stop keeps only the prompt
+   (the stop can land inside a verify step). Checked: turn 2 with reuse equals turn 2 on a fresh engine (Ouro and
+   Nanbeige, 83/109 and 111/133 tokens reused), and a turn after a stop equals the fresh engine too.
+   No reuse after early exit (later loop slots are not written).
+5. App: loop bundles (manifest format uloop-v1) are discovered next to the MoE bundles, loaded through new bridge
+   calls (`utow_loop_*`), generate with streaming and Stop, and show tokens per pass, draft acceptance, prefill
+   speed and reused context in the inspector. Generation is serialized per engine: after Stop the old call returns
+   at its next token and a new send waits for it (an immediate send after Stop used to run two generations on one
+   engine). Verified by driving the real view model headless: load, two turns (turn 2 reused 52-53 tokens), Stop
+   and an immediate next message, on both models.
+
+Later list: prefill chunks above 8 (prompt reading is 200 tok/s on the M5, a 3K-token attachment takes ~15 s);
+drop the oldest turns when a chat outgrows the context window (now a clear error); an OpenAI-style endpoint in
+undertowd; a persistent multi-layer kernel for the Ultra.

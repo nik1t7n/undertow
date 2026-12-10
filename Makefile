@@ -5,12 +5,14 @@ FW := -framework Foundation -framework Metal
 ENGINE := engine/q4mob_engine.mm engine/q4mob_tokenizer.mm
 HDRS := engine/q4mob_engine.h engine/memory_governor.h
 
-all: out/undertow_cli out/undertow_dit out/replay out/probe_io out/cache_sim
+all: out/undertow_cli out/undertow_dit out/undertow_loop out/replay out/probe_io out/cache_sim
 
 out/undertow_cli: tools/undertow_cli.mm $(ENGINE) $(HDRS)
 	@mkdir -p out && $(CXX) $(FLAGS) $(ENGINE) $< $(FW) -o $@
 out/undertow_dit: tools/undertow_dit.mm engine/udit_engine.mm engine/udit_engine.h
 	@mkdir -p out && $(CXX) $(FLAGS) engine/udit_engine.mm $< $(FW) -framework MetalPerformanceShaders -framework MetalPerformanceShadersGraph -framework ImageIO -framework CoreGraphics -framework UniformTypeIdentifiers -o $@
+out/undertow_loop: tools/undertow_loop.mm engine/uloop_engine.mm engine/uloop_engine.h
+	@mkdir -p out && $(CXX) $(FLAGS) engine/uloop_engine.mm $< $(FW) -o $@
 out/replay: stage0/probe/replay_main.mm $(ENGINE) $(HDRS)
 	@mkdir -p out && $(CXX) $(FLAGS) $(ENGINE) $< $(FW) -o $@
 out/probe_io: stage0/probe/probe_io.mm

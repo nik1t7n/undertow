@@ -163,3 +163,28 @@ Tuner iterations (M5, 1024 slots, MTP on, 384 tokens, medians of 2, decode tok/s
   i.e. -1 / -4 / -2% against the hand-picked setting for this machine and +3 / +11 / +8% against the old default.
 The remaining gap is exploration on short runs and chat_ru settling at 2 drafts; the hand-picked setting is a constant
 for one machine and one cache size, which the requirement rules out.
+
+## D9. Governor grows by probing and measures eviction, not the pressure flag (Stage 4)
+
+Problem. Under the Stage 1 governor (shrink on pressure level above normal or on system swapouts), a run on the
+16 GiB M5 with ordinary desktop apps sat at macOS level "warn" for the whole run with zero swapouts per tick, so the
+cache fell 507 -> 128 slots and never grew: 12.6 tok/s at 22.6% hits (chat_ru, MTP), versus 16-17 tok/s at 1024.
+
+Measurement. Gross compressions churn at 100-650 MB/s on a busy desktop with as much decompressed, independent of
+the cache size (128 / 512 / 1024 / 1536 slots: 648 / 219 / 0 / 240 MB/s), so they are no signal. The net change of
+memory held in the compressor (total_uncompressed_pages_in_compressor) plus swapouts sits at about 0 per 2 s at rest
+and shows exactly what the system pushed out of RAM.
+
+Choice. Eviction = net compressor growth + swapouts per 2 s window. Growth is a probe of one step (128 slots,
+216 MiB): if eviction during the next window exceeds the baseline (learned only while holding still, starting at 0,
+the model-load window skipped) by a quarter of the step, the step is returned and becomes a ceiling, retried after a
+back-off that doubles per failed probe. Eviction above two steps per window while holding still, or the critical
+level, shrinks by 25%. A window where others freed more than a step clears the ceiling. Level "warn" alone no longer
+shrinks. The initial size is what fits in free + droppable file cache minus one step.
+
+Spot tests (M5, chat_ru, MTP, cap 2048):
+- calm machine: grew to 2048 slots, 21.7 tok/s, 80.8% hits, no swap added;
+- 4 GiB incompressible allocation by another process 15 s in: 2048 -> 1536 -> 1152 -> 864 within 6 s, one failed
+  probe while the hog held memory, then back up 864 -> 1632 in 128-slot steps after it exited; 16.9 tok/s overall.
+The Stage 1 governor on the same calm machine also reached 2048 (19.9 tok/s); the difference shows only when the
+warn flag is up without eviction, as in the first trace.

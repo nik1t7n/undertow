@@ -626,7 +626,14 @@ system turn's KV is reused across questions, because the longer prompt (313 toke
 AAC: "Кто ты?" -> "Я Qwen-Omni, голосовой помощник, созданный Alibaba. Чем могу помочь?", "Привет, бро! Как дела?" ->
 a short Russian reply asking back, "Расскажи коротко, чем ты можешь мне помочь" -> two Russian sentences, EN sky ->
 two English sentences; first audio 0.33-0.36 s back to back. Open: between different questions in serve mode the audio
-encoder sometimes takes ~350 ms instead of 60 (first audio 0.6 s); identical repeats stay at 0.285 s.
+encoder sometimes takes ~350 ms instead of 60 (first audio 0.6 s); identical repeats stay at 0.285 s. Narrowed down
+(2026-12-10): it is the first GPU job after ~10 s without our work, not the audio length (8 mixed questions back to
+back: encoder 44-70 ms each). A warm-up job (the encoder on 0.5 s of silence) right before the question takes 350-500 ms
+and the question after it is fast again (encoder 53-63 ms, first audio 0.32-0.35 s). Not residency: an explicit
+`requestResidency` at question start changes nothing (343-393 ms). Not GPU power state either: other services keep the
+Studio GPU at ~95%. Next suspects: the encoder allocates its ~10 intermediate buffers fresh on every call (outside the
+residency set), and MPS scratch. Cheap product fix if the cause stays unknown: the app asks the node to warm up when
+the mic starts, the warm-up runs while the user is still talking.
 
 Later list: Thinker 15 tok/s at the laptop budget (prefetch next-layer experts across layers, Hadamard Q2/Q3 cold experts
 for -37% bytes, warm-start hot-expert profile, hotness-aware eviction); first audio on the laptop budget (approximate

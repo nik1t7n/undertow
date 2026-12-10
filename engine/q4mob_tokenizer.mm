@@ -6,6 +6,7 @@
 #include <cstring>
 #include <fstream>
 #include <limits>
+#include <unordered_map>
 #include <vector>
 
 namespace q4mob {
@@ -62,6 +63,28 @@ struct Tokenizer::Impl {
     std::vector<uint16_t> tok_len;
     std::vector<uint32_t> ht;
     NSRegularExpression* pat = nil;
+    int32_t first_special = 248044;  // ids at or above this are control tokens, skipped by decode()
+    std::unordered_map<std::string, int32_t> specials;
+
+    void reset_tables(size_t n_ids) {
+        arena.clear();
+        tok_off.assign(n_ids, 0);
+        tok_len.assign(n_ids, 0);
+        ht.assign(kHashSize, kEmptySlot);
+    }
+
+    void insert(uint32_t rank, const uint8_t* bytes, size_t n) {
+        if (rank >= tok_off.size()) {
+            tok_off.resize(rank + 1, 0);
+            tok_len.resize(rank + 1, 0);
+        }
+        tok_off[rank] = uint32_t(arena.size());
+        tok_len[rank] = uint16_t(n);
+        arena.insert(arena.end(), bytes, bytes + n);
+        uint32_t slot = uint32_t(fnv1a64(bytes, n)) & kHashMask;
+        while (ht[slot] != kEmptySlot) slot = (slot + 1) & kHashMask;
+        ht[slot] = rank;
+    }
 
     int32_t lookup(const uint8_t* p, size_t n) const {
         uint64_t h = fnv1a64(p, n);
@@ -183,6 +206,74 @@ bool Tokenizer::load(const std::string& tiktoken_path, std::string& error_out) {
     }
 }
 
+bool Tokenizer::load_hf_json(const std::string& path, std::string& error_out) {
+    @autoreleasepool {
+        NSData* data = [NSData dataWithContentsOfFile:@(path.c_str())];
+        if (!data) { error_out = "Cannot open " + path; return false; }
+        NSError* err = nil;
+        NSDictionary* root = [NSJSONSerialization JSONObjectWithData:data options:0 error:&err];
+        NSDictionary* vocab = root[@"model"][@"vocab"];
+        if (![vocab isKindOfClass:[NSDictionary class]]) { error_out = "tokenizer.json has no model.vocab"; return false; }
+
+        // GPT-2 byte-level alphabet: printable bytes map to themselves, the rest to U+0100 + k.
+        uint8_t unicode_to_byte[512];
+        std::memset(unicode_to_byte, 0, sizeof(unicode_to_byte));
+        int extra = 0;
+        for (int b = 0; b < 256; ++b) {
+            bool printable = (b >= 33 && b <= 126) || (b >= 161 && b <= 172) || (b >= 174 && b <= 255);
+            int cp = printable ? b : 256 + extra++;
+            unicode_to_byte[cp] = uint8_t(b);
+        }
+
+        impl_->reset_tables(vocab.count + 512);
+        impl_->arena.reserve(vocab.count * 8);
+        std::vector<uint8_t> bytes;
+        for (NSString* key in vocab) {
+            uint32_t rank = [vocab[key] unsignedIntValue];
+            bytes.clear();
+            NSUInteger n = key.length;
+            for (NSUInteger i = 0; i < n; ++i) {
+                unichar c = [key characterAtIndex:i];
+                if (c >= 512) { bytes.clear(); break; }
+                bytes.push_back(unicode_to_byte[c]);
+            }
+            if (!bytes.empty()) impl_->insert(rank, bytes.data(), bytes.size());
+        }
+
+        impl_->specials.clear();
+        impl_->first_special = std::numeric_limits<int32_t>::max();
+        for (NSDictionary* t in root[@"added_tokens"]) {
+            NSString* content = t[@"content"];
+            int32_t id = [t[@"id"] intValue];
+            const char* c = content.UTF8String;
+            impl_->specials[c] = id;
+            impl_->insert(uint32_t(id), reinterpret_cast<const uint8_t*>(c), std::strlen(c));
+            // decode() skips the control tokens; they sit in one contiguous block after the BPE vocab
+            if ([t[@"special"] boolValue] && id < impl_->first_special) impl_->first_special = id;
+        }
+
+        NSString* patStr = nil;
+        NSDictionary* pre = root[@"pre_tokenizer"];
+        NSArray* steps = [pre[@"type"] isEqualToString:@"Sequence"] ? pre[@"pretokenizers"] : @[ pre ];
+        for (NSDictionary* st in steps) {
+            if ([st[@"type"] isEqualToString:@"Split"]) patStr = st[@"pattern"][@"Regex"];
+        }
+        if (!patStr) { error_out = "tokenizer.json has no Split pre-tokenizer regex"; return false; }
+        impl_->pat = [NSRegularExpression regularExpressionWithPattern:patStr options:0 error:&err];
+        if (!impl_->pat) {
+            error_out = std::string("Regex compile failed: ") + (err ? err.localizedDescription.UTF8String : "");
+            return false;
+        }
+        impl_->loaded = true;
+        return true;
+    }
+}
+
+int32_t Tokenizer::special_id(const std::string& text) const {
+    auto it = impl_->specials.find(text);
+    return it == impl_->specials.end() ? -1 : it->second;
+}
+
 bool Tokenizer::is_loaded() const {
     return impl_->loaded;
 }
@@ -249,7 +340,7 @@ std::string Tokenizer::decode_token(int32_t id) const {
 std::string Tokenizer::decode(const std::vector<int32_t>& ids) const {
     std::string out;
     for (int32_t id : ids) {
-        if (id >= 248044) continue; // skip special tokens like <|im_end|>
+        if (id >= impl_->first_special) continue; // skip control tokens like <|im_end|>
         out += decode_token(id);
     }
     return out;

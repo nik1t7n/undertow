@@ -387,3 +387,66 @@ a Russian reply), non-thinking mode for Nanbeige, and a token-parity check of ev
 Later list: simdgroup-matrix batched GEMM (verify near-flat in T would raise Ouro to an estimated ~1.6x of plain);
 truncated draft vocabulary head (Nanbeige's head is ~15% of a draft pass); 8-bit / Hadamard KV for long contexts
 (Ouro 4K tokens = 3.1 GB); Ouro's native exit gate and LoopCD only with the task eval as the judge.
+
+## D17. Undertow-Omni Stage 1: one bare-metal engine for Qwen3-Omni-30B-A3B speech-to-speech, checked node by node
+
+Problem. Stage 0 (Neon, Antigravity, 2026-12-10) left four standalone Metal prototypes (AuT encoder, Talker, CodePredictor,
+Code2Wav), a stdlib packer and a 19.2 GiB `.uomni` bundle on the Studio, but no Thinker and no path from a question WAV
+to an answer WAV. Stage 1 builds that path inside undertow and checks every node against the MLX implementation the
+bundle was packed from (`mlx-community/Qwen3-Omni-30B-A3B-Instruct-4bit`, mlx_vlm 0.8.1).
+
+What was built. `engine/uomni_engine.{h,mm}` (plain C++ API, pimpl), `engine/uomni_kernels.metal` (the four prototype
+kernel files merged, shared helpers deduplicated), `tools/undertow_omni.mm` (`make out/undertow_omni`),
+`tools/pack_uomni.py` (the packer that produced the bundle, unchanged), `tools/uomni_ref_dump.py` (MLX reference for every
+node). The Stage 0 Talker becomes a generic MoE decoder parameterized from `config.json` and serves both the Thinker
+(48L, d 2048, 32Q/4KV, top-8, no shared expert, Q4 lm_head 152064) and the Talker (20L, 16Q/2KV, top-6, shared expert).
+Thinker embeddings are one 1152 B `pread` per token from the row-interleaved table. The Thinker -> Talker glue follows
+`Model.generate_stream` exactly (user audio rows through `hidden_projection` of the layer-24 hidden, text rows through
+`text_projection`, the 9-row assistant prefix of text track + codec track, trailing text one row per frame, then
+`tts_pad`). The shared tokenizer (`q4mob_tokenizer`) gained `load_hf_json`: vocab ranks, added tokens and the Split regex
+are read from `tokenizer.json`, so it serves Qwen2/3 byte-level BPE as well as Qwen4 tiktoken.
+
+Bugs fixed on the way. Two kernels (`tk_qknorm_rope_kv`, `cp_qknorm_rope_kv`) let thread 0 overwrite `sh[0]` before the
+other simdgroups had read the RMS sum: a barrier was added. The prototypes compiled with different math modes; the merged
+library uses IEEE (`MTLMathModeSafe`) and every node was re-measured with it.
+
+Parity (Studio M3 Ultra, all experts cacheable, EN question 3.0 s / RU question 3.8 s; MLX computes in BF16, we in FP32):
+
+| node | EN | RU |
+|---|---|---|
+| mel 128 vs HF processor | cos 1.000000 | 1.000000 |
+| AuT 32L output | cos 0.999999 | 0.999999 |
+| prompt token ids | identical (71) | identical (82) |
+| Thinker next token, teacher-forced | 36/36 | 75/77 (both misses: MLX top1-top2 margin 0.375, a BF16 near-tie) |
+| Talker prefill / trailing text | cos 0.999997 / 0.999996 | 0.999997 / 0.999996 |
+| Talker c0, teacher-forced | 599/601 | 600/601 |
+| CodePredictor c1..c15, teacher-forced | 98.1% | 99.0% |
+| Code2Wav, MLX codes | cos 0.99975 | 0.99994 |
+| free greedy run, text | identical (107/107 tokens) | identical for 147 of 159 tokens, then a different correct sentence |
+
+Finding: greedy Talker decoding is broken, in MLX and here. With temperature 0 the Talker never emits codec EOS: the EN
+answer speaks ~9 s and then repeats the silence code 1316 to the 600-frame cap; the RU answer speaks ~1 s and falls into
+a repeated code (175) and then silence. The Stage 0 reference WAVs were produced this way (capped at 220 frames): an ASR
+pass over the Stage 0 RU answer returns only "Привет". The official `generate()` samples the Talker (temperature 0.9,
+top-k 50, top-p 1.0, repetition penalty 1.05, the last 1024 codec ids suppressed except EOS; values read from the
+bundle's `generation_config.json`) and the CodePredictor (top-k 50, top-p 0.8). With that decoding (seed 1) the engine
+stops by itself: EN 136 frames = 10.9 s, RU 328 frames = 26.2 s. Automated check: Qwen3-Omni in MLX transcribes our
+answers; EN transcript equals the Thinker text word for word, RU equals it plus a trailing "Вот так.". Greedy stays
+available (`--greedy`) because it is the only deterministic mode to compare against MLX.
+
+Speed and memory, measured, not yet optimized (one sync per layer for the router, token-by-token prefill, no prefetch):
+Studio with every expert cacheable: Thinker 20-28 tok/s decode, Talker 18-24 ms + CodePredictor 10-14 ms per 80 ms
+frame (2.2-2.4x realtime), AuT 70-170 ms, Code2Wav 0.2-0.7 s for the whole answer. Laptop-sized caches on the Studio
+(768 Thinker slots, 256 Talker slots, cold): peak footprint 6.07 GiB, Thinker 5.4 tok/s at 46.6% hits, prefill
+207 ms/token, Talker 33 ms + CP 14 ms per frame (1.6x realtime). The 6.07 GiB is resident AuT 1.2 GiB (never released in
+Stage 1), Thinker pool 1.9 GiB, FP32 KV for 2048 positions 0.46 GiB, resident Thinker/Talker/Code2Wav 1.2 GiB, Talker
+pool and scratch. Not measured on the M5 yet (the bundle is only on the Studio).
+
+Rejected. Compiling four Metal libraries side by side (kept the prototypes untouched but duplicates helpers and PSO setup;
+one library costs one compile). Reusing the Qwen4 tiktoken loader as is (different vocabulary). Greedy Talker as the
+default (loops, measured above). Making the Q8 CodePredictor the default now: the claimed 95% c1 agreement has no result
+file behind it, and the Stage 0 Talker run measured Q4 at 3.3% c0 / log-STFT cos 0.87; it waits for a measured A/B.
+
+Later list (Stage 2): release AuT after encoding and phase the Talker (target < 3.5 GiB duplex, < 2.6 GiB phased);
+FP16 or lazily committed KV; batched Thinker prefill; L -> L+1 expert prefetch with per-slot GPU fences once the
+per-layer sync is gone; memory governor; CodePredictor sampling on the GPU (now one sync per codebook); M5 measurements.

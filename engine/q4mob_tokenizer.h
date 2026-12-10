@@ -13,6 +13,13 @@ public:
 
     // Loads tiktoken.model (~5 MiB total RAM, <15 ms).
     bool load(const std::string& tiktoken_path, std::string& error_out);
+
+    // Loads a Hugging Face byte-level BPE tokenizer.json (Qwen2/Qwen3 family): vocab ranks, added (special)
+    // tokens and the pre-tokenizer Split regex are all read from the file.
+    bool load_hf_json(const std::string& tokenizer_json_path, std::string& error_out);
+
+    // Id of a special token by its text (e.g. "<|im_start|>"), -1 if unknown.
+    int32_t special_id(const std::string& text) const;
     bool is_loaded() const;
 
     // Exact Qwen4 tiktoken BPE encoding for arbitrary UTF-8 text (EN/RU/code/emoji).

@@ -18,6 +18,7 @@ struct UloopGenParams {
     int max_seq = 4096;
     int override_loops = 0;          // 0 = use manifest default (2 for Nanbeige, 4 for Ouro)
     float early_exit_threshold = -1.0f; // <0 = use manifest default; e.g. 0.5-0.9 for adaptive exit
+    bool exit_kv_fill = true;        // early exit: fill skipped loops' KV slots with the last loop's K/V
     float temperature = 0.0f;        // 0.0 = deterministic greedy
     float top_p = 0.95f;
     int top_k = 20;
@@ -44,6 +45,7 @@ struct UloopGenStats {
     double avg_toks_per_step = 1.0;
     int burst_steps = 0;
     double peak_footprint_gib = 0.0;
+    double kv_resident_gib = 0.0;    // resident KV pages (not part of phys_footprint, see resident_gib)
     uint64_t swapouts_delta = 0;
     std::string thermal_end;
 };
@@ -55,7 +57,8 @@ public:
 
     bool load_bundle(const std::string& bundle_dir,
                      const std::string& metal_shader_path,
-                     int max_seq = 4096);
+                     int max_seq = 4096,
+                     const std::string& kv_quant = "q8h");   // KV cache rows: fp16 | q8 | q4 | q8h | q4h (h = Hadamard-rotated), D21
 
     // on_token returns false to stop. The KV cache of the conversation stays in the engine: a later call whose
     // prompt starts with the same tokens (the next turn of the same chat) prefills only the new part.

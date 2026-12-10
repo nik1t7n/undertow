@@ -36,6 +36,18 @@ static double get_footprint_gib() {
     return 0.0;
 }
 
+// Resident bytes of a buffer's pages (mincore). The KV cache is anonymous memory written by the GPU, and those
+// pages do not show in the task's phys_footprint: Ouro at 3.9K tokens reported 1.14 GiB with 2.9 GiB of fp16 KV.
+static double resident_gib(id<MTLBuffer> b) {
+    if (!b) return 0.0;
+    const size_t pg = (size_t)getpagesize(), n = (b.length + pg - 1) / pg;
+    std::vector<char> v(n);
+    if (mincore(b.contents, b.length, v.data()) != 0) return -1.0;
+    size_t r = 0;
+    for (char c : v) r += (c & 1) ? 1u : 0u;
+    return (double)(r * pg) / (1024.0 * 1024.0 * 1024.0);
+}
+
 static uint64_t get_swapouts() {
     vm_statistics64_data_t vm;
     mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
@@ -425,16 +437,75 @@ struct UloopEngine::Impl {
     // Attention simdgroups per head (8 << pick), tuned at load for short and long contexts (tune_attn, D17):
     // an M3 Ultra wants 32 everywhere, the M5 wants 8 on short contexts and 32 on long ones.
     static constexpr uint32_t kAttnLongCtx = 1024;
-    id<MTLComputePipelineState> pso_attn_n[3] = {nil, nil, nil};
     id<MTLComputePipelineState> pso_attn_rope_n[3] = {nil, nil, nil};   // small-T attention with RoPE + KV write (D18)
     static constexpr uint32_t kAttnRopeMaxT = 16;
     uint8_t attn_pick[2] = {0, 0};
+    std::string kv_mode = "q8h";
+    uint32_t kv_row_bytes = 136;   // bytes per (position, kv head) row incl. its scales: fp16 256, q8 136, q4 72 (D21)
+    // Early exit leaves the KV slots of the skipped loops unwritten at this position, and later tokens attend to
+    // them. Fill them with the K/V of the last loop that ran, layer by layer (P1 A/B, D21).
+    void encode_exit_kv_fill(id<MTLCommandBuffer> cb, uint32_t loops_used, uint32_t run_loops, uint32_t pos) {
+        if (loops_used == 0 || loops_used >= run_loops) return;
+        const size_t sb = kv_row_bytes == 256 ? 0 : 8, db = kv_row_bytes - sb;
+        const size_t rows = (size_t)max_seq * num_kv_heads, slot_bytes = rows * kv_row_bytes;
+        id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
+        for (uint32_t l = 0; l < num_layers; ++l) {
+            const size_t src = (size_t)((loops_used - 1) * num_layers + l) * slot_bytes;
+            for (uint32_t r = loops_used; r < run_loops; ++r) {
+                const size_t dst = (size_t)(r * num_layers + l) * slot_bytes;
+                for (id<MTLBuffer> b in @[kCache, vCache]) {
+                    const size_t d_off = (size_t)pos * num_kv_heads * db, s_off = rows * db + (size_t)pos * num_kv_heads * sb;
+                    [bl copyFromBuffer:b sourceOffset:src + d_off toBuffer:b destinationOffset:dst + d_off size:num_kv_heads * db];
+                    if (sb) [bl copyFromBuffer:b sourceOffset:src + s_off toBuffer:b destinationOffset:dst + s_off size:num_kv_heads * sb];
+                }
+            }
+        }
+        [bl endEncoding];
+    }
+    void encode_attn_rope(id<MTLComputeCommandEncoder> enc, id<MTLComputePipelineState> pso, uint32_t T,
+                          uint32_t pos0, uint32_t kv_slot) {
+        [enc setComputePipelineState:pso];
+        [enc setBuffer:qBuf offset:0 atIndex:0];
+        [enc setBuffer:kBuf offset:0 atIndex:1];
+        [enc setBuffer:vBuf offset:0 atIndex:2];
+        [enc setBuffer:kCache offset:0 atIndex:3];
+        [enc setBuffer:vCache offset:0 atIndex:4];
+        [enc setBuffer:attnOut offset:0 atIndex:5];
+        [enc setBytes:&T length:4 atIndex:6];
+        [enc setBytes:&pos0 length:4 atIndex:7];
+        [enc setBytes:&num_heads length:4 atIndex:8];
+        [enc setBytes:&num_kv_heads length:4 atIndex:9];
+        [enc setBytes:&kv_slot length:4 atIndex:10];
+        [enc setBytes:&max_seq length:4 atIndex:11];
+        [enc setBytes:&log_rope_theta length:4 atIndex:12];
+    }
+    // The pick changes the order attention sums in, so a pick that flips between runs (16 vs 32 simdgroups timed
+    // within noise on the Ultra) changed generated text between identical runs, more often with a quantized KV.
+    // The first measurement per machine, model and KV mode is kept in ~/.cache/undertow (ULOOP_NO_PERSIST skips it).
     void tune_attn() {
-        if (!pso_attn_n[0] || !pso_attn_n[1] || !pso_attn_n[2]) return;
+        std::string path;
+        if (const char* home = getenv("HOME"); home && !getenv("ULOOP_NO_PERSIST")) {
+            const std::string dir = std::string(home) + "/.cache/undertow";
+            mkdir((std::string(home) + "/.cache").c_str(), 0755); mkdir(dir.c_str(), 0755);
+            path = dir + "/attn-" + model_type + "-" + std::to_string(num_layers) + "-" + kv_mode + "-" +
+                   std::to_string(max_seq) + ".txt";
+            if (FILE* f = fopen(path.c_str(), "r")) {
+                unsigned a = 9, b = 9;
+                const bool ok = fscanf(f, "%u %u", &a, &b) == 2 && a < 3 && b < 3;
+                fclose(f);
+                if (ok) { attn_pick[0] = (uint8_t)a; attn_pick[1] = (uint8_t)b; return; }
+            }
+        }
+        tune_attn_measure();
+        if (!path.empty())
+            if (FILE* f = fopen(path.c_str(), "w")) { fprintf(f, "%u %u\n", attn_pick[0], attn_pick[1]); fclose(f); }
+    }
+    void tune_attn_measure() {
+
         const uint32_t ctxs[2] = {256u, 2048u};
-        {   // Fill the slot-0 positions the timing reads: untouched lazy KV pages map one shared zero page, which
-            // the GPU reads from cache and made long contexts look free (M5 picked 8 simdgroups, 32 was faster).
-            const size_t bytes = (size_t)std::min(ctxs[1], max_seq) * num_kv_heads * head_dim * 2;
+        {   // Fill slot 0 so the timing reads real data (an earlier lazy KV mapped one shared zero page, which the GPU
+            // read from cache and made long contexts look free).
+            const size_t bytes = (size_t)max_seq * num_kv_heads * kv_row_bytes;   // all of slot 0 (data + scales)
             id<MTLCommandBuffer> cb = [cmdQ commandBuffer];
             id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
             [bl fillBuffer:kCache range:NSMakeRange(0, bytes) value:0x3C];
@@ -450,17 +521,7 @@ struct UloopEngine::Impl {
                     id<MTLCommandBuffer> cb = [cmdQ commandBuffer];
                     id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
                     for (int i = 0; i < 8; ++i) {
-                        [enc setComputePipelineState:pso_attn_n[k]];
-                        [enc setBuffer:qBuf offset:0 atIndex:0];
-                        [enc setBuffer:kCache offset:0 atIndex:1];
-                        [enc setBuffer:vCache offset:0 atIndex:2];
-                        [enc setBuffer:attnOut offset:0 atIndex:3];
-                        [enc setBytes:&T length:4 atIndex:4];
-                        [enc setBytes:&pos0 length:4 atIndex:5];
-                        [enc setBytes:&num_heads length:4 atIndex:6];
-                        [enc setBytes:&num_kv_heads length:4 atIndex:7];
-                        [enc setBytes:&slot length:4 atIndex:8];
-                        [enc setBytes:&max_seq length:4 atIndex:9];
+                        encode_attn_rope(enc, pso_attn_rope_n[k], T, pos0, slot);
                         [enc dispatchThreadgroups:MTLSizeMake(T, num_heads, 1) threadsPerThreadgroup:MTLSizeMake(32u * (8u << k), 1, 1)];
                     }
                     [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
@@ -801,25 +862,13 @@ struct UloopEngine::Impl {
             if (T <= kAttnRopeMaxT) {
                 // RoPE, KV write and attention in one stage (D18)
                 id<MTLComputeCommandEncoder> enc = E(cb);
-                [enc setComputePipelineState:pso_attn_rope_n[attn_pick[ab]]];
-                [enc setBuffer:qBuf offset:0 atIndex:0];
-                [enc setBuffer:kBuf offset:0 atIndex:1];
-                [enc setBuffer:vBuf offset:0 atIndex:2];
-                [enc setBuffer:kCache offset:0 atIndex:3];
-                [enc setBuffer:vCache offset:0 atIndex:4];
-                [enc setBuffer:attnOut offset:0 atIndex:5];
-                [enc setBytes:&T length:4 atIndex:6];
-                [enc setBytes:&pos0 length:4 atIndex:7];
-                [enc setBytes:&num_heads length:4 atIndex:8];
-                [enc setBytes:&num_kv_heads length:4 atIndex:9];
-                [enc setBytes:&kv_slot length:4 atIndex:10];
-                [enc setBytes:&max_seq length:4 atIndex:11];
-                [enc setBytes:&log_rope_theta length:4 atIndex:12];
+                encode_attn_rope(enc, pso_attn_rope_n[attn_pick[ab]], T, pos0, kv_slot);
                 B(enc);
                 [enc dispatchThreadgroups:MTLSizeMake(T, num_heads, 1)
                     threadsPerThreadgroup:MTLSizeMake(32u * (8u << attn_pick[ab]), 1, 1)];
             } else {
-            {
+                // Wide prefill chunk: RoPE + KV rows for the chunk, then 8 queries per threadgroup share each
+                // K/V read (D20)
                 id<MTLComputeCommandEncoder> enc = E(cb);
                 [enc setComputePipelineState:pso_rope_kv];
                 [enc setBuffer:qBuf offset:0 atIndex:0];
@@ -831,18 +880,13 @@ struct UloopEngine::Impl {
                 [enc setBytes:&pos0 length:4 atIndex:6];
                 [enc setBytes:&num_heads length:4 atIndex:7];
                 [enc setBytes:&num_kv_heads length:4 atIndex:8];
-                [enc setBytes:&head_dim length:4 atIndex:9];
-                [enc setBytes:&kv_slot length:4 atIndex:10];
-                [enc setBytes:&max_seq length:4 atIndex:11];
-                [enc setBytes:&log_rope_theta length:4 atIndex:12];
+                [enc setBytes:&kv_slot length:4 atIndex:9];
+                [enc setBytes:&max_seq length:4 atIndex:10];
+                [enc setBytes:&log_rope_theta length:4 atIndex:11];
                 B(enc);
-                [enc dispatchThreads:MTLSizeMake(head_dim >> 1, num_heads, T)
-               threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
-            }
-            {
-                id<MTLComputeCommandEncoder> enc = E(cb);
-                const bool wide = T > 8u;   // prefill: 8 queries per threadgroup share each K/V read (D19)
-                [enc setComputePipelineState:wide ? pso_attn_pf : pso_attn_n[attn_pick[ab]]];
+                [enc dispatchThreadgroups:MTLSizeMake(T, num_heads, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                enc = E(cb);
+                [enc setComputePipelineState:pso_attn_pf];
                 [enc setBuffer:qBuf offset:0 atIndex:0];
                 [enc setBuffer:kCache offset:0 atIndex:1];
                 [enc setBuffer:vCache offset:0 atIndex:2];
@@ -854,12 +898,7 @@ struct UloopEngine::Impl {
                 [enc setBytes:&kv_slot length:4 atIndex:8];
                 [enc setBytes:&max_seq length:4 atIndex:9];
                 B(enc);
-                if (wide)
-                    [enc dispatchThreadgroups:MTLSizeMake((T + 7u) / 8u, num_heads, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-                else
-                    [enc dispatchThreadgroups:MTLSizeMake(T, num_heads, 1)
-                        threadsPerThreadgroup:MTLSizeMake(32u * (8u << attn_pick[ab]), 1, 1)];
-            }
+                [enc dispatchThreadgroups:MTLSizeMake((T + 7u) / 8u, num_heads, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             }
             encode_q4_linear(cb, attnOut, lay.o_proj, projOut, T);
             encode_add_norm(cb, sandwich_norm ? &lay.input_ln_2 : nullptr, nullptr, &lay.post_attn_ln, T);
@@ -980,7 +1019,8 @@ UloopEngine::~UloopEngine() { delete impl_; }
 
 bool UloopEngine::load_bundle(const std::string& bundle_dir,
                               const std::string& metal_shader_path,
-                              int max_seq_req) {
+                              int max_seq_req,
+                              const std::string& kv_quant) {
     @autoreleasepool {
         impl_->bundle_dir = bundle_dir;
         impl_->dev = MTLCreateSystemDefaultDevice();
@@ -1017,15 +1057,23 @@ bool UloopEngine::load_bundle(const std::string& bundle_dir,
         impl_->pso_rmsnorm     = mkPso(@"uloop_rmsnorm_f32");
         impl_->pso_add_norm    = mkPso(@"uloop_add_norm_f32");
         impl_->pso_q4_pf       = mkPso(@"uloop_q4_g32_gemm_pf");
-        impl_->pso_attn_pf     = mkPso(@"uloop_gqa_attn_prefill_q8");
         impl_->pso_silu_mul    = mkPso(@"uloop_silu_mul_f32");
-        impl_->pso_rope_kv     = mkPso(@"uloop_rope_kv_write");
-        impl_->pso_attn_n[0]   = mkPso(@"uloop_gqa_attn_d128_s8");
-        impl_->pso_attn_n[1]   = mkPso(@"uloop_gqa_attn_d128_s16");
-        impl_->pso_attn_n[2]   = mkPso(@"uloop_gqa_attn_d128_s32");
-        impl_->pso_attn_rope_n[0] = mkPso(@"uloop_gqa_attn_rope_d128_s8");
-        impl_->pso_attn_rope_n[1] = mkPso(@"uloop_gqa_attn_rope_d128_s16");
-        impl_->pso_attn_rope_n[2] = mkPso(@"uloop_gqa_attn_rope_d128_s32");
+        {   // KV cache format (--kv-quant): one kernel set per mode, rows of kv_row_bytes (D21)
+            static const struct { const char* name; uint32_t row_bytes; } kModes[] = {
+                {"fp16", 256}, {"q8", 136}, {"q4", 72}, {"q8h", 136}, {"q4h", 72}};
+            const auto* md = std::find_if(std::begin(kModes), std::end(kModes),
+                                          [&](const auto& x) { return kv_quant == x.name; });
+            if (md == std::end(kModes)) { fprintf(stderr, "Unknown --kv-quant %s (fp16|q8|q4|q8h|q4h)\n", kv_quant.c_str()); return false; }
+            impl_->kv_mode = md->name;
+            impl_->kv_row_bytes = md->row_bytes;
+            NSString* mode = @(md->name);
+            impl_->pso_rope_kv = mkPso([NSString stringWithFormat:@"uloop_rope_kv_write_%@", mode]);
+            impl_->pso_attn_pf = mkPso([NSString stringWithFormat:@"uloop_attn_pf_%@", mode]);
+            for (int k = 0; k < 3; ++k)
+                impl_->pso_attn_rope_n[k] = mkPso([NSString stringWithFormat:@"uloop_attn_rope_%@_s%d", mode, 8 << k]);
+            if (!impl_->pso_rope_kv || !impl_->pso_attn_pf || !impl_->pso_attn_rope_n[0] || !impl_->pso_attn_rope_n[1] ||
+                !impl_->pso_attn_rope_n[2]) return false;
+        }
 
         NSData* mdata = [NSData dataWithContentsOfFile:@((bundle_dir + "/manifest.json").c_str())];
         if (!mdata) { fprintf(stderr, "Missing manifest.json\n"); return false; }
@@ -1040,6 +1088,7 @@ bool UloopEngine::load_bundle(const std::string& bundle_dir,
         impl_->num_heads        = [m[@"num_heads"] unsignedIntValue];
         impl_->num_kv_heads     = [m[@"num_kv_heads"] unsignedIntValue];
         impl_->head_dim         = [m[@"head_dim"] unsignedIntValue];
+        if (impl_->head_dim != 128) { fprintf(stderr, "head_dim %u unsupported (attention kernels are 128)\n", impl_->head_dim); return false; }
         impl_->vocab_size       = [m[@"vocab_size"] unsignedIntValue];
         impl_->rms_eps          = [m[@"rms_norm_eps"] floatValue];
         impl_->log_rope_theta   = std::log([m[@"rope_theta"] floatValue]);
@@ -1094,10 +1143,10 @@ bool UloopEngine::load_bundle(const std::string& bundle_dir,
             return false;
         }
 
-        // Allocate KV cache [num_loops * num_layers, max_seq, Hkv, Dh] FP16 + activation scratch (T <= 8)
+        // Allocate KV cache [num_loops * num_layers, max_seq, Hkv] rows of kv_row_bytes + activation scratch
         impl_->max_seq = (uint32_t)std::max(128, max_seq_req);
         size_t kv_slots = (size_t)impl_->num_loops * impl_->num_layers;
-        size_t kv_bytes = kv_slots * impl_->max_seq * impl_->num_kv_heads * impl_->head_dim * 2;
+        size_t kv_bytes = kv_slots * impl_->max_seq * impl_->num_kv_heads * impl_->kv_row_bytes;
         // KV lives on anonymous VM wrapped zero-copy: a page costs RAM only once a position in it is written, so the
         // footprint follows the real context instead of max_seq. A Private buffer commits everything up front:
         // Ouro-1.4B (96 effective layers, MHA) held 3.85 GiB at max_seq 4096 for a 300-token chat, 0.8 GiB of it weights.
@@ -1207,9 +1256,10 @@ bool UloopEngine::generate(const UloopGenParams& params,
         st.prompt_tokens = (int)ids.size();
 
         if (params.verbose) {
-            printf("Undertow-Loop | %s | L=%u x R=%u (eff=%u) | prompt=%d tok | max_seq=%u | fp=%.3f GiB\n",
+            printf("Undertow-Loop | %s | L=%u x R=%u (eff=%u) | prompt=%d tok | max_seq=%u | kv=%s | fp=%.3f GiB\n",
                    impl_->model_type.c_str(), impl_->num_layers, run_loops,
-                   impl_->num_layers * run_loops, st.prompt_tokens, impl_->max_seq, get_footprint_gib());
+                   impl_->num_layers * run_loops, st.prompt_tokens, impl_->max_seq, impl_->kv_mode.c_str(),
+                   get_footprint_gib());
             fflush(stdout);
         }
 
@@ -1705,6 +1755,7 @@ bool UloopEngine::generate(const UloopGenParams& params,
                             }
                         }
                         id<MTLCommandBuffer> cb = [impl_->cmdQ commandBuffer];
+                        if (params.exit_kv_fill) impl_->encode_exit_kv_fill(cb, loops_used, run_loops, pos);
                         if (!impl_->loop_final_norm) impl_->encode_rmsnorm(cb, impl_->hBuf, impl_->final_norm, impl_->hBuf, 1);
                         impl_->encode_q4_linear(cb, impl_->hBuf, impl_->lm_head, impl_->logitsBuf, 1);
                         impl_->run(cb);
@@ -1741,6 +1792,7 @@ bool UloopEngine::generate(const UloopGenParams& params,
         st.spec_accept_rate = (total_drafts > 0) ? (double)total_accepted / (double)total_drafts : 0.0;
         st.avg_toks_per_step = (verify_steps > 0) ? (double)st.generated_tokens / (double)verify_steps : 1.0;
         st.peak_footprint_gib = std::max(peak_fp, get_footprint_gib());
+        st.kv_resident_gib = resident_gib(impl_->kCache) + resident_gib(impl_->vCache);
         st.swapouts_delta = get_swapouts() - sw0;
         st.thermal_end = thermal_str();
 
@@ -1761,14 +1813,14 @@ bool UloopEngine::generate(const UloopGenParams& params,
         }
         if (params.verbose) {
             if (use_spec) {
-                printf("\n---\nDONE | prefill=%d tok (%.1f tok/s) | decode=%d tok (%.2f tok/s) | spec_K=%u accept=%.1f%% (%.2f tok/step, burst=%d) | peak_fp=%.3f GiB | swapouts=%llu | thermal=%s\n",
+                printf("\n---\nDONE | prefill=%d tok (%.1f tok/s) | decode=%d tok (%.2f tok/s) | spec_K=%u accept=%.1f%% (%.2f tok/step, burst=%d) | peak_fp=%.3f GiB | kv_res=%.3f GiB | swapouts=%llu | thermal=%s\n",
                        st.prompt_tokens, st.prefill_tok_s, st.generated_tokens, st.decode_tok_s,
                        kcount ? (unsigned)((ksum + kcount / 2) / kcount) : 1u, st.spec_accept_rate * 100.0, st.avg_toks_per_step, st.burst_steps,
-                       st.peak_footprint_gib, (unsigned long long)st.swapouts_delta, st.thermal_end.c_str());
+                       st.peak_footprint_gib, st.kv_resident_gib, (unsigned long long)st.swapouts_delta, st.thermal_end.c_str());
             } else {
-                printf("\n---\nDONE | prefill=%d tok (%.1f tok/s) | decode=%d tok (%.2f tok/s) | avg_loops=%.2f | peak_fp=%.3f GiB | swapouts=%llu | thermal=%s\n",
+                printf("\n---\nDONE | prefill=%d tok (%.1f tok/s) | decode=%d tok (%.2f tok/s) | avg_loops=%.2f | peak_fp=%.3f GiB | kv_res=%.3f GiB | swapouts=%llu | thermal=%s\n",
                        st.prompt_tokens, st.prefill_tok_s, st.generated_tokens, st.decode_tok_s,
-                       st.avg_loops_per_tok, st.peak_footprint_gib,
+                       st.avg_loops_per_tok, st.peak_footprint_gib, st.kv_resident_gib,
                        (unsigned long long)st.swapouts_delta, st.thermal_end.c_str());
             }
         }

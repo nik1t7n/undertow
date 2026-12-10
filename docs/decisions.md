@@ -666,3 +666,53 @@ Measured, M5 (Ouro 2811-token prompt): chunk 8 73 tok/s; chunk 64 with only the 
    re-read only at that moment and the next turns reuse it again. Checked: a 2781-token history in a 1024 window
    answers with a 32-token prompt instead of an error. A single message larger than the window still returns a
    clear error.
+
+## D21. Undertow-Loop: quantized KV cache (--kv-quant), and what the KV really costs
+
+Problem. Ouro-1.4B keeps 96 KV slots (24 layers x 4 loops, MHA, 16 heads x 128): fp16 KV is 786 KB per token,
+3.0 GiB at a 4K context, more than three times its 0.81 GiB of weights. Goal: a 4K Ouro context that fits a phone.
+
+1. The real cost was hidden. `peak_fp` (task phys_footprint) does not include the KV: the KV is anonymous memory
+   wrapped zero-copy as a Metal buffer, and that wrapping wires every page at load. Measured on the M3 Ultra: the
+   KV region shows as 3.0G of "shared memory" with 144K resident in vmmap, mincore reports all of it resident at
+   a 23-token prompt (3.000 GiB at max_seq 4096, 12.000 GiB at 16384, with and without the residency set), and the
+   system's wired memory grows by 4.2 GiB (max_seq 4096) and 13.2 GiB (16384) while the process runs. So D16's
+   "lazy KV, 3.85 -> 0.85 GiB" was an accounting effect: the KV always costs max_seq in full. The DONE line now
+   prints `kv_res` (mincore over the KV buffers); real RAM is peak_fp + kv_res.
+2. KV rows in five formats, one kernel set per mode, chosen at load (`--kv-quant`, `load_bundle(..., kv_quant)`):
+   fp16; q8 and q4 (symmetric, one half scale per 32 dims, round to nearest); q8h and q4h, the same after an
+   orthonormal 128-point Walsh-Hadamard rotation of Q, K and V (Q and K rotated alike keep every score; V is stored
+   rotated and the attention output rotated back). The rotation runs in registers (2 in-lane stages + 5 shuffles).
+   Scales sit in a plane after each slot's data rows: inline scales made a q8 row 136 bytes, straddling cache lines,
+   and q8 decode at 3.9K ran 29.5 tok/s against fp16's 38.9; split planes 41.9 vs 45.8 (single runs).
+   A new token's own K/V is rounded in registers exactly as the cache will hold it, so a T=1 step, a batched verify
+   and later steps read the same values: in --exact mode q8 text equals plain decode at widths 2/4/8.
+   One kernel template covers all modes, including fp16 (same arithmetic as before); the unused non-RoPE split
+   attention kernels were removed, and the wide-prefill RoPE/KV writer is one simdgroup per (token, head).
+3. Run-to-run text changes came from the attention tune, not from the KV: the simdgroup count (16 vs 32) timed
+   within noise on the Ultra and flipped between identical runs (1 of 6 runs), which changes the summation order;
+   quantized KV turns such near-ties into different tokens more often. The pick is now measured once per machine,
+   model, KV mode and max_seq and kept in ~/.cache/undertow/attn-*.txt (ULOOP_NO_PERSIST skips it).
+4. `tools/loop_eval.py`: `--extra` passes CLI flags to every run; `long_fact` and `long_record` put a ~3.2K-token
+   shipping log (85 records) in front of a question about one line in its middle. 150 records made a 5.7K prompt
+   that the 4K window refused.
+
+Measured, M3 Ultra (Mac Studio), single runs, another session's voice engine sharing the GPU:
+  KV at max_seq 4096: Ouro fp16 3.00 GiB, q8/q8h 1.59, q4/q4h 0.84; Nanbeige fp16 0.69, q8h 0.37, q4h 0.19.
+  Ouro real RAM at 4K: fp16 1.14 + 3.00 = 4.14 GiB, q8h 2.74, q4h 1.99. On the Ultra phys_footprint alone is 1.14 GiB
+  (0.85 on the M5 in D16; the M5 was not used for this stage), so q4h lands near 1.7 GiB there, not measured.
+  Quality, 7 tasks (5 short + 2 long), text compared with fp16:
+    Nanbeige: 7/7 pass in every mode; text identical to fp16 on 7/7 (q8h), 6/7 (q8), 5/7 (q4, q4h).
+    Ouro: fp16 4/7 (math, code, long_record fail in fp16 too: it reasons past the 160-token budget); q8h 4/7, q4 4/7,
+    q4h 4/7, q8 3/7 (reply); text identical to fp16 on 4/7 (q8h), 5/7 (q8), 0/7 (q4, q4h; first divergence at
+    0-300 characters). Ouro passes long_fact (a code in the middle of 3.3K tokens) in every mode.
+  Speed: on the Ultra attention is not bandwidth-bound and decode is the same in every mode within noise (Ouro short
+  83-84 tok/s, 3.2K context ~60; Nanbeige 96-98 short, 3.1K context 57-72). The 2-3.5x smaller KV reads matter on
+  bandwidth-bound GPUs (M5, iPhone), not measured here.
+
+Decision: q8h is the default (Nanbeige text unchanged on every task, Ouro pass rate unchanged, KV -47%); q4h is the
+mode for tight memory (KV -72%, same pass rates, Ouro text drifts from fp16 early). fp16 stays available.
+
+Later list: KV that really grows with the context (separate buffers per position block, or a sparse heap), since
+wrapping wires the whole buffer; why Ultra phys_footprint is 0.3 GiB above the M5's for the same bundle; q4h decode
+speed and real RAM on the M5 and an iPhone.

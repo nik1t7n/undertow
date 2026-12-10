@@ -581,12 +581,11 @@ kernel void uloop_silu_mul_f32(
         }
     }
 }
-
 // =============================================================================
-// 3. RoPE (half-split NeoX/Llama) + FP16 KV-Cache Write (indexed by kv_slot)
-//    KV layout: [kv_slot, max_seq, Hkv, Dh]
+// 3. RoPE (half-split NeoX/Llama), KV cache rows and attention (head_dim 128)
+//    KV layout per kv_slot: [max_seq, Hkv] data rows, then (quantized modes) [max_seq, Hkv] scale quads
 // =============================================================================
-// RoPE angle and rotation, shared by the rope kernel and the fused attention so both give the same bits.
+// RoPE angle and rotation, shared by every kernel that rotates so all give the same bits.
 static inline float2 rope_cs(uint pos, uint d, uint Dh, float log_theta) {
     float inv_freq = exp(-float(2u * d) / float(Dh) * log_theta);
     float ang = float(pos) * inv_freq;
@@ -595,130 +594,142 @@ static inline float2 rope_cs(uint pos, uint d, uint Dh, float log_theta) {
 static inline float rope_lo(float a, float b, float2 cs) { return a * cs.x - b * cs.y; }   // a = x[d], b = x[d+Dh/2]
 static inline float rope_hi(float a, float b, float2 cs) { return b * cs.x + a * cs.y; }
 
-kernel void uloop_rope_kv_write(
-    device float*       Q       [[buffer(0)]], // [T, Hq * Dh]
-    device const float* K_in    [[buffer(1)]], // [T, Hkv * Dh]
-    device const float* V_in    [[buffer(2)]], // [T, Hkv * Dh]
-    device half*        K_cache [[buffer(3)]], // [total_kv_slots, max_seq, Hkv, Dh]
-    device half*        V_cache [[buffer(4)]], // [total_kv_slots, max_seq, Hkv, Dh]
-    constant uint&      T       [[buffer(5)]],
-    constant uint&      pos0    [[buffer(6)]],
-    constant uint&      Hq      [[buffer(7)]],
-    constant uint&      Hkv     [[buffer(8)]],
-    constant uint&      Dh      [[buffer(9)]],
-    constant uint&      kv_slot [[buffer(10)]],
-    constant uint&      max_seq [[buffer(11)]],
-    constant float&     log_theta [[buffer(12)]], // log(rope_theta)
-    uint3 gid [[thread_position_in_grid]])        // (d in [0..Dh/2), h in [0..Hq), t in [0..T))
+// A 128-dim head vector lives in one simdgroup, lane l holding dims 4l..4l+3. RoPE pairs dim d with d+64, which
+// sits in lane l^16.
+static inline float4 rope_lane(float4 x, uint pos, uint lane, float log_theta) {
+    const float4 xp = simd_shuffle_xor(x, 16u);
+    const uint dbase = (lane & 15u) * 4u;
+    const bool hi = lane >= 16u;
+    float4 r;
+    for (uint i = 0; i < 4u; ++i) {
+        const float2 cs = rope_cs(pos, dbase + i, 128u, log_theta);
+        r[i] = hi ? rope_hi(xp[i], x[i], cs) : rope_lo(x[i], xp[i], cs);
+    }
+    return r;
+}
+
+// Orthonormal Walsh-Hadamard transform of a 128-dim vector in the lane layout (2 in-register stages, 5 shuffle
+// stages). Rotating Q and K by the same H keeps every score; V is stored rotated and the attention output is
+// rotated back (H is its own inverse). It spreads outlier channels over all dims before quantization (KV "h" modes).
+static inline float4 had128(float4 x, uint lane) {
+    const float4 y = float4(x[0] + x[1], x[0] - x[1], x[2] + x[3], x[2] - x[3]);
+    x = float4(y[0] + y[2], y[1] + y[3], y[0] - y[2], y[1] - y[3]);
+    for (uint m = 1u; m < 32u; m <<= 1u) {
+        const float4 o = simd_shuffle_xor(x, m);
+        x = (lane & m) ? (o - x) : (x + o);
+    }
+    return x * 0.088388347648f;
+}
+
+// One KV row = one (position, kv head) vector of 128 values. BITS 16: half[128]. BITS 8/4: signed integers
+// (int8, or 4-bit offset by 8), plus 4 half scales, one per 32 dims (8 lanes), symmetric round-to-nearest.
+// Scales sit in their own plane after the slot's data rows, so a data row is 256/128/64 bytes and never straddles
+// a cache line (rows of 136 bytes with inline scales made q8 decode slower than fp16 at 3.9K, D21).
+template <uint BITS> constexpr uint kv_data_bytes() { return BITS == 16u ? 256u : 16u * BITS; }
+template <uint BITS> constexpr uint kv_scale_bytes() { return BITS == 16u ? 0u : 8u; }
+
+// Where (slot, position p, kv head h) lives: data row and scale quad.
+template <uint BITS>
+struct KVAddr {
+    device uchar* d; device half* s; size_t dstride, sstride;   // per position
+    KVAddr(device uchar* cache, uint kv_slot, uint max_seq, uint Hkv, uint h) {
+        const size_t rows = size_t(max_seq) * Hkv;
+        device uchar* base = cache + size_t(kv_slot) * rows * (kv_data_bytes<BITS>() + kv_scale_bytes<BITS>());
+        d = base + size_t(h) * kv_data_bytes<BITS>();
+        s = (device half*)(base + rows * kv_data_bytes<BITS>()) + size_t(h) * 4u;
+        dstride = size_t(Hkv) * kv_data_bytes<BITS>();
+        sstride = size_t(Hkv) * 4u;
+    }
+    device uchar* drow(uint p) const { return d + size_t(p) * dstride; }
+    device half* srow(uint p) const { return s + size_t(p) * sstride; }
+};
+
+template <uint BITS>
+static inline float4 kv_load(device const uchar* row, device const half* sc, uint lane) {
+    if (BITS == 16u) return float4(((device const half4*)row)[lane]);
+    const float s = float(sc[lane >> 3]);
+    if (BITS == 8u) return float4(((device const char4*)row)[lane]) * s;
+    const uint u = ((device const ushort*)row)[lane];
+    return (float4(float(u & 15u), float((u >> 4) & 15u), float((u >> 8) & 15u), float(u >> 12)) - 8.0f) * s;
+}
+
+// Rounds x to what the cache will hold and returns that, so a new token's own K/V reads the same values in this
+// step as every later step reads back (T=1 decode, batched verify and prefill agree on every position). Writes the
+// row when `write`. Needs the whole simdgroup (group max over 8 lanes).
+template <uint BITS>
+static inline float4 kv_put(float4 x, uint lane, device uchar* row, device half* sc, bool write) {
+    if (BITS == 16u) {
+        const half4 h = half4(x);
+        if (write) ((device half4*)row)[lane] = h;
+        return float4(h);
+    }
+    const float QM = BITS == 8u ? 127.0f : 7.0f;
+    float a = max(max(abs(x.x), abs(x.y)), max(abs(x.z), abs(x.w)));
+    a = max(a, simd_shuffle_xor(a, 1u));
+    a = max(a, simd_shuffle_xor(a, 2u));
+    a = max(a, simd_shuffle_xor(a, 4u));
+    const half sh = half(a / QM);
+    const float s = float(sh);
+    const float4 q = clamp(rint(x * (s > 0.0f ? 1.0f / s : 0.0f)), -QM, QM);
+    if (write) {
+        if (BITS == 8u) {
+            ((device char4*)row)[lane] = char4(q);
+        } else {
+            const uint4 u = uint4(q + 8.0f);
+            ((device ushort*)row)[lane] = ushort(u.x | (u.y << 4) | (u.z << 8) | (u.w << 12));
+        }
+        if ((lane & 7u) == 0u) sc[lane >> 3] = sh;
+    }
+    return q * s;
+}
+
+// RoPE for a wide prefill chunk: rotates Q in place and writes the chunk's K/V rows. One simdgroup per (t, head).
+template <uint BITS, bool ROT>
+static inline void rope_kv_write_rows(
+    device float* Q, device const float* K_in, device const float* V_in, device uchar* K_cache, device uchar* V_cache,
+    uint T, uint pos0, uint Hq, uint Hkv, uint kv_slot, uint max_seq, float log_theta, uint2 tg, uint lane)
 {
-    uint halfD = Dh >> 1;
-    uint d = gid.x;
-    uint h = gid.y;
-    uint t = gid.z;
-    if (d >= halfD || h >= Hq || t >= T) return;
-
-    const float2 cs = rope_cs(pos0 + t, d, Dh, log_theta);
-
-    // Rotate Q in-place
-    size_t q_off = (size_t(t) * Hq + h) * Dh;
-    float q0 = Q[q_off + d];
-    float q1 = Q[q_off + d + halfD];
-    Q[q_off + d]         = rope_lo(q0, q1, cs);
-    Q[q_off + d + halfD] = rope_hi(q0, q1, cs);
-
-    // Rotate K and write K, V into FP16 KV cache
+    const uint t = tg.x, h = tg.y;
+    if (t >= T || h >= Hq) return;
+    const uint pos = pos0 + t;
+    device float4* qrow = (device float4*)(Q + (size_t(t) * Hq + h) * 128u);
+    float4 q = rope_lane(qrow[lane], pos, lane, log_theta);
+    if (ROT) q = had128(q, lane);
+    qrow[lane] = q;
     if (h < Hkv) {
-        size_t kv_in_off = (size_t(t) * Hkv + h) * Dh;
-        float k0 = K_in[kv_in_off + d];
-        float k1 = K_in[kv_in_off + d + halfD];
-        size_t dst_off = (((size_t(kv_slot) * max_seq + (pos0 + t)) * Hkv) + h) * Dh;
-        K_cache[dst_off + d]         = half(rope_lo(k0, k1, cs));
-        K_cache[dst_off + d + halfD] = half(rope_hi(k0, k1, cs));
-        V_cache[dst_off + d]         = half(V_in[kv_in_off + d]);
-        V_cache[dst_off + d + halfD] = half(V_in[kv_in_off + d + halfD]);
+        const size_t in_off = (size_t(t) * Hkv + h) * 128u;
+        const KVAddr<BITS> ka(K_cache, kv_slot, max_seq, Hkv, h), va(V_cache, kv_slot, max_seq, Hkv, h);
+        float4 k = rope_lane(((device const float4*)(K_in + in_off))[lane], pos, lane, log_theta);
+        float4 v = ((device const float4*)(V_in + in_off))[lane];
+        if (ROT) { k = had128(k, lane); v = had128(v, lane); }
+        kv_put<BITS>(k, lane, ka.drow(pos), ka.srow(pos), true);
+        kv_put<BITS>(v, lane, va.drow(pos), va.srow(pos), true);
     }
 }
 
-// Split-position variant (flash-decoding inside one threadgroup): NSG simdgroups per (t, hq), simdgroup s takes
-// positions s, s+NSG, s+2*NSG, ... with its own running max / sum / accumulator, then the partial states are merged.
-// The old kernel walked every position in one dependent chain (simd_sum + 2 exp per position): on M5 it cost
-// ~7 of 42 ms per Ouro token at a 60-token context and grows with context (D17). The split depends only on the
-// position index, never on T, so a token gets identical attention in a T=1 step and inside a batched verify.
-// It replaced a serial kernel (one simdgroup per head walking every position): Ouro on an M3 Ultra at a 3.6K
-// context decoded 5.2 -> 53 tok/s and prefilled 77 -> 385 tok/s (32 simdgroups).
-template <uint NSG>
-static inline void gqa_attn_d128_split(
-    device const float* Q, device const half* K_cache, device const half* V_cache, device float* Out,
-    uint T, uint pos0, uint Hq, uint Hkv, uint kv_slot, uint max_seq, uint2 tgid, uint sg, uint lane,
-    threadgroup float* sm, threadgroup float* sl, threadgroup float4 (*sacc)[32])
-{
-    uint t  = tgid.x;
-    uint hq = tgid.y;
-    if (t >= T || hq >= Hq) return;
-    uint hkv = hq / (Hq / Hkv);
-    uint seq_end = pos0 + t + 1u;
-    const float scale = 0.088388347648f;
-    float4 qv = ((device const float4*)(Q + (size_t(t) * Hq + hq) * 128u))[lane] * scale;
-    size_t slot_base = size_t(kv_slot) * max_seq * Hkv * 128u;
-    size_t pos_stride = size_t(Hkv) * 128u;
-    device const half* k_slot = K_cache + slot_base + size_t(hkv) * 128u;
-    device const half* v_slot = V_cache + slot_base + size_t(hkv) * 128u;
-
-    float m = -1e30f, l_sum = 0.0f;
-    float4 acc = float4(0.0f);
-    for (uint p = sg; p < seq_end; p += NSG) {
-        float4 kv = float4(((device const half4*)(k_slot + size_t(p) * pos_stride))[lane]);
-        float score = simd_sum(dot(qv, kv));
-        float m_new = max(m, score);
-        float alpha = exp(m - m_new);
-        float beta  = exp(score - m_new);
-        l_sum = l_sum * alpha + beta;
-        float4 vv = float4(((device const half4*)(v_slot + size_t(p) * pos_stride))[lane]);
-        acc = acc * alpha + vv * beta;
-        m = m_new;
-    }
-    if (lane == 0) { sm[sg] = m; sl[sg] = l_sum; }
-    sacc[sg][lane] = acc;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (sg != 0) return;
-    float M = sm[0];
-    for (uint i = 1; i < NSG; ++i) M = max(M, sm[i]);
-    float L = 0.0f; float4 A = float4(0.0f);
-    for (uint i = 0; i < NSG; ++i) { float w = exp(sm[i] - M); L += sl[i] * w; A += sacc[i][lane] * w; }
-    ((device float4*)(Out + (size_t(t) * Hq + hq) * 128u))[lane] = A * (1.0f / max(L, 1e-12f));
-}
-
-#define ULOOP_ATTN_KERNEL(NAME, NSG) \
+#define ULOOP_KV_WRITE_KERNEL(NAME, BITS, ROT) \
 kernel void NAME( \
-    device const float* Q [[buffer(0)]], device const half* K_cache [[buffer(1)]], \
-    device const half* V_cache [[buffer(2)]], device float* Out [[buffer(3)]], \
-    constant uint& T [[buffer(4)]], constant uint& pos0 [[buffer(5)]], constant uint& Hq [[buffer(6)]], \
-    constant uint& Hkv [[buffer(7)]], constant uint& kv_slot [[buffer(8)]], constant uint& max_seq [[buffer(9)]], \
-    uint2 tgid [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]], \
-    uint lane [[thread_index_in_simdgroup]]) \
+    device float* Q [[buffer(0)]], device const float* K_in [[buffer(1)]], device const float* V_in [[buffer(2)]], \
+    device uchar* K_cache [[buffer(3)]], device uchar* V_cache [[buffer(4)]], \
+    constant uint& T [[buffer(5)]], constant uint& pos0 [[buffer(6)]], constant uint& Hq [[buffer(7)]], \
+    constant uint& Hkv [[buffer(8)]], constant uint& kv_slot [[buffer(9)]], constant uint& max_seq [[buffer(10)]], \
+    constant float& log_theta [[buffer(11)]], \
+    uint2 tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) \
 { \
-    threadgroup float sm[NSG], sl[NSG]; \
-    threadgroup float4 sacc[NSG][32]; \
-    gqa_attn_d128_split<NSG>(Q, K_cache, V_cache, Out, T, pos0, Hq, Hkv, kv_slot, max_seq, tgid, sg, lane, sm, sl, sacc); \
+    rope_kv_write_rows<BITS, ROT>(Q, K_in, V_in, K_cache, V_cache, T, pos0, Hq, Hkv, kv_slot, max_seq, log_theta, tg, lane); \
 }
-ULOOP_ATTN_KERNEL(uloop_gqa_attn_d128_s8, 8)
-ULOOP_ATTN_KERNEL(uloop_gqa_attn_d128_s16, 16)
-ULOOP_ATTN_KERNEL(uloop_gqa_attn_d128_s32, 32)
 
 // Prefill attention for wide chunks: a threadgroup takes 8 query tokens of one head, so every K/V row it reads
 // from the cache serves 8 queries instead of 1 (the per-token kernel re-read the whole context for each prompt
-// token, which made long prompts attention-bound). 4 simdgroups split the positions; causal mask per query (D19).
-kernel void uloop_gqa_attn_prefill_q8(
-    device const float* Q [[buffer(0)]], device const half* K_cache [[buffer(1)]],
-    device const half* V_cache [[buffer(2)]], device float* Out [[buffer(3)]],
-    constant uint& T [[buffer(4)]], constant uint& pos0 [[buffer(5)]], constant uint& Hq [[buffer(6)]],
-    constant uint& Hkv [[buffer(7)]], constant uint& kv_slot [[buffer(8)]], constant uint& max_seq [[buffer(9)]],
-    uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]])
+// token, which made long prompts attention-bound). 4 simdgroups split the positions; causal mask per query (D20).
+// Q arrives rotated (rope, and H in the ROT modes) by rope_kv_write_rows.
+template <uint BITS, bool ROT>
+static inline void gqa_attn_prefill(
+    device const float* Q, device const uchar* K_cache, device const uchar* V_cache, device float* Out,
+    uint T, uint pos0, uint Hq, uint Hkv, uint kv_slot, uint max_seq, uint2 tg, uint sg, uint lane,
+    threadgroup float (*sm)[8], threadgroup float (*sl)[8], threadgroup float4 (*sacc)[8][32])
 {
     constexpr uint NSG = 4u, QB = 8u;
-    threadgroup float sm[NSG][QB], sl[NSG][QB];
-    threadgroup float4 sacc[NSG][QB][32];
     const uint tb = tg.x * QB, hq = tg.y;
     const uint hkv = hq / (Hq / Hkv);
     const uint nq = min(QB, T - tb);
@@ -726,16 +737,13 @@ kernel void uloop_gqa_attn_prefill_q8(
     float4 q[QB];
     for (uint i = 0; i < QB; ++i)
         q[i] = ((device const float4*)(Q + (size_t(tb + min(i, nq - 1u)) * Hq + hq) * 128u))[lane] * scale;
-    const size_t slot_base = size_t(kv_slot) * max_seq * Hkv * 128u;
-    const size_t pos_stride = size_t(Hkv) * 128u;
-    device const half* k_slot = K_cache + slot_base + size_t(hkv) * 128u;
-    device const half* v_slot = V_cache + slot_base + size_t(hkv) * 128u;
+    const KVAddr<BITS> ka((device uchar*)K_cache, kv_slot, max_seq, Hkv, hkv), va((device uchar*)V_cache, kv_slot, max_seq, Hkv, hkv);
     float m[QB], l[QB]; float4 acc[QB];
     for (uint i = 0; i < QB; ++i) { m[i] = -1e30f; l[i] = 0.0f; acc[i] = float4(0.0f); }
     const uint seq_end = pos0 + tb + nq;               // last query sees positions < seq_end
     for (uint p = sg; p < seq_end; p += NSG) {
-        const float4 kv = float4(((device const half4*)(k_slot + size_t(p) * pos_stride))[lane]);
-        const float4 vv = float4(((device const half4*)(v_slot + size_t(p) * pos_stride))[lane]);
+        const float4 kv = kv_load<BITS>(ka.drow(p), ka.srow(p), lane);
+        const float4 vv = kv_load<BITS>(va.drow(p), va.srow(p), lane);
         for (uint i = 0; i < QB; ++i) {
             if (p > pos0 + tb + i) continue;            // causal (uniform across the simdgroup)
             const float s = simd_sum(dot(q[i], kv));
@@ -757,18 +765,35 @@ kernel void uloop_gqa_attn_prefill_q8(
         for (uint j = 1; j < NSG; ++j) M = max(M, sm[j][i]);
         float L = 0.0f; float4 A = float4(0.0f);
         for (uint j = 0; j < NSG; ++j) { const float w = exp(sm[j][i] - M); L += sl[j][i] * w; A += sacc[j][i][lane] * w; }
-        ((device float4*)(Out + (size_t(tb + i) * Hq + hq) * 128u))[lane] = A * (1.0f / max(L, 1e-12f));
+        A *= (1.0f / max(L, 1e-12f));
+        if (ROT) A = had128(A, lane);
+        ((device float4*)(Out + (size_t(tb + i) * Hq + hq) * 128u))[lane] = A;
     }
 }
 
-// Small-T attention with RoPE and the KV write folded in (D18): one stage instead of two per layer. Q and the
-// new keys are rotated in registers (dims d and d+64 sit in lanes l and l^16), new positions are read from the
-// projection buffers instead of the cache, and the first query head of each KV group writes its token's K/V to the
-// cache for later steps. Same helpers and the same position split as the two-kernel path, so the same bits.
-template <uint NSG>
+#define ULOOP_ATTN_PF_KERNEL(NAME, BITS, ROT) \
+kernel void NAME( \
+    device const float* Q [[buffer(0)]], device const uchar* K_cache [[buffer(1)]], \
+    device const uchar* V_cache [[buffer(2)]], device float* Out [[buffer(3)]], \
+    constant uint& T [[buffer(4)]], constant uint& pos0 [[buffer(5)]], constant uint& Hq [[buffer(6)]], \
+    constant uint& Hkv [[buffer(7)]], constant uint& kv_slot [[buffer(8)]], constant uint& max_seq [[buffer(9)]], \
+    uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]], \
+    uint lane [[thread_index_in_simdgroup]]) \
+{ \
+    threadgroup float sm[4][8], sl[4][8]; \
+    threadgroup float4 sacc[4][8][32]; \
+    gqa_attn_prefill<BITS, ROT>(Q, K_cache, V_cache, Out, T, pos0, Hq, Hkv, kv_slot, max_seq, tg, sg, lane, sm, sl, sacc); \
+}
+
+// Small-T attention with RoPE and the KV write folded in (D18): one stage instead of two per layer. NSG simdgroups
+// per (t, hq) split the positions (simdgroup s takes s, s+NSG, ...) with an online softmax each, then merge; the
+// split depends only on the position, never on T, so a token gets the same attention in a T=1 step and inside a
+// batched verify (D17). New positions are read from the projection buffers and rounded exactly as the cache will
+// hold them (kv_put); the first query head of each KV group writes its token's row for later steps.
+template <uint BITS, bool ROT, uint NSG>
 static inline void gqa_attn_rope_d128(
     device const float* Q, device const float* K_in, device const float* V_in,
-    device half* K_cache, device half* V_cache, device float* Out,
+    device uchar* K_cache, device uchar* V_cache, device float* Out,
     uint T, uint pos0, uint Hq, uint Hkv, uint kv_slot, uint max_seq, float log_theta,
     uint2 tgid, uint sg, uint lane,
     threadgroup float* sm, threadgroup float* sl, threadgroup float4 (*sacc)[32])
@@ -780,46 +805,28 @@ static inline void gqa_attn_rope_d128(
     uint hkv = hq / group;
     uint seq_end = pos0 + t + 1u;
     const float scale = 0.088388347648f;
-    const uint dbase = (lane & 15u) * 4u;
-    const bool hi = lane >= 16u;
 
-    float4 q = ((device const float4*)(Q + (size_t(t) * Hq + hq) * 128u))[lane];
-    float4 qp = simd_shuffle_xor(q, 16u);
-    float4 qr;
-    for (uint i = 0; i < 4u; ++i) {
-        float2 cs = rope_cs(pos0 + t, dbase + i, 128u, log_theta);
-        qr[i] = hi ? rope_hi(qp[i], q[i], cs) : rope_lo(q[i], qp[i], cs);
-    }
+    float4 qr = rope_lane(((device const float4*)(Q + (size_t(t) * Hq + hq) * 128u))[lane], pos0 + t, lane, log_theta);
+    if (ROT) qr = had128(qr, lane);
     float4 qv = qr * scale;
 
-    size_t slot_base = size_t(kv_slot) * max_seq * Hkv * 128u;
-    size_t pos_stride = size_t(Hkv) * 128u;
-    device half* k_slot = K_cache + slot_base + size_t(hkv) * 128u;
-    device half* v_slot = V_cache + slot_base + size_t(hkv) * 128u;
+    const KVAddr<BITS> ka(K_cache, kv_slot, max_seq, Hkv, hkv), va(V_cache, kv_slot, max_seq, Hkv, hkv);
 
     float m = -1e30f, l_sum = 0.0f;
     float4 acc = float4(0.0f);
     for (uint p = sg; p < seq_end; p += NSG) {
         float4 kv, vv;
         if (p < pos0) {
-            kv = float4(((device const half4*)(k_slot + size_t(p) * pos_stride))[lane]);
-            vv = float4(((device const half4*)(v_slot + size_t(p) * pos_stride))[lane]);
+            kv = kv_load<BITS>(ka.drow(p), ka.srow(p), lane);
+            vv = kv_load<BITS>(va.drow(p), va.srow(p), lane);
         } else {
             const size_t in_off = (size_t(p - pos0) * Hkv + hkv) * 128u;
-            float4 k = ((device const float4*)(K_in + in_off))[lane];
-            float4 kp = simd_shuffle_xor(k, 16u);
-            half4 kh;
-            for (uint i = 0; i < 4u; ++i) {
-                float2 cs = rope_cs(p, dbase + i, 128u, log_theta);
-                kh[i] = half(hi ? rope_hi(kp[i], k[i], cs) : rope_lo(k[i], kp[i], cs));
-            }
-            half4 vh = half4(((device const float4*)(V_in + in_off))[lane]);
-            if (p == seq_end - 1u && hq == hkv * group) {
-                ((device half4*)(k_slot + size_t(p) * pos_stride))[lane] = kh;
-                ((device half4*)(v_slot + size_t(p) * pos_stride))[lane] = vh;
-            }
-            kv = float4(kh);
-            vv = float4(vh);
+            float4 k = rope_lane(((device const float4*)(K_in + in_off))[lane], p, lane, log_theta);
+            float4 v = ((device const float4*)(V_in + in_off))[lane];
+            if (ROT) { k = had128(k, lane); v = had128(v, lane); }
+            const bool own = (p == seq_end - 1u && hq == hkv * group);
+            kv = kv_put<BITS>(k, lane, ka.drow(p), ka.srow(p), own);
+            vv = kv_put<BITS>(v, lane, va.drow(p), va.srow(p), own);
         }
         float score = simd_sum(dot(qv, kv));
         float m_new = max(m, score);
@@ -837,14 +844,16 @@ static inline void gqa_attn_rope_d128(
     for (uint i = 1; i < NSG; ++i) M = max(M, sm[i]);
     float L = 0.0f; float4 A = float4(0.0f);
     for (uint i = 0; i < NSG; ++i) { float w = exp(sm[i] - M); L += sl[i] * w; A += sacc[i][lane] * w; }
-    ((device float4*)(Out + (size_t(t) * Hq + hq) * 128u))[lane] = A * (1.0f / max(L, 1e-12f));
+    A *= (1.0f / max(L, 1e-12f));
+    if (ROT) A = had128(A, lane);
+    ((device float4*)(Out + (size_t(t) * Hq + hq) * 128u))[lane] = A;
 }
 
-#define ULOOP_ATTN_ROPE_KERNEL(NAME, NSG) \
+#define ULOOP_ATTN_ROPE_KERNEL(NAME, BITS, ROT, NSG) \
 kernel void NAME( \
     device const float* Q [[buffer(0)]], device const float* K_in [[buffer(1)]], \
-    device const float* V_in [[buffer(2)]], device half* K_cache [[buffer(3)]], \
-    device half* V_cache [[buffer(4)]], device float* Out [[buffer(5)]], \
+    device const float* V_in [[buffer(2)]], device uchar* K_cache [[buffer(3)]], \
+    device uchar* V_cache [[buffer(4)]], device float* Out [[buffer(5)]], \
     constant uint& T [[buffer(6)]], constant uint& pos0 [[buffer(7)]], constant uint& Hq [[buffer(8)]], \
     constant uint& Hkv [[buffer(9)]], constant uint& kv_slot [[buffer(10)]], constant uint& max_seq [[buffer(11)]], \
     constant float& log_theta [[buffer(12)]], \
@@ -853,12 +862,23 @@ kernel void NAME( \
 { \
     threadgroup float sm[NSG], sl[NSG]; \
     threadgroup float4 sacc[NSG][32]; \
-    gqa_attn_rope_d128<NSG>(Q, K_in, V_in, K_cache, V_cache, Out, T, pos0, Hq, Hkv, kv_slot, max_seq, log_theta, \
-                            tgid, sg, lane, sm, sl, sacc); \
+    gqa_attn_rope_d128<BITS, ROT, NSG>(Q, K_in, V_in, K_cache, V_cache, Out, T, pos0, Hq, Hkv, kv_slot, max_seq, \
+                                       log_theta, tgid, sg, lane, sm, sl, sacc); \
 }
-ULOOP_ATTN_ROPE_KERNEL(uloop_gqa_attn_rope_d128_s8, 8)
-ULOOP_ATTN_ROPE_KERNEL(uloop_gqa_attn_rope_d128_s16, 16)
-ULOOP_ATTN_ROPE_KERNEL(uloop_gqa_attn_rope_d128_s32, 32)
+
+// One set of kernels per KV mode (--kv-quant): fp16, q8, q4, and q8h/q4h with the Hadamard rotation.
+#define ULOOP_KV_MODE(MODE, BITS, ROT) \
+ULOOP_KV_WRITE_KERNEL(uloop_rope_kv_write_##MODE, BITS, ROT) \
+ULOOP_ATTN_PF_KERNEL(uloop_attn_pf_##MODE, BITS, ROT) \
+ULOOP_ATTN_ROPE_KERNEL(uloop_attn_rope_##MODE##_s8, BITS, ROT, 8) \
+ULOOP_ATTN_ROPE_KERNEL(uloop_attn_rope_##MODE##_s16, BITS, ROT, 16) \
+ULOOP_ATTN_ROPE_KERNEL(uloop_attn_rope_##MODE##_s32, BITS, ROT, 32)
+ULOOP_KV_MODE(fp16, 16u, false)
+ULOOP_KV_MODE(q8, 8u, false)
+ULOOP_KV_MODE(q4, 4u, false)
+ULOOP_KV_MODE(q8h, 8u, true)
+ULOOP_KV_MODE(q4h, 4u, true)
+
 
 // Embedding gather on the GPU: out[t] = float(emb[toks[t]]). The embedding table is the bundle's f16 file mapped
 // read-only (file-backed pages, not app memory), so a draft chain can feed each drafted token back into the next

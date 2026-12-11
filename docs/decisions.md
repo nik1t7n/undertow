@@ -1043,3 +1043,78 @@ and **0 runtime latency overhead**. Verified on Studio with both a 3-tensor MLX 
 Left for Sprint 3: native C++ OpenAI/Anthropic HTTP server (`/v1/chat/completions`, `/v1/messages`) with streaming SSE +
 automatic Prefix Cache across requests, manifest-driven multi-architecture generalization (removing remaining Qwen4
 `constexpr` dims + validating a second MoE architecture), and iPhone 17 Pro port.
+
+## D26. Undertow 2.0 Sprint 3A: Universal Large-MoE Engine (Zero Hardcoded Qwen4 Dimensions + Standard Pre-Norm GQA-MoE Path)
+
+Goal: decouple the `q4mob` NVMe-MoE engine and Metal kernels from hardcoded Qwen4 compile-time dimensions (`40` layers,
+`2048` hidden, `256` experts, `8` top-k, `512` `moe_inter`, `256` `head_dim`, `16`/`2` heads, `64` partial RoPE, `1e7`
+theta, `248320` vocab) and add a full **Standard Pre-Norm GQA-MoE** execution path (no HyperConnections, no GDN, no PLE),
+preserving 100% parity and zero performance regression on existing `qwen4-turbo.q4mob` bundles.
+
+### 1. Dynamic `ModelConfig` + Tensor-Key Introspection (`engine/q4mob_engine.mm`)
+
+Removed all hardcoded model-size `constexpr` constants from `q4mob_engine.mm`, keeping only generous struct capacity
+bounds (`kMaxT = 4`, `kMaxPrefillT = 128`, `kMaxTopK = 16`, `kMaxExperts = 512`, `kMaxUniqTN = 64`,
+`kMaxPrefillPairs = 2048`, `kRouteStride = 2048`). At `load()`, the engine populates `ModelConfig` directly from
+standard HuggingFace `text_config` fields in `manifest.json` (`num_hidden_layers`, `hidden_size`,
+`num_attention_heads`, `num_key_value_heads`, `head_dim`, `rotary_dim` / `partial_rotary_factor`, `rope_theta`,
+`rms_norm_eps`, `rms_one_plus`, `num_experts` / `num_local_experts`, `num_experts_per_tok` / `experts_per_token`,
+`moe_intermediate_size`, `shared_expert_intermediate_size`, `vocab_size`, `eos_token_id`, `norm_topk_prob`,
+`router_sigmoid` / `scoring_func`, `router_top_k_first`, `layer_types`) plus automatic tensor-key introspection:
+
+- Prefix detection (`language_model.model` vs `model`, `language_model.lm_head` vs `lm_head`).
+- Architecture mode: HyperConnections (`qwen4_hc`), Hybrid GDN+GQA Pre-Norm (`gqa_moe_hybrid`), or Standard Pre-Norm
+  GQA-MoE (`gqa_moe`).
+- Conditional allocation: HyperConnections scratch (`b_normed`, `b_mix_low`, `b_mix_up`, `b_inj`), PLE tables/states,
+  GDN recurrent states (`b_qkv`, `b_gdn_y`, `gdn_states`), shared expert buffers, attention gate buffers, and MTP
+  buffers are allocated only when the loaded bundle actually uses them (saving 60+ MiB on standard GQA-MoE models).
+- Full support for optional QKV/O/router BF16 biases, optional QK-norm, optional attention output gate, optional shared
+  expert (both gated and additive), configurable `rms_one_plus`, Q4/Q6/Q8/BF16 resident projections, Q4/Q8/BF16
+  `embed.bin`, and softmax / topk-first-softmax / sigmoid routers.
+- Fixed two subtle bugs uncovered during generalization:
+  1. Layer-0 full-attention KV cache binding in `forward_40` and `forward_40_prefill` previously passed `nil` assuming
+     layer 0 was always GDN; now binds `k_caches[attn_idx[0]]` / `v_caches[attn_idx[0]]` cleanly.
+  2. `expert_profile.bin` key count previously changed between `--mtp` (`41 * 256`) and non-`--mtp` (`40 * 256`),
+     silently skipping warm-start after a non-MTP run. Now `total_layer_slots` reflects the bundle's total expert layers
+     (`num_layers + has_mtp_tensors`) and profile load/save handles `min(hdr.num_keys, kNumKeys)` safely.
+
+### 2. Generalized Metal 3 Kernels (`engine/q4mob_kernels.metal`)
+
+- `mv_bf16`: replaced fixed `threadgroup float4 xs4[512]` (previously capped at `in_dim <= 2048`) with a zero-barrier
+  L1-direct `uint4` coalesced kernel supporting arbitrary `hidden_size` (2048, 2880, 4096+).
+- Added `residual_add` and `add_bias_bf16` for standard Pre-Norm residual updates and optional projection/router biases.
+- `AttnPrepParams` + `attn_prep_q`, `attn_prep_kv_store`, `attn_prep_kv_store_q8`, `attn_sdpa_gate`,
+  `attn_sdpa_gate_split`, `attn_sdpa_gate_split_q8`: parameterized for `head_dim` in `{64, 128, 256}`, arbitrary GQA
+  head ratios, full or partial RoPE (`rotary_dim <= head_dim`), configurable `rope_theta`, optional QK-norm, optional
+  `1+w` vs `w` RMSNorm, and optional attention output gate.
+- `MoeExpertParams`, `MoeExpertParamsTN`, `MoePrefillMeta` + all 12 MoE decode and wide-prefill kernels: parameterized
+  for arbitrary `hidden_dim`, `moe_inter`, `top_k <= 16`, `num_experts <= 512`, `group_size` in `{64, 128}`, and optional
+  shared expert / shared gate. In `moe_experts_down_pf_grouped`, preserved the 1-shot register-reuse fast path when
+  `ng_inter <= 8` (`moe_inter <= 512`, zero Qwen4 regression) and added a 4-token-blocked general loop for larger
+  `moe_inter` (768, 1024, 1408, 1536, 2880).
+
+### 3. CLI Generalization (`tools/undertow_cli.mm`)
+
+Auto-detects `tiktoken.model` or HuggingFace `tokenizer.json` (`load_hf_json`), allows `--ids` runs without a tokenizer
+file for synthetic tests, reads stop tokens from `eng.eos_token_id()` / `eng.im_end_token_id()`, and prints the
+auto-detected architecture summary on load.
+
+### 4. Verification Results (Mac Studio, Metal 3 GPU)
+
+**A. Synthetic Standard Pre-Norm GQA-MoE Exact Mathematical Parity (`tools/test_gqa_moe.py`, pure-Python FP32 reference vs Metal GPU, 10/10 PASS):**
+
+| Suite & Architecture | Modes Tested | Token Parity | Max Logit Diff (BF16 / Q8 KV) |
+|---|---|---|---:|
+| **Case A (Qwen3-style GQA-MoE)**: 4L, h=512, 8Q/2KV, `hd=64`, full RoPE, E=16, k=4, `mi=256`, QK-norm, BF16 embed | `T=1` BF16-KV, `T=1` Q8-KV, Wide `PF_T`, `UNDERTOW_SYNC=1`, low-cache eviction (`cache=16`) | **5 / 5 exact (8/8 tok)** | **0.00003** / 0.01042 |
+| **Case B (GPT-OSS / GLM large-inter)**: 2L, h=1024, 8Q/2KV, `hd=128`, partial RoPE (0.5), E=10, k=4, `mi=768 > 512`, additive shared, QKV/O/router biases, `top_k_first`, Q8 embed | `T=1` BF16-KV, Wide `PF_T` (blocked `mi=768`), `T=1` Q8-KV | **3 / 3 exact (6/6 tok)** | **0.00005** / 0.00280 |
+| **Case C (GLM sigmoid + gated)**: 2L, h=512, 4Q/2KV, `hd=256`, partial RoPE (0.25), E=16, k=4, `mi=256`, `router_sigmoid`, `attn_gate`, `shared_gate`, `rms_one_plus` | `T=1` BF16-KV, Wide `PF_T` BF16-KV | **2 / 2 exact (6/6 tok)** | **0.00003** |
+
+**B. Zero Regression on Existing Untouched `qwen4-turbo.q4mob` Bundle (Cold Zero-Pagecache NVMe SSD, `warm` 213 ms = physical SSD, `cache=768`):**
+- `p_ru` (`mtp=1`): `arch=qwen4_hc (40L h=2048 E=256 k=8)`, `prefill = 57.57 tok/s`, `decode = 19.78 tok/s` (`tok/step=1.75`, `draft_acc=75.0%`, `fp=3.290 GiB`), exact token parity.
+- `p_en` (`mtp=0`): `warm=829` preserved cleanly across MTP off/on, `decode = 15.32 tok/s`, exact token parity.
+- `p_512` (`prompt=608, mtp=1`): `prefill = 80.01 tok/s`, `warm=829`, exact `## Summary of Warehouse Records` parity.
+
+### 5. Target Large-MoE Readiness Matrix
+
+- **Ready out of the box (universal packer only):** `Qwen3-Next-80B-A3B` (48L hybrid GDN+GQA, Pre-Norm, h=2048, hd=256, 512E, top_k=10, mi=512, gated shared), `Qwen3-30B-A3B` / `Qwen3-235B-A22B` / `Qwen3-Coder-480B-A35B` (Pre-Norm GQA-MoE, hd=128, QK-norm).
+- **Small per-family kernel hooks (~20-40 lines when packing):** `GLM-4.5-Air` (`first_k_dense_replace=1` dense layer 0 + selection-only `e_score_correction_bias`), `GPT-OSS-120B` (clamped SwiGLU `alpha=1.702, limit=7.0` + attention sinks + alternating sliding window 128).

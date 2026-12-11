@@ -134,6 +134,12 @@ public:
     int tuner_moves() const;           // how many times the online tuner changed a knob
     double cache_working_set() const;  // measured distinct experts per decode step (EMA)
     int32_t eos_token_id() const;
+    int32_t im_end_token_id() const;
+    int num_layers() const;
+    int num_experts() const;
+    int top_k() const;
+    int hidden_size() const;
+    std::string arch_name() const;
 
 private:
     struct Impl;

@@ -37,7 +37,7 @@ int main(int argc, char** argv) {
     @autoreleasepool {
         if (argc < 2) { fprintf(stderr, "usage: undertow_cli BUNDLE [options]\n"); return 2; }
         std::string bundle = argv[1], metal = "engine/q4mob_kernels.metal", prompt_file, ids_arg, json_out, lora_path;
-        int max_new = 128, cache = 1024, max_drafts = 0, prefk = -1, tail_skip = 8;  // 0 / -1 = online-tuned; 8 = exact
+        int max_new = 128, cache = 1024, max_drafts = 0, prefk = -1, tail_skip = -1;  // 0 / -1 = online-tuned; -1 = exact
         float lora_scale = 0.0f;
         bool mtp = false, kv_q8 = true, prefix_cache = false, repeat_prefix = false;
         for (int i = 2; i < argc; ++i) {
@@ -61,7 +61,20 @@ int main(int argc, char** argv) {
         }
         std::string err;
         q4mob::Tokenizer tok;
-        if (!tok.load(bundle + "/tiktoken.model", err)) { fprintf(stderr, "tokenizer: %s\n", err.c_str()); return 1; }
+        bool has_tok = false;
+        NSFileManager* fm = [NSFileManager defaultManager];
+        std::string tik_path = bundle + "/tiktoken.model";
+        std::string hf_path = bundle + "/tokenizer.json";
+        if ([fm fileExistsAtPath:[NSString stringWithUTF8String:tik_path.c_str()]]) {
+            if (!tok.load(tik_path, err)) { fprintf(stderr, "tokenizer: %s\n", err.c_str()); return 1; }
+            has_tok = true;
+        } else if ([fm fileExistsAtPath:[NSString stringWithUTF8String:hf_path.c_str()]]) {
+            if (!tok.load_hf_json(hf_path, err)) { fprintf(stderr, "tokenizer: %s\n", err.c_str()); return 1; }
+            has_tok = true;
+        } else if (ids_arg.empty()) {
+            fprintf(stderr, "tokenizer: neither tiktoken.model nor tokenizer.json found in %s\n", bundle.c_str());
+            return 1;
+        }
         std::vector<int32_t> prompt;
         if (!ids_arg.empty()) {
             const char* p = ids_arg.c_str();
@@ -83,9 +96,11 @@ int main(int argc, char** argv) {
             printf("lora merged=%d tensors in %.0fms (%s)\n", merged, (CFAbsoluteTimeGetCurrent() - tlo) * 1000.0, lora_path.c_str());
         }
         eng.set_prefetch_k(prefk);
-        if (tail_skip < 8) eng.set_tail_skip_rank(tail_skip);
-        printf("loaded %.2fs prompt=%zu cache=%d (active %d [%dH+%dC] warm=%d %.0fms) kv=%s mtp=%d prefK=%d fp=%.3f GiB\n",
-               CFAbsoluteTimeGetCurrent() - tl, prompt.size(), cache, eng.cache_active_slots(),
+        if (tail_skip >= 0) eng.set_tail_skip_rank(tail_skip);
+        printf("loaded %.2fs arch=%s (%dL h=%d E=%d k=%d) prompt=%zu cache=%d (active %d [%dH+%dC] warm=%d %.0fms) kv=%s mtp=%d prefK=%d fp=%.3f GiB\n",
+               CFAbsoluteTimeGetCurrent() - tl, eng.arch_name().c_str(),
+               eng.num_layers(), eng.hidden_size(), eng.num_experts(), eng.top_k(),
+               prompt.size(), cache, eng.cache_active_slots(),
                eng.cache_hot_slots(), eng.cache_cold_slots(), eng.warm_loaded_slots(), eng.warm_load_ms(),
                eng.kv_q8() ? "q8" : "bf16", mtp, prefk, eng.footprint_gib());
         fflush(stdout);
@@ -99,7 +114,7 @@ int main(int argc, char** argv) {
         };
         int steps = 0, drafted = 0, accepted = 0;
         double t0 = CFAbsoluteTimeGetCurrent(), t_prefill = 0, t_decode = 0;
-        auto is_eos = [&](int32_t t) { return t == 248046 || t == eng.eos_token_id(); };
+        auto is_eos = [&](int32_t t) { return t == eng.eos_token_id() || (eng.im_end_token_id() >= 0 && t == eng.im_end_token_id()); };
         std::vector<int32_t> oracle;  // UNDERTOW_ORACLE=file with a GEN_IDS line of a reference run
         if (const char* of = getenv("UNDERTOW_ORACLE")) {
             std::ifstream f(of); std::string line;
@@ -160,7 +175,7 @@ int main(int argc, char** argv) {
         double per = dec_n > 0 ? 1.0 / dec_n : 0;
         printf("GEN_IDS:");
         for (int32_t g : gen) printf(" %d", g);
-        printf("\nTEXT: %s\n", tok.decode(gen).c_str());
+        printf("\nTEXT: %s\n", has_tok ? tok.decode(gen).c_str() : "(no tokenizer)");
         printf("RESULT prefill=%.2f tok/s decode=%.2f tok/s steps=%d tok/step=%.2f draft_acc=%.1f%% io=%.1f gpu=%.1f busy=%.1f "
                "mtp=%.1f ms/tok hit=%.1f%% pref=%.1f%% fp=%.3f GiB kv_res=%.3f GiB pool_res=%.3f GiB slots=%d (%dH+%dC) "
                "fh=%d pfx_hits=%d shrinks=%d grows=%d swap_delta=%.0f MiB "

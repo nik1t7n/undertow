@@ -317,17 +317,7 @@ final class VoiceChatViewModel: ObservableObject {
         engine.connect(player, to: engine.mainMixerNode, format: format)
         engine.mainMixerNode.outputVolume = muted ? 0 : 1
         // loudness of what is actually playing drives the orb while the answer speaks
-        engine.mainMixerNode.installTap(onBus: 0, bufferSize: 1024, format: nil) { [weak self] buf, _ in
-            guard let ch = buf.floatChannelData?[0], buf.frameLength > 0 else { return }
-            var sum: Float = 0
-            for k in 0..<Int(buf.frameLength) { sum += ch[k] * ch[k] }
-            let db = 10 * log10(max(sum / Float(buf.frameLength), 1e-9))
-            let target = max(0, min(1, (db + 50) / 38))
-            Task { @MainActor in
-                guard let self, self.phase == .speaking else { return }
-                self.level += (target - self.level) * (target > self.level ? 0.55 : 0.2)
-            }
-        }
+        engine.mainMixerNode.installTap(onBus: 0, bufferSize: 1024, format: nil, block: Self.levelTap(WeakRef(self)))
         do { try engine.start() } catch { phase = .error("Audio output: \(error.localizedDescription)"); return false }
         player.play()
         engineReady = true
@@ -346,9 +336,32 @@ final class VoiceChatViewModel: ObservableObject {
         }
         queued += 1
         let gen = generation
-        player.scheduleBuffer(buf, completionCallbackType: .dataPlayedBack) { [weak self] _ in
-            Task { @MainActor in self?.played(gen) }
+        player.scheduleBuffer(buf, completionCallbackType: .dataPlayedBack,
+                              completionHandler: Self.playedHandler(WeakRef(self), gen))
+    }
+
+    // AVAudioEngine calls taps and completion handlers on its own audio threads. A closure written inside this
+    // @MainActor class inherits main-actor isolation and the Swift 6 runtime traps when such a thread calls it
+    // (_dispatch_assert_queue_fail, the Voice crash of 2026-12-11), so these blocks are made in nonisolated helpers
+    // and only hop back to the main actor with their result.
+    private nonisolated static func levelTap(_ vm: WeakRef<VoiceChatViewModel>) -> @Sendable (AVAudioPCMBuffer, AVAudioTime) -> Void {
+        return { buf, _ in
+            guard let ch = buf.floatChannelData?[0], buf.frameLength > 0 else { return }
+            var sum: Float = 0
+            for k in 0..<Int(buf.frameLength) { sum += ch[k] * ch[k] }
+            let db = 10 * log10(max(sum / Float(buf.frameLength), 1e-9))
+            let target = max(0, min(1, (db + 50) / 38))
+            Task { @MainActor in vm.ref?.outputLevel(target) }
         }
+    }
+
+    private nonisolated static func playedHandler(_ vm: WeakRef<VoiceChatViewModel>, _ gen: Int) -> @Sendable (AVAudioPlayerNodeCompletionCallbackType) -> Void {
+        return { _ in Task { @MainActor in vm.ref?.played(gen) } }
+    }
+
+    private func outputLevel(_ target: Float) {
+        guard phase == .speaking else { return }
+        level += (target - level) * (target > level ? 0.55 : 0.2)
     }
 
     private func played(_ gen: Int) {
@@ -363,6 +376,12 @@ final class VoiceChatViewModel: ObservableObject {
         level = 0
         onFinished?()
     }
+}
+
+/// A weak reference that may travel to an audio or I/O thread; the object is touched only back on the main actor.
+final class WeakRef<T: AnyObject>: @unchecked Sendable {
+    weak var ref: T?
+    init(_ r: T) { ref = r }
 }
 
 // MARK: - Orb
@@ -471,10 +490,7 @@ struct VoiceStudioView: View {
         .background(pal.canvas)
         .onDrop(of: [.fileURL], isTargeted: $dropHover) { providers in
             guard let p = providers.first else { return false }
-            _ = p.loadObject(ofClass: URL.self) { url, _ in
-                guard let url else { return }
-                Task { @MainActor in voiceVM.send(fileURL: url) }
-            }
+            _ = p.loadObject(ofClass: URL.self, completionHandler: Self.dropHandler(WeakRef(voiceVM)))
             return true
         }
         .overlay {
@@ -484,6 +500,14 @@ struct VoiceStudioView: View {
             }
         }
         .task { await voiceVM.refreshNodes(imgVM.settings.remoteNodes) }
+    }
+
+    // called on an I/O thread: built outside the view's main-actor isolation (see VoiceChatViewModel.levelTap)
+    private nonisolated static func dropHandler(_ vm: WeakRef<VoiceChatViewModel>) -> @Sendable (URL?, (any Error)?) -> Void {
+        return { url, _ in
+            guard let url else { return }
+            Task { @MainActor in vm.ref?.send(fileURL: url) }
+        }
     }
 
     private var orbDock: some View {

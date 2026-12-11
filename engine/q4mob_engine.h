@@ -50,6 +50,11 @@ public:
               int expert_cache_slots = 96,
               bool enable_mtp = true);
 
+    // Load and merge a standard MLX or HuggingFace PEFT LoRA adapter (directory or .safetensors)
+    // directly into quantized resident weights in-place (zero extra RAM, zero runtime latency).
+    // Returns number of merged tensors (>= 0), or -1 on error.
+    int load_lora(const std::string& lora_path, std::string& error_out, float scale_override = 0.0f);
+
     void reset_state();
 
     // Standard T=1 single-token forward pass.

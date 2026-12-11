@@ -978,3 +978,68 @@ cleanly (31.11 tok/s, 0 swapouts).
 Left for Sprint 2: wide batched prefill (`T_pf = 16/32` with expert-grouped GEMM for cold prefill >100 tok/s),
 load-time `--lora` merge into `resident.bin`, adaptive middle-loop depth, and a second non-Qwen4 MoE bundle to prove
 multi-model generalization.
+
+## D25. Undertow 2.0 Sprint 2: Wide Batched Prefill (`T <= 128`, 4.2x Cold NVMe Speedup) + Load-Time Generalized `--lora` Merge
+
+Goal: smash the cold-NVMe prefill bottleneck (previously capped at ~21 tok/s on real uncached SSD at `T=4`) and add
+zero-overhead load-time LoRA merging for both MLX and HuggingFace PEFT adapters.
+
+### 1. Wide Batched Prefill (`T <= 128`, `UNDERTOW_PREFILL_T=4|16|32|64|128`, default `128`)
+
+Root cause: at `T = 4`, each prefill chunk read all 1.415 GiB of resident dense weights and streamed ~12 missed experts
+per layer (~170 MiB/tok total NVMe reads), capping cold zero-pagecache prefill at ~21 tok/s on a 6+ GB/s NVMe SSD.
+Because each layer has only `E = 256` total experts, scaling chunk size `T` up to `128` amortizes both dense resident
+weight reads (32x fewer passes) and NVMe expert reads (`<= 256` unique experts shared across 128 tokens = ~4.2x less
+NVMe bytes per token).
+
+Architecture:
+- **32x32 Simdgroup-MMA Tiled GEMM (`qmm_q4_pf`, `qmm_q6_pf`, `qmm_q8_pf`, `mm_bf16_pf`)**: 128 threads cooperatively
+  dequantize one `32x32` weight tile into 4 KiB threadgroup memory (supporting `group_size` 32/64/128, BF16 scales/biases),
+  and all 4 simdgroups run `simdgroup_float8x8` `simdgroup_multiply_accumulate` across 32 tokens simultaneously.
+- **In-Place Batched Recurrent Kernels (`ple_conv_add_pf`, `gdn_conv1d_step_pf`, `gdn_recurrent_step_pf`)**: `gdn_recurrent_step_pf`
+  loads the 30 MiB FP16 GDN state matrix into registers once across all `T` tokens (up to 32x less GDN state DRAM traffic).
+- **Expert-Grouped Wave-Split Batched MoE (`moe_experts_gu_pf`, `hadamard128_rotate_h_pf`, `moe_experts_down_pf_grouped`, `moe_pf_reduce_branch`)**:
+  packs all `T * 8 <= 1024` `(token, expert)` pairs in CSR order by unique expert (`MoePrefillMeta`). Each unique expert's
+  Gate, Up, and Down weights (Hot Q4 or Cold Hadamard-128 Q2/Q3) are loaded and unpacked into registers **once** and reused
+  across all tokens routed to that expert. Zero float atomics (2-8 MiB transient `b_pf_y` + lock-free reduction).
+- **Hit/Miss GPU-NVMe Overlap + Multi-Wave Fallback + `madvise` Reclaim**: RAM-hit experts and the shared expert compute
+  on GPU while `MTLIOCommandBuffer` streams all misses in parallel. Staging expands to 128 `MAP_ANON` slots during wide
+  prefill (supporting `--cache 0` cleanly via automatic multi-wave splitting) and immediately releases slots `[64..127]`
+  back to macOS via `MADV_FREE_REUSABLE` right after prefill so decode footprint stays lean.
+- **Anti-Thrash LFU Rule (caught by X-ray telemetry)**: initial wide prefill runs (`T=16..128`) showed `pf_hit = 0.1-0.3%`
+  because `active_slots = 927` stayed in LRU mode while a wide chunk touched `~6,800` experts, cyclically wiping the cache
+  every 5 layers (Belady thrashing). Root-cause fix: `pf_force_lfu = (num_unique * kLayers > active_slots)` switches wide
+  prefill admission to scan-resistant LFU automatically whenever the chunk's working set exceeds the pool, lifting
+  `p_long` cold prefill from 66.87 to **89.16 tok/s** (+33.3% extra on top of `T=128`).
+
+Measured scaling on real cold zero-pagecache NVMe SSD (Mac Studio, `qwen4-turbo.q4mob`, 768 cache -> 927 dual slots,
+`warm=927` taking 215 ms = 6.4 GB/s physical SSD):
+
+| Chunk `T` | `p_512` cold prefill | Speedup vs `T=4` | `pf_io` (ms/tok) | `pf_busy` (ms/tok) | `pf_hit%` |
+|---|---:|---:|---:|---:|---:|
+| `PF_T = 4` | 21.25 tok/s | 1.00x | 32.7 ms | 44.8 ms | 43.6% |
+| `PF_T = 16` | 29.30 tok/s | 1.38x | 23.3 ms | 30.5 ms | 30.1% |
+| `PF_T = 32` | 40.23 tok/s | 1.89x | 18.2 ms | 22.0 ms | 22.8% |
+| `PF_T = 64` | 59.48 tok/s | 2.80x | 12.2 ms | 14.3 ms | 20.4% |
+| **`PF_T = 128`** | **88.43 tok/s** | **4.16x** | **7.7 ms** | **8.2 ms** | 17.5% |
+
+Full 3,464-token `p_long` needle-in-a-haystack on cold NVMe (`PF_T=128`):
+- **Cold prefill: `89.16 tok/s`** (`38.8 s` total; `pf_io = 7.3 ms/tok`, `pf_busy = 7.0 ms/tok`, `pf_mtp = 0.1 ms/tok` -
+  perfectly balanced between physical NVMe SSD bandwidth and GPU compute!).
+- **Needle accuracy:** exact `The emergency override pin for vault sector north-7 is **849271**.`
+- **Repeat Prefix TTFT:** `106.6 ms` (`first_tok=760`, `match=1`, 364x vs already-accelerated 38.8 s cold prefill).
+- **Parity (`p_ru`):** 64/64 exact token-for-token across `PF_T = 4`, `16`, and `32`; `p_en` 64/64 exact on `PF_T = 16` vs `4`.
+- **`--cache 0` multi-wave fallback:** ran cleanly at **1.950 GiB** total footprint (`27.92 tok/s` prefill).
+
+### 2. Load-Time Generalized `--lora` Merge (`Engine::load_lora`)
+
+Zero-dependency safetensors + `adapter_config.json` loader supporting both MLX (`lora_a`/`lora_b`, `lora_parameters.scale`)
+and HuggingFace PEFT (`lora_A.weight`/`lora_B.weight`, `lora_alpha / r`) adapters in `F32`, `F16`, or `BF16` with
+automatic shape orientation. Merges `scale * (B @ A)` directly into resident Q4, Q6, and Q8 MLX affine tensors in-place
+at load time (skipping rows with zero LoRA delta so untouched weights stay bit-exact), costing **0 extra runtime RAM**
+and **0 runtime latency overhead**. Verified on Studio with both a 3-tensor MLX zero-delta adapter (`in_proj_qkv` Q8 +
+`q_proj` Q4 + `lm_head` Q4) and a PEFT BF16 adapter shifting `lm_head` deterministically.
+
+Left for Sprint 3: native C++ OpenAI/Anthropic HTTP server (`/v1/chat/completions`, `/v1/messages`) with streaming SSE +
+automatic Prefix Cache across requests, manifest-driven multi-architecture generalization (removing remaining Qwen4
+`constexpr` dims + validating a second MoE architecture), and iPhone 17 Pro port.

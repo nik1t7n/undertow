@@ -36,8 +36,9 @@ static const char* thermal() {
 int main(int argc, char** argv) {
     @autoreleasepool {
         if (argc < 2) { fprintf(stderr, "usage: undertow_cli BUNDLE [options]\n"); return 2; }
-        std::string bundle = argv[1], metal = "engine/q4mob_kernels.metal", prompt_file, ids_arg, json_out;
+        std::string bundle = argv[1], metal = "engine/q4mob_kernels.metal", prompt_file, ids_arg, json_out, lora_path;
         int max_new = 128, cache = 1024, max_drafts = 0, prefk = -1, tail_skip = 8;  // 0 / -1 = online-tuned; 8 = exact
+        float lora_scale = 0.0f;
         bool mtp = false, kv_q8 = true, prefix_cache = false, repeat_prefix = false;
         for (int i = 2; i < argc; ++i) {
             std::string a = argv[i];
@@ -54,6 +55,8 @@ int main(int argc, char** argv) {
             else if (a == "--kv-quant") { std::string q = next(); kv_q8 = (q == "q8" || q == "1"); }
             else if (a == "--prefix-cache") prefix_cache = true;
             else if (a == "--repeat-prefix") { prefix_cache = true; repeat_prefix = true; }
+            else if (a == "--lora") lora_path = next();
+            else if (a == "--lora-scale") lora_scale = float(atof(next().c_str()));
             else if (a == "--json") json_out = next();
         }
         std::string err;
@@ -73,6 +76,12 @@ int main(int argc, char** argv) {
         if (prefix_cache) eng.set_prefix_cache_enabled(true);
         double tl = CFAbsoluteTimeGetCurrent();
         if (!eng.load(bundle, metal, int(prompt.size()) + max_new + 16, err, cache, mtp)) { fprintf(stderr, "load: %s\n", err.c_str()); return 1; }
+        if (!lora_path.empty()) {
+            double tlo = CFAbsoluteTimeGetCurrent();
+            int merged = eng.load_lora(lora_path, err, lora_scale);
+            if (merged < 0) { fprintf(stderr, "lora: %s\n", err.c_str()); return 1; }
+            printf("lora merged=%d tensors in %.0fms (%s)\n", merged, (CFAbsoluteTimeGetCurrent() - tlo) * 1000.0, lora_path.c_str());
+        }
         eng.set_prefetch_k(prefk);
         if (tail_skip < 8) eng.set_tail_skip_rank(tail_skip);
         printf("loaded %.2fs prompt=%zu cache=%d (active %d [%dH+%dC] warm=%d %.0fms) kv=%s mtp=%d prefK=%d fp=%.3f GiB\n",
@@ -155,7 +164,8 @@ int main(int argc, char** argv) {
         printf("RESULT prefill=%.2f tok/s decode=%.2f tok/s steps=%d tok/step=%.2f draft_acc=%.1f%% io=%.1f gpu=%.1f busy=%.1f "
                "mtp=%.1f ms/tok hit=%.1f%% pref=%.1f%% fp=%.3f GiB kv_res=%.3f GiB pool_res=%.3f GiB slots=%d (%dH+%dC) "
                "fh=%d pfx_hits=%d shrinks=%d grows=%d swap_delta=%.0f MiB "
-               "swapouts=%llu thermal=%s policy=%s ws=%.0f prefK=%d drafts=%d tuner_moves=%d\n",
+               "swapouts=%llu thermal=%s policy=%s ws=%.0f prefK=%d drafts=%d tuner_moves=%d "
+               "[pf_io=%.1f pf_busy=%.1f pf_mtp=%.1f ms/tok pf_hit=%.1f%%]\n",
                prompt.size() / std::max(1e-9, t_prefill), dec_n / std::max(1e-9, t_decode), steps,
                steps ? double(dec_n) / steps : 0.0, drafted ? 100.0 * accepted / drafted : 0.0,
                dt.expert_io_ms * per, dt.gpu_ms * per, dt.gpu_busy_ms * per, dt.mtp_ms * per,
@@ -167,7 +177,11 @@ int main(int argc, char** argv) {
                eng.governor_shrinks(), eng.governor_grows(),
                swap_used_mib() - sw0, (unsigned long long)(swapouts() - so0), thermal(),
                eng.cache_lru() ? "lru" : "lfu", eng.cache_working_set(), eng.prefetch_k_now(),
-               eng.mtp_drafts_now(), eng.tuner_moves());
+               eng.mtp_drafts_now(), eng.tuner_moves(),
+               prompt.size() ? pt.expert_io_ms / prompt.size() : 0.0,
+               prompt.size() ? pt.gpu_busy_ms / prompt.size() : 0.0,
+               prompt.size() ? pt.mtp_ms / prompt.size() : 0.0,
+               pt.cache_total ? 100.0 * pt.cache_hits / pt.cache_total : 0.0);
 
         if (repeat_prefix && mtp) {
             eng.reset_state();

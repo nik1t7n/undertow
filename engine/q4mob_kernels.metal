@@ -4834,3 +4834,236 @@ kernel void gpu_router_resolve(
         route_ind_0[2] = 1u;
     }
 }
+
+// ============================================================================
+// D29: DFlash2 block drafter (SGLang DFlash2DraftModel). All shapes come from the packed sidecar manifest.
+// ============================================================================
+
+struct DfParams {
+    uint hidden;      // draft hidden size
+    uint rows;        // rows in this dispatch (T)
+    uint n_taps;      // tap features per row
+    uint slot;        // tap index (df_tap_copy)
+    uint src_stride;  // floats between source rows
+    uint heads;       // heads in the tensor (headnorm/rope)
+    uint head_dim;
+    uint ring;        // ring rows of the draft KV (0 = write in place)
+    uint pos0;        // absolute position of row 0
+    uint flags;       // bit0 rms-norm per head, bit1 rope, bit2 add residual (rmsnorm), bit3 scale
+    float eps;
+    float theta;
+    float scale;
+    uint groups;      // conv groups
+    uint group_size;
+    uint taps;        // conv taps
+    uint side;        // conv side (0 = into sublayer, 1 = out of sublayer)
+    uint block;       // draft block size
+    uint q_heads;     // attention: query heads
+    uint kv_heads;
+    uint window;      // sliding window (0 = full)
+    uint vocab;       // top-k: values per row
+    uint k;           // top-k
+    uint chunk;       // top-k: values per threadgroup chunk
+};
+
+// Copy target pre-attention vectors [T, hidden] into the tap buffer [T, n_taps, hidden] at column `slot`.
+kernel void df_tap_copy(device const float *src [[buffer(0)]], device float *dst [[buffer(1)]],
+                        constant DfParams &p [[buffer(2)]], uint2 gid [[thread_position_in_grid]]) {
+    if (gid.x >= p.hidden || gid.y >= p.rows) return;
+    dst[(ulong(gid.y) * p.n_taps + p.slot) * p.hidden + gid.x] = src[ulong(gid.y) * p.src_stride + gid.x];
+}
+
+// y = rmsnorm(x) * w, or with bit2: r += a, y = rmsnorm(r) * w. One threadgroup (256) per row.
+kernel void df_rmsnorm(device float *r [[buffer(0)]], device const float *a [[buffer(1)]],
+                       device const float *w [[buffer(2)]], device float *y [[buffer(3)]],
+                       constant DfParams &p [[buffer(4)]],
+                       uint row [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                       uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float part[8];
+    device float *x = r + ulong(row) * p.hidden;
+    device const float *ad = a + ulong(row) * p.hidden;
+    const bool add = (p.flags & 4u) != 0u;
+    float ss = 0.0f;
+    for (uint i = tid; i < p.hidden; i += 256u) {
+        float v = x[i];
+        if (add) { v += ad[i]; x[i] = v; }
+        ss += v * v;
+    }
+    ss = simd_sum(ss);
+    if (lane == 0) part[sg] = ss;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float tot = 0.0f;
+    for (uint i = 0; i < 8u; ++i) tot += part[i];
+    const float inv = rsqrt(tot / float(p.hidden) + p.eps);
+    device float *yo = y + ulong(row) * p.hidden;
+    for (uint i = tid; i < p.hidden; i += 256u) yo[i] = x[i] * inv * w[i];
+}
+
+// Per (row, head): optional per-head rms-norm (weight w[head_dim]), optional neox RoPE at pos0 + row,
+// optional scale; written in place or into a ring cache [ring, heads, head_dim] at slot (pos0 + row) % ring.
+kernel void df_head_norm_rope(device const float *x [[buffer(0)]], device const float *w [[buffer(1)]],
+                              device float *out [[buffer(2)]], constant DfParams &p [[buffer(3)]],
+                              uint2 gid [[thread_position_in_grid]]) {
+    const uint h = gid.x, t = gid.y;
+    if (h >= p.heads || t >= p.rows) return;
+    const uint hd = p.head_dim, half_d = hd / 2u;
+    device const float *xi = x + (ulong(t) * p.heads + h) * hd;
+    const uint pos = p.pos0 + t;
+    const ulong orow = (p.ring > 0u) ? ulong(pos % p.ring) : ulong(t);
+    device float *xo = out + (orow * p.heads + h) * hd;
+    float inv = 1.0f;
+    if (p.flags & 1u) {
+        float ss = 0.0f;
+        for (uint i = 0; i < hd; ++i) ss += xi[i] * xi[i];
+        inv = rsqrt(ss / float(hd) + p.eps);
+    }
+    const float sc = (p.flags & 8u) ? p.scale : 1.0f;
+    if (p.flags & 2u) {
+        for (uint i = 0; i < half_d; ++i) {
+            float x1 = xi[i] * inv, x2 = xi[i + half_d] * inv;
+            if (p.flags & 1u) { x1 *= w[i]; x2 *= w[i + half_d]; }
+            const float inv_freq = precise::pow(p.theta, -float(2u * i) / float(hd));
+            const float ang = float(pos) * inv_freq;
+            const float c = precise::cos(ang), s = precise::sin(ang);
+            xo[i] = (x1 * c - x2 * s) * sc;
+            xo[i + half_d] = (x2 * c + x1 * s) * sc;
+        }
+    } else {
+        for (uint i = 0; i < hd; ++i) {
+            float v = xi[i] * inv;
+            if (p.flags & 1u) v *= w[i];
+            xo[i] = v * sc;
+        }
+    }
+}
+
+// Grouped dynamic depthwise convolution inside one draft block:
+// out[t,c] = sum_tap (base[side,tap,c] + coef[t, side, tap, c / group_size]) * x[t - tap, c], x[t - tap] = 0
+// when (t mod block) < tap. coef rows are [2, taps, groups] (the kernel projection output).
+kernel void df_conv(device const float *x [[buffer(0)]], device const float *coef [[buffer(1)]],
+                    device const float *base [[buffer(2)]], device float *out [[buffer(3)]],
+                    constant DfParams &p [[buffer(4)]], uint2 gid [[thread_position_in_grid]]) {
+    const uint c = gid.x, t = gid.y;
+    if (c >= p.hidden || t >= p.rows) return;
+    const uint g = c / p.group_size;
+    device const float *cf = coef + ulong(t) * 2u * p.taps * p.groups + p.side * p.taps * p.groups;
+    device const float *bs = base + ulong(p.side) * p.taps * p.hidden;
+    const uint tb = t % p.block;
+    float acc = 0.0f;
+    for (uint tap = 0; tap < p.taps; ++tap) {
+        if (tb < tap) break;
+        acc += (bs[tap * p.hidden + c] + cf[tap * p.groups + g]) * x[ulong(t - tap) * p.hidden + c];
+    }
+    out[ulong(t) * p.hidden + c] = acc;
+}
+
+kernel void df_swiglu(device const float *gate [[buffer(0)]], device const float *up [[buffer(1)]],
+                      device float *out [[buffer(2)]], constant uint &n [[buffer(3)]],
+                      uint i [[thread_position_in_grid]]) {
+    if (i >= n) return;
+    out[i] = silu_f(gate[i]) * up[i];
+}
+
+// Block attention: one threadgroup (256) per (query head, row). Keys/values in ring caches
+// [ring, kv_heads, head_dim]; row t sits at absolute position pos0 + t and sees positions <= its own (causal)
+// within the sliding window. Online softmax over chunks of 1024 keys.
+kernel void df_attn(device const float *q [[buffer(0)]], device const float *kc [[buffer(1)]],
+                    device const float *vc [[buffer(2)]], device float *o [[buffer(3)]],
+                    constant DfParams &p [[buffer(4)]],
+                    uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                    uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float sc[1024];
+    threadgroup float red[8];
+    threadgroup float qs[256];
+    const uint h = tg.x, t = tg.y;
+    const uint hd = p.head_dim;
+    const uint kvh = h / (p.q_heads / p.kv_heads);
+    const uint qpos = p.pos0 + t;
+    const uint kstart = (p.window > 0u && qpos + 1u > p.window) ? (qpos + 1u - p.window) : 0u;
+    const uint nkeys = qpos + 1u - kstart;
+    device const float *qi = q + (ulong(t) * p.q_heads + h) * hd;
+    for (uint i = tid; i < hd; i += 256u) qs[i] = qi[i] * p.scale;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float m = -INFINITY, l = 0.0f, acc = 0.0f;
+    for (uint c0 = 0; c0 < nkeys; c0 += 1024u) {
+        const uint cn = min(1024u, nkeys - c0);
+        float lmax = -INFINITY;
+        for (uint j = tid; j < cn; j += 256u) {
+            const uint kp = kstart + c0 + j;
+            device const float *kr = kc + (ulong(kp % p.ring) * p.kv_heads + kvh) * hd;
+            float s = 0.0f;
+            for (uint d = 0; d < hd; ++d) s += qs[d] * kr[d];
+            sc[j] = s;
+            lmax = max(lmax, s);
+        }
+        lmax = simd_max(lmax);
+        if (lane == 0) red[sg] = lmax;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float cmax = red[0];
+        for (uint i = 1; i < 8u; ++i) cmax = max(cmax, red[i]);
+        const float mn = max(m, cmax);
+        const float corr = exp(m - mn);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float lsum = 0.0f;
+        for (uint j = tid; j < cn; j += 256u) { const float e = exp(sc[j] - mn); sc[j] = e; lsum += e; }
+        lsum = simd_sum(lsum);
+        if (lane == 0) red[sg] = lsum;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float csum = 0.0f;
+        for (uint i = 0; i < 8u; ++i) csum += red[i];
+        l = l * corr + csum;
+        if (tid < hd) {
+            float a = 0.0f;
+            for (uint j = 0; j < cn; ++j) {
+                const uint kp = kstart + c0 + j;
+                a += sc[j] * vc[(ulong(kp % p.ring) * p.kv_heads + kvh) * hd + tid];
+            }
+            acc = acc * corr + a;
+        }
+        m = mn;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (tid < hd) o[(ulong(t) * p.q_heads + h) * hd + tid] = acc / l;
+}
+
+// Top-k (k <= 32) by k rounds of arg-max. Pass 1 (ids == nullptr input): rows of `vocab` logits, one
+// threadgroup per (chunk, row). Pass 2: candidate (value, id) lists. Output per (row, chunk): k values + ids,
+// descending.
+kernel void df_topk(device const float *vals [[buffer(0)]], device const int *ids_in [[buffer(1)]],
+                    device float *out_v [[buffer(2)]], device int *out_i [[buffer(3)]],
+                    constant DfParams &p [[buffer(4)]], constant uint &has_ids [[buffer(5)]],
+                    uint2 tg [[threadgroup_position_in_grid]], uint2 ntg [[threadgroups_per_grid]],
+                    uint tid [[thread_index_in_threadgroup]],
+                    uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float v[4096];
+    threadgroup float rv[8];
+    threadgroup uint ri[8];
+    const uint chunk = tg.x, row = tg.y;
+    const uint beg = chunk * p.chunk;
+    const uint n = min(p.chunk, p.vocab - min(beg, p.vocab));
+    device const float *src = vals + ulong(row) * p.vocab + beg;
+    for (uint j = tid; j < n; j += 256u) v[j] = src[j];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const ulong ob = (ulong(row) * ntg.x + chunk) * p.k;
+    for (uint r = 0; r < p.k; ++r) {
+        float bv = -INFINITY; uint bi = 0xFFFFFFFFu;
+        for (uint j = tid; j < n; j += 256u) {
+            if (v[j] > bv || (v[j] == bv && j < bi)) { bv = v[j]; bi = j; }
+        }
+        for (uint off = 16u; off > 0u; off >>= 1u) {
+            const float ov = simd_shuffle_down(bv, off);
+            const uint oi = simd_shuffle_down(bi, off);
+            if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+        }
+        if (lane == 0) { rv[sg] = bv; ri[sg] = bi; }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0) {
+            float fv = rv[0]; uint fi = ri[0];
+            for (uint i = 1; i < 8u; ++i) if (rv[i] > fv || (rv[i] == fv && ri[i] < fi)) { fv = rv[i]; fi = ri[i]; }
+            out_v[ob + r] = fv;
+            out_i[ob + r] = (fi == 0xFFFFFFFFu) ? -1 : (has_ids ? ids_in[ulong(row) * p.vocab + beg + fi] : int(beg + fi));
+            if (fi != 0xFFFFFFFFu) v[fi] = -INFINITY;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}

@@ -1,6 +1,6 @@
 // undertow CLI (Stage 1): greedy generation on a q4mob bundle with full telemetry.
 // usage: undertow_cli BUNDLE [--metal PATH] [--prompt-file F | --ids a,b,c] [--max-new N] [--cache SLOTS]
-//                     [--mtp] [--max-drafts D] [--prefetch K] [--json OUT]
+//                     [--mtp] [--spec] [--dflash DIR] [--max-drafts D] [--prefetch K] [--json OUT]
 // Prints generated ids (for exact parity checks across machines and cache settings) and one RESULT line.
 #import <Foundation/Foundation.h>
 #include "q4mob_engine.h"
@@ -36,7 +36,7 @@ static const char* thermal() {
 int main(int argc, char** argv) {
     @autoreleasepool {
         if (argc < 2) { fprintf(stderr, "usage: undertow_cli BUNDLE [options]\n"); return 2; }
-        std::string bundle = argv[1], metal = "engine/q4mob_kernels.metal", prompt_file, ids_arg, json_out, lora_path;
+        std::string bundle = argv[1], metal = "engine/q4mob_kernels.metal", prompt_file, ids_arg, json_out, lora_path, dflash_dir;
         int max_new = 128, cache = 1024, max_drafts = 0, prefk = -1, tail_skip = -1;  // 0 / -1 = online-tuned; -1 = exact
         float lora_scale = 0.0f;
         bool mtp = false, spec_ngram = false, kv_q8 = true, prefix_cache = false, repeat_prefix = false;
@@ -50,6 +50,7 @@ int main(int argc, char** argv) {
             else if (a == "--cache") cache = atoi(next().c_str());
             else if (a == "--mtp") mtp = true;
             else if (a == "--spec") spec_ngram = true;
+            else if (a == "--dflash") dflash_dir = next();
             else if (a == "--max-drafts") max_drafts = atoi(next().c_str());
             else if (a == "--prefetch") prefk = atoi(next().c_str());
             else if (a == "--turbo") tail_skip = atoi(next().c_str());
@@ -96,6 +97,12 @@ int main(int argc, char** argv) {
             if (merged < 0) { fprintf(stderr, "lora: %s\n", err.c_str()); return 1; }
             printf("lora merged=%d tensors in %.0fms (%s)\n", merged, (CFAbsoluteTimeGetCurrent() - tlo) * 1000.0, lora_path.c_str());
         }
+        if (!dflash_dir.empty()) {
+            double tdf = CFAbsoluteTimeGetCurrent();
+            if (!eng.load_dflash(dflash_dir, err)) { fprintf(stderr, "dflash: %s\n", err.c_str()); return 1; }
+            printf("dflash loaded in %.0fms: block=%d resident=%.1f MiB (%s)\n", (CFAbsoluteTimeGetCurrent() - tdf) * 1000.0,
+                   eng.dflash_block_size(), eng.dflash_resident_mib(), dflash_dir.c_str());
+        }
         eng.set_prefetch_k(prefk);
         if (tail_skip >= 0) eng.set_tail_skip_rank(tail_skip);
         printf("loaded %.2fs arch=%s (%dL h=%d E=%d k=%d) prompt=%zu cache=%d (active %d [%dH+%dC] warm=%d %.0fms) kv=%s mtp=%d prefK=%d fp=%.3f GiB\n",
@@ -110,6 +117,7 @@ int main(int argc, char** argv) {
         q4mob::StepTiming pt, dt, st;
         auto acc = [&](const q4mob::StepTiming& x) {
             dt.expert_io_ms += x.expert_io_ms; dt.gpu_ms += x.gpu_ms; dt.gpu_busy_ms += x.gpu_busy_ms; dt.mtp_ms += x.mtp_ms;
+            dt.draft_ms += x.draft_ms;
             dt.cache_hits += x.cache_hits; dt.cache_total += x.cache_total; dt.prefetch_hits += x.prefetch_hits;
             dt.prefetch_issued += x.prefetch_issued; dt.syncs += x.syncs;
         };
@@ -121,7 +129,8 @@ int main(int argc, char** argv) {
             std::ifstream f(of); std::string line;
             while (std::getline(f, line)) if (line.rfind("GEN_IDS:", 0) == 0) { std::stringstream ls(line.substr(8)); int v; while (ls >> v) oracle.push_back(v); }
         }
-        if (mtp || spec_ngram) {
+        const bool use_spec = mtp || spec_ngram || eng.has_dflash();
+        if (use_spec) {
             int32_t drafts[7] = {-1, -1, -1, -1, -1, -1, -1};
             int nd = 0;
             int eff_max_d = (spec_ngram && !mtp && max_drafts <= 0) ? 7 : max_drafts;
@@ -184,7 +193,7 @@ int main(int argc, char** argv) {
                "mtp=%.1f ms/tok hit=%.1f%% pref=%.1f%% fp=%.3f GiB kv_res=%.3f GiB pool_res=%.3f GiB slots=%d (%dH+%dC) "
                "fh=%d pfx_hits=%d shrinks=%d grows=%d swap_delta=%.0f MiB "
                "swapouts=%llu thermal=%s policy=%s ws=%.0f prefK=%d drafts=%d tuner_moves=%d "
-               "[pf_io=%.1f pf_busy=%.1f pf_mtp=%.1f ms/tok pf_hit=%.1f%%]\n",
+               "[pf_io=%.1f pf_busy=%.1f pf_mtp=%.1f ms/tok pf_hit=%.1f%%] dflash=%.2f ms/step\n",
                prompt.size() / std::max(1e-9, t_prefill), dec_n / std::max(1e-9, t_decode), steps,
                steps ? double(dec_n) / steps : 0.0, drafted ? 100.0 * accepted / drafted : 0.0,
                dt.expert_io_ms * per, dt.gpu_ms * per, dt.gpu_busy_ms * per, dt.mtp_ms * per,
@@ -200,7 +209,8 @@ int main(int argc, char** argv) {
                prompt.size() ? pt.expert_io_ms / prompt.size() : 0.0,
                prompt.size() ? pt.gpu_busy_ms / prompt.size() : 0.0,
                prompt.size() ? pt.mtp_ms / prompt.size() : 0.0,
-               pt.cache_total ? 100.0 * pt.cache_hits / pt.cache_total : 0.0);
+               pt.cache_total ? 100.0 * pt.cache_hits / pt.cache_total : 0.0,
+               steps ? dt.draft_ms / steps : 0.0);
 
         if (repeat_prefix && mtp) {
             eng.reset_state();

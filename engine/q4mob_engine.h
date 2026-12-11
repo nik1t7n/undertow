@@ -26,6 +26,7 @@ struct StepTiming {
     double gpu_ms = 0;
     double lm_head_ms = 0;
     double mtp_ms = 0;
+    double draft_ms = 0;    // D29: DFlash2 drafter wall time (context append + block + selector)
     int cache_hits = 0;
     int cache_total = 0;
     int unique_experts = 0; // for T=2..4 telemetry
@@ -54,6 +55,14 @@ public:
     // directly into quantized resident weights in-place (zero extra RAM, zero runtime latency).
     // Returns number of merged tensors (>= 0), or -1 on error.
     int load_lora(const std::string& lora_path, std::string& error_out, float scale_override = 0.0f);
+
+    // D29: load a DFlash2 block drafter packed by tools/pack_dflash2.py (dflash2.bin + dflash2_manifest.json).
+    // Once loaded, prefill_and_spec / step_spec_n draft with it (up to block_size - 1 drafts per step) instead
+    // of MTP / n-gram; output stays exactly greedy because every draft is verified.
+    bool load_dflash(const std::string& dir, std::string& error_out);
+    bool has_dflash() const;
+    int dflash_block_size() const;
+    double dflash_resident_mib() const;
 
     void reset_state();
 

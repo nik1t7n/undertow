@@ -1218,3 +1218,101 @@ head saturates around `tok/step = 2.2-2.9` (~20-21 tok/s at 3.3 GiB, ~24 tok/s a
 Breaking **35-45+ tok/s at 3.3 GiB cold NVMe** requires amortizing one SSD pass across `tau = 5-6` accepted tokens per
 step - i.e. plugging a lightweight block-diffusion drafter (such as `RadixArk/Qwen4-35B-A3B-Dflash2`, ~350 MB Q4) directly
 into the now-verified `T <= 8` `step_spec_n` / `forward_40_spec_wide` verifier.
+
+## D29. DFlash2 block-diffusion drafter on the `T <= 8` verifier: exact, generic, not yet faster than MTP
+
+Goal: plug `RadixArk/Qwen4-35B-A3B-Dflash2` (5-layer block-diffusion drafter, block 8, 395M params) into the D28
+`T <= 8` verifier to amortize one cold-NVMe expert pass over 5-6 accepted tokens, without quality loss and without
+model-specific constants. Design notes and the math: `docs/dflash2_spec.md`.
+
+### 1. What was built
+
+- `tools/pack_dflash2.py`: generic packer. Reads any DFlash2 HF checkpoint (`config.json` + safetensors), validates
+  every option against what the engine implements (rejects the rest), writes a `dflash2-v1` sidecar: dense part
+  (q/o/gate/up/down Q4, k/v/fc/conv/selector projections Q8, norms and base kernels F32) and a page-aligned BF16 tail
+  with the two selector codebooks (mmapped, only the ~120 rows a step touches become resident). All dims, layer
+  windows, tap layers, block size, mask id, conv sizes, selector rank/top-k and logit options live in the manifest.
+- `tools/dflash2_ref.py`: NumPy reference of the whole drafter (context, block forward, conv, selector walk), an
+  offline acceptance simulator over tap dumps, and `parity`, which replays the engine's `UNDERTOW_DFLASH_DUMP` record
+  by record.
+- Engine (`engine/q4mob_engine.{h,mm}`, `engine/q4mob_kernels.metal`): `Engine::load_dflash(dir)`; taps are copied
+  inside the existing forwards (`encode_layer_partA` / `_pf`, so T=1, all-hit, pipelined, wide prefill and
+  `spec_wide` all feed them) with no extra sync; the drafter (context append + block + target `lm_head` on the draft
+  rows + top-k + selector projection) is one command buffer per step, the 7-step selector walk runs on the CPU over
+  the mmapped codebooks. 7 small kernels (`df_tap_copy`, `df_rmsnorm`, `df_head_norm_rope`, `df_conv`, `df_swiglu`,
+  `df_attn` with a ring KV and sliding window, `df_topk`); matmuls reuse `encode_qmv_off` (QProj gained an optional
+  buffer). Only the first `1 + max_drafts` block rows run, which is exact because the block is causal.
+  `prefill_and_spec` / `step_spec_n` use the drafter when it is loaded; the app bridge is unchanged.
+- CLI: `--dflash DIR`, `dflash=... ms/step` in RESULT. Diagnostics: `UNDERTOW_TAP_DUMP` + `UNDERTOW_TAP_LAYERS`,
+  `UNDERTOW_DFLASH_DUMP`, `UNDERTOW_DFLASH_PROF`, `UNDERTOW_DFLASH_MMA`.
+- Resident cost: 161.9 MiB dense + ring KV, +0.2 GiB footprint; load 21 ms.
+
+### 2. The tap definition, measured
+
+Qwen4 has 4 hyper-connection streams and `fc` expects one 2048-vector per tap layer (19, 23, 27, 31, 35); upstream
+SGLang does not capture Qwen4 taps and the fork that does is private. Six candidates were dumped from T=1 runs and
+scored offline (BF16 drafter, 128 tokens, acceptance length = tokens per verify step):
+
+| Tap candidate | en | ru | table (512) | math |
+|---|---:|---:|---:|---:|
+| HC-mixed input of layer L | 2.54 | 1.35 | 2.25 | 3.18 |
+| **HC-mixed input of layer L+1 (= output of L)** | **3.66** | **1.97** | **3.66** | **6.40** |
+| mean / sum of the 4 streams after L | 2.72 | 1.42 | 2.72 | 3.63 |
+| stream 0 after L | 2.12 | 1.42 | 1.78 | 2.40 |
+| final HC mixer after L | 2.67 | 1.62 | 2.54 | 4.23 |
+| mean of streams before L | 2.46 | 1.39 | 2.51 | 3.18 |
+
+Chosen: input of L+1 (pooled 3.30). Q4/Q8 packing loses nothing (3.77 / 1.97 / 3.66 / 6.40). The model card's 4.66
+is on the NVFP4 target; ours is the oQ4e turbo bundle, and Russian is the weak spot of this drafter.
+
+### 3. Exactness
+
+- Drafter, Metal vs NumPy (same packed weights, engine dumps): max relative error of the draft hidden 3.8e-6 to
+  6.4e-6, top-16 candidate sets 13/13, 15/15, 29/29, 42/42, drafts and selector slots 100% equal (en, ru, math).
+- `tools/test_gqa_moe.py` 12/12, `app/bridge/undertow_bridge.mm` `-fsyntax-only` clean.
+- Greedy output: drafts are only proposals, every emitted token is the verifier's argmax. Found while checking: the
+  CLI's T=1 reference prefills token by token while every speculative mode uses wide prefill, so comparing against it
+  flags differences from token 0-1 for MTP as well (also on the unmodified D28 build). Against a T=1 run with the same
+  wide prefill (`UNDERTOW_BATCHED_PREFILL=1`), 29 of 64 runs (mtp + dflash 3/5/7, 4 prompts, 4 budgets) are identical
+  for 96 tokens; the rest diverge later (token 7-95), MTP at the same kind of positions as DFlash2. Cause: the
+  `T = 2..8` verifier kernels sum in a different order than T=1, and with Q8 KV and 40 layers the drift reaches
+  top-2 margins of 0.01-0.85 logits. This is a property of the D28 verifier, not of any drafter; a bit-exact
+  verifier is its own task.
+
+### 4. Speed (Mac Studio, `qwen4-turbo.q4mob`, 96 tokens, `UNDERTOW_NO_PROFILE_SAVE=1`)
+
+Caveat: an unrelated ML training job kept the Studio GPU at 94-100% for the whole session, so absolute numbers are
+~25% below D28 (T=1 RAM 44 vs 58 tok/s). Modes ran back to back per prompt so the comparison is paired.
+
+decode tok/s, `T=1 / mtp / dflash d3 / d5 / d7` (mtp d=3 at 8192, d=2 below):
+
+| cache (fp T=1 / dflash) | en | ru | table | math |
+|---|---|---|---|---|
+| 8192 (15.1 / 15.3 GiB) | 44.2 / 64.1 / 51.2 / 40.5 / 40.7 | 43.8 / 53.4 / 34.5 / 22.9 / 19.1 | 43.5 / 50.0 / 50.2 / 39.0 / 29.5 | 44.3 / 66.7 / 65.2 / 53.5 / 53.6 |
+| 2048 (5.2 / 5.5 GiB) | 20.8 / 25.9 / 26.4 / 20.8 / 19.7 | 24.6 / 27.2 / 18.3 / 13.6 / 11.4 | 20.2 / 22.1 / 21.1 / 18.5 / 14.0 | 20.4 / 27.5 / 29.8 / 26.2 / 25.4 |
+| 1024 (3.5 / 3.8 GiB) | 16.4 / 20.4 / 10.9* / 16.1 / 15.3 | 19.0 / 22.0 / 14.2 / 10.1 / 8.5 | 15.3 / 18.1 / 18.6 / 10.4 / 8.8 | 16.2 / 24.2 / 26.5 / 22.2 / 21.3 |
+| 768 (3.1 / 3.4 GiB) | 15.4 / 20.6 / 19.4 / 14.9 / 14.4 | 18.1 / 20.9 / 15.1 / 9.3 / 7.8 | 14.6 / 17.3 / 18.0 / 13.7 / 10.2 | 14.8 / 20.7 / 23.0 / 19.8 / 18.8 |
+
+(*) single outlier run (io 57 ms/tok vs ~30 in its neighbours).
+
+Tokens per step reach 5.59 (math, d7) and 4.32 (en, d7) against 2.4-3.4 for MTP, but speed does not follow:
+
+- Drafter time 5.5-10 ms/step (target 1.5-3). Profiled: context append 0.6 ms, 5 layers ~4 ms (dispatch-bound, ~75
+  small kernels), target `lm_head` on 7 rows 3.9 ms with 4-row passes, 2.3 ms with 32x32 MMA (now the default for
+  the head; MMA on the small layer matrices was slower, 8.3 ms, and is off).
+- Wider verify costs more than it returns: at `T = 6..8` every rejected draft still routes 8 experts per layer, so
+  cold-NVMe io grows from ~30 to 45-80 ms/tok, and in RAM `T >= 5` leaves the 1-CB all-hit path for `spec_wide`.
+- Acceptance per draft is lower than MTP's except on math and tables (ru 31% vs 63%, en 67% vs 83% at d3).
+
+Net: DFlash2 d3 wins on math (768: 23.0 vs 20.7 MTP, +11%; 1024: +9%; 2048: +8%), ties on tables, loses on English
+(-6%) and Russian (-28%). MTP stays the default; `--dflash` is opt-in.
+
+### 5. Next levers, in order of measured weight
+
+1. Adaptive width per step from the selector score and running acceptance (fall back to d1-d3 or to MTP when the
+   drafter is unsure); this alone turns ru/en from losses into ties and keeps the math wins.
+2. 1-CB all-hit fast path for `T = 5..8` (RAM), and miss-aware drafting on cold NVMe (stop the draft at a token
+   whose experts are not resident).
+3. Drafter kernels: fuse norm+conv+rope, one dispatch per projection pair, FlashHead vocabulary for the draft head;
+   expected ~2-3 ms/step.
+4. Bit-exact verifier (`T = 2..8` kernels summing in T=1 order) if strict token parity across modes is required.

@@ -301,6 +301,12 @@ struct TensorLoc {
     std::vector<int> shape;
 };
 
+struct DfParams {  // mirrors DfParams in q4mob_kernels.metal
+    uint32_t hidden, rows, n_taps, slot, src_stride, heads, head_dim, ring, pos0, flags;
+    float eps, theta, scale;
+    uint32_t groups, group_size, taps, side, block, q_heads, kv_heads, window, vocab, k, chunk;
+};
+
 struct QProj {
     TensorLoc w, s, b;
     TensorLoc bias;
@@ -310,6 +316,7 @@ struct QProj {
     uint32_t in_dim = 0;
     uint32_t bits = 0;
     uint32_t group_size = 0;
+    id<MTLBuffer> buf = nil;  // weight buffer; nil = the bundle's resident buffer
 };
 
 struct HcWeights {
@@ -358,7 +365,40 @@ struct LayerWeights {
     GdnWeights gdn;
     AttnWeights attn;
     MoeWeights moe;
+    int df_tap = -1;  // D29: this layer's pre-attention input is DFlash2 tap feature #df_tap (layer L+1 for tap L)
 };
+
+// D29: DFlash2 block drafter (SGLang DFlash2DraftModel) packed by tools/pack_dflash2.py.
+struct DfLayer {
+    QProj q, k, v, o, gate, up, down, aconv, mconv;
+    uint64_t in_norm = 0, post_norm = 0, q_norm = 0, k_norm = 0, abase = 0, mbase = 0;
+};
+
+struct DFlash {
+    bool on = false;
+    bool tap_residual = false;  // false: taps are layer L+1's pre-attention input (HC mix), true: raw residual
+    int L = 0, H = 0, I = 0, nh = 0, nkv = 0, hd = 0, B = 0, ntaps = 0, ksz = 0, gsz = 1, G = 1;
+    int rank = 0, topk = 0, mask_id = 0, vocab = 0, ring = 0, chunks = 0, target_hidden = 0;
+    float eps = 1e-6f, theta = 10000.0f, out_mult = 1.0f, softcap = 0.0f, v_scale = 0.0f;
+    bool causal = true;
+    std::vector<int> taps, windows;
+    id<MTLBuffer> wbuf = nil;
+    std::vector<DfLayer> layers;
+    QProj fc, hid_proj;
+    uint64_t hidden_norm = 0, final_norm = 0;
+    void* map = nullptr;
+    size_t map_len = 0;
+    const uint16_t* pred_cb = nullptr;
+    const uint16_t* succ_cb = nullptr;
+    std::vector<id<MTLBuffer>> kring, vring;
+    id<MTLBuffer> taps_buf = nil, ctx = nil, ktmp = nil, vtmp = nil;
+    id<MTLBuffer> r = nil, h = nil, h2 = nil, a = nil, a2 = nil, q = nil, k = nil, v = nil, att = nil;
+    id<MTLBuffer> coef = nil, coef2 = nil, gate = nil, up = nil, act = nil, y = nil, logits = nil;
+    id<MTLBuffer> tk_v1 = nil, tk_i1 = nil, tk_v2 = nil, tk_i2 = nil, g = nil;
+    std::vector<float> mask_embed;
+    FILE* dump = nullptr;  // UNDERTOW_DFLASH_DUMP: context rows and block outputs for tools/dflash2_ref.py parity
+};
+
 
 struct MtpWeights {
     bool enabled = false;
@@ -618,6 +658,14 @@ struct Engine::Impl {
     id<MTLBuffer> b_route_params = nil;           // total_layer_slots * 2 x kRouteStride (phase 0 hits + phase 1 misses)
     id<MTLBuffer> b_route_indirect = nil;         // total_layer_slots * 2 x 16 B threadgroup counts for gate/up dispatch
     bool pipelined = true;                        // UNDERTOW_SYNC=1 selects the synchronous per-layer path
+    // Diagnostic tap dump (UNDERTOW_TAP_DUMP=file, UNDERTOW_TAP_LAYERS=19,23,...): T=1 synchronous path only.
+    // Per token: int32 token, int32 pos, then per tap layer L (in list order): streams before L [hc_width],
+    // streams after L [hc_width], pre-attn mix of L [hidden], pre-attn mix of L+1 [hidden], final mix of
+    // streams after L [hidden], all float32. Used to identify which target vector a draft model reads.
+    FILE* tap_f = nullptr;
+    std::vector<int> tap_layers;
+    std::vector<float> tap_rec;
+    id<MTLBuffer> b_tapmix = nil;
     bool split_moe = true;                        // UNDERTOW_NO_SPLIT_MOE=1 disables Phase 0/1 Hit+Miss overlap
     bool gpu_route_enabled = true;                // UNDERTOW_NO_GPU_ROUTE=1 disables GPU router + 1-CB all-hit fast path
     bool pref_t4 = true;                          // UNDERTOW_PREF_T2_ONLY=1 restricts L->L+1 prefetch to T<=2
@@ -663,6 +711,9 @@ struct Engine::Impl {
     id<MTLComputePipelineState> p_rms_grouped = nil;
     id<MTLComputePipelineState> p_silu_scale = nil;
     id<MTLComputePipelineState> p_hc_mix = nil;
+    id<MTLComputePipelineState> p_df_tap = nil, p_df_norm = nil, p_df_rope = nil, p_df_conv = nil;
+    id<MTLComputePipelineState> p_df_swiglu = nil, p_df_attn = nil, p_df_topk = nil;
+    DFlash df;
     id<MTLComputePipelineState> p_hc_write = nil;
     id<MTLComputePipelineState> p_mtp_fuse = nil;
     id<MTLComputePipelineState> p_ple_gate = nil;
@@ -1584,6 +1635,7 @@ struct Engine::Impl {
 
     void encode_qmv_off(id<MTLComputeCommandEncoder> enc, const QProj& p,
                         id<MTLBuffer> x, uint64_t x_off, id<MTLBuffer> y, uint64_t y_off, int T) {
+        id<MTLBuffer> wb = p.buf ? p.buf : resident_buf;
         if (T > 4 && T < mma_min_t) {
             for (int off_t = 0; off_t < T; off_t += 4) {
                 int sub_t = std::min(4, T - off_t);
@@ -1599,7 +1651,7 @@ struct Engine::Impl {
             if (T >= mma_min_t && (p.in_dim % 32u) == 0u) {
                 [enc setComputePipelineState:p_mm_bf16_pf];
                 [enc setBuffer:x offset:x_off atIndex:0];
-                [enc setBuffer:resident_buf offset:p.w.offset atIndex:1];
+                [enc setBuffer:wb offset:p.w.offset atIndex:1];
                 [enc setBuffer:y offset:y_off atIndex:2];
                 [enc setBytes:&od length:4 atIndex:3];
                 [enc setBytes:&idim length:4 atIndex:4];
@@ -1609,7 +1661,7 @@ struct Engine::Impl {
             } else if (T >= 2) {
                 [enc setComputePipelineState:p_mv_bf16_tn];
                 [enc setBuffer:x offset:x_off atIndex:0];
-                [enc setBuffer:resident_buf offset:p.w.offset atIndex:1];
+                [enc setBuffer:wb offset:p.w.offset atIndex:1];
                 [enc setBuffer:y offset:y_off atIndex:2];
                 [enc setBytes:&od length:4 atIndex:3];
                 [enc setBytes:&idim length:4 atIndex:4];
@@ -1618,7 +1670,7 @@ struct Engine::Impl {
             } else {
                 [enc setComputePipelineState:p_mv_bf16];
                 [enc setBuffer:x offset:x_off atIndex:0];
-                [enc setBuffer:resident_buf offset:p.w.offset atIndex:1];
+                [enc setBuffer:wb offset:p.w.offset atIndex:1];
                 [enc setBuffer:y offset:y_off atIndex:2];
                 [enc setBytes:&od length:4 atIndex:3];
                 [enc setBytes:&idim length:4 atIndex:4];
@@ -1633,9 +1685,9 @@ struct Engine::Impl {
             QMVParams qp{p.out_dim, p.in_dim, p.group_size, p.bits, uint32_t(T)};
             [enc setComputePipelineState:pipe];
             [enc setBuffer:x offset:x_off atIndex:0];
-            [enc setBuffer:resident_buf offset:p.w.offset atIndex:1];
-            [enc setBuffer:resident_buf offset:p.s.offset atIndex:2];
-            [enc setBuffer:resident_buf offset:p.b.offset atIndex:3];
+            [enc setBuffer:wb offset:p.w.offset atIndex:1];
+            [enc setBuffer:wb offset:p.s.offset atIndex:2];
+            [enc setBuffer:wb offset:p.b.offset atIndex:3];
             [enc setBuffer:y offset:y_off atIndex:4];
             [enc setBytes:&qp length:sizeof(qp) atIndex:5];
             [enc dispatchThreadgroups:MTLSizeMake((uint32_t(T) + 31u) / 32u, (p.out_dim + 31u) / 32u, 1)
@@ -1658,9 +1710,9 @@ struct Engine::Impl {
         QMVParams qp{p.out_dim, p.in_dim, p.group_size, p.bits, uint32_t(T)};
         [enc setComputePipelineState:pipe];
         [enc setBuffer:x offset:x_off atIndex:0];
-        [enc setBuffer:resident_buf offset:p.w.offset atIndex:1];
-        [enc setBuffer:resident_buf offset:p.s.offset atIndex:2];
-        [enc setBuffer:resident_buf offset:p.b.offset atIndex:3];
+        [enc setBuffer:wb offset:p.w.offset atIndex:1];
+        [enc setBuffer:wb offset:p.s.offset atIndex:2];
+        [enc setBuffer:wb offset:p.b.offset atIndex:3];
         [enc setBuffer:y offset:y_off atIndex:4];
         [enc setBytes:&qp length:sizeof(qp) atIndex:5];
         uint32_t tgs = (p.out_dim + rows_per_tg - 1) / rows_per_tg;
@@ -1887,6 +1939,7 @@ struct Engine::Impl {
                             id<MTLBuffer> hyper_buf, int cur_pos, int T,
                             const LayerWeights* pred_next_lw = nullptr) {
         int alt_bank = 1 - cur_bank;
+        if (lw.df_tap >= 0 && df.on && df.tap_residual) encode_df_tap(enc, hyper_buf, uint32_t(cfg.hc_width), lw.df_tap, T);
         if (lw.has_ple) {
             encode_qmv(enc, ple.key_proj, b_ple_emb, b_ple_k, T);
             encode_qmv(enc, ple.value_proj, b_ple_emb, b_ple_v, T);
@@ -1929,6 +1982,7 @@ struct Engine::Impl {
         }
 
         encode_pre_attn(enc, lw, hyper_buf, b_mixed, b_inj, T);
+        if (lw.df_tap >= 0 && df.on && !df.tap_residual) encode_df_tap(enc, b_mixed, uint32_t(cfg.hidden_size), lw.df_tap, T);
 
         if (lw.is_linear) {
             encode_qmv(enc, lw.gdn.qkv, b_mixed, b_qkv, T);
@@ -2928,6 +2982,308 @@ struct Engine::Impl {
         [enc dispatchThreadgroups:MTLSizeMake(uint32_t(T), 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     }
 
+    // ======================= D29: DFlash2 block drafter =======================
+    void df_set(id<MTLComputeCommandEncoder> enc, id<MTLComputePipelineState> pipe) { [enc setComputePipelineState:pipe]; }
+
+    // Drafter matmuls: rows T = block or block-1. mode 0: the engine's default (4-row passes below
+    // mma_min_t), 1: 32x32 MMA for every T >= 2 (weights read once), 2 (default): MMA only for the target
+    // lm_head (measured: MMA halves the 286 MB head pass but under-occupies the GPU on the 2-6K-row layer matrices).
+    int df_mm_mode() const { static const int m = getenv("UNDERTOW_DFLASH_MMA") ? atoi(getenv("UNDERTOW_DFLASH_MMA")) : 2; return m; }
+    void df_mm(id<MTLComputeCommandEncoder> enc, const QProj& p, id<MTLBuffer> x, uint64_t x_off,
+               id<MTLBuffer> y, uint64_t y_off, int T, bool is_head = false) {
+        const int saved = mma_min_t;
+        const int m = df_mm_mode();
+        if (m == 1 || (m == 2 && is_head)) mma_min_t = 2;
+        encode_qmv_off(enc, p, x, x_off, y, y_off, T);
+        mma_min_t = saved;
+    }
+
+    void encode_df_tap(id<MTLComputeCommandEncoder> enc, id<MTLBuffer> src, uint32_t src_stride, int slot, int T) {
+        DfParams p{};
+        p.hidden = uint32_t(df.target_hidden); p.rows = uint32_t(T); p.n_taps = uint32_t(df.ntaps);
+        p.slot = uint32_t(slot); p.src_stride = src_stride;
+        df_set(enc, p_df_tap);
+        [enc setBuffer:src offset:0 atIndex:0];
+        [enc setBuffer:df.taps_buf offset:0 atIndex:1];
+        [enc setBytes:&p length:sizeof(p) atIndex:2];
+        [enc dispatchThreads:MTLSizeMake(p.hidden, uint32_t(T), 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    }
+
+    void df_norm(id<MTLComputeCommandEncoder> enc, id<MTLBuffer> r, id<MTLBuffer> add, uint64_t w_off,
+                 id<MTLBuffer> y, int rows) {
+        DfParams p{};
+        p.hidden = uint32_t(df.H); p.eps = df.eps; p.flags = add ? 4u : 0u;
+        df_set(enc, p_df_norm);
+        [enc setBuffer:r offset:0 atIndex:0];
+        [enc setBuffer:(add ? add : r) offset:0 atIndex:1];
+        [enc setBuffer:df.wbuf offset:w_off atIndex:2];
+        [enc setBuffer:y offset:0 atIndex:3];
+        [enc setBytes:&p length:sizeof(p) atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake(uint32_t(rows), 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    }
+
+    // flags: 1 per-head rms-norm (w_off), 2 RoPE, 8 scale. ring > 0 writes into ring slot (pos0 + row) % ring.
+    void df_head(id<MTLComputeCommandEncoder> enc, id<MTLBuffer> x, uint64_t w_off, id<MTLBuffer> out,
+                 int heads, int rows, int pos0, uint32_t ring, uint32_t flags, float scale) {
+        DfParams p{};
+        p.heads = uint32_t(heads); p.head_dim = uint32_t(df.hd); p.rows = uint32_t(rows); p.pos0 = uint32_t(pos0);
+        p.ring = ring; p.flags = flags; p.eps = df.eps; p.theta = df.theta; p.scale = scale;
+        df_set(enc, p_df_rope);
+        [enc setBuffer:x offset:0 atIndex:0];
+        [enc setBuffer:df.wbuf offset:w_off atIndex:1];
+        [enc setBuffer:out offset:0 atIndex:2];
+        [enc setBytes:&p length:sizeof(p) atIndex:3];
+        [enc dispatchThreads:MTLSizeMake(uint32_t(heads), uint32_t(rows), 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+    }
+
+    void df_conv(id<MTLComputeCommandEncoder> enc, id<MTLBuffer> x, id<MTLBuffer> coef, uint64_t base_off,
+                 id<MTLBuffer> out, int side, int rows) {
+        DfParams p{};
+        p.hidden = uint32_t(df.H); p.rows = uint32_t(rows); p.groups = uint32_t(df.G); p.group_size = uint32_t(df.gsz);
+        p.taps = uint32_t(df.ksz); p.side = uint32_t(side); p.block = uint32_t(df.B);
+        df_set(enc, p_df_conv);
+        [enc setBuffer:x offset:0 atIndex:0];
+        [enc setBuffer:coef offset:0 atIndex:1];
+        [enc setBuffer:df.wbuf offset:base_off atIndex:2];
+        [enc setBuffer:out offset:0 atIndex:3];
+        [enc setBytes:&p length:sizeof(p) atIndex:4];
+        [enc dispatchThreads:MTLSizeMake(p.hidden, p.rows, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    }
+
+    // Context: rows [0, n) of the tap buffer (target features of committed tokens at positions pos0..) ->
+    // fc -> hidden_norm -> per layer K (k_norm, RoPE) and V into the ring caches.
+    void encode_df_ctx(id<MTLComputeCommandEncoder> enc, int n, int pos0) {
+        if (n <= 0) return;
+        df_mm(enc, df.fc, df.taps_buf, 0, df.ctx, 0, n);
+        df_norm(enc, df.ctx, nil, df.hidden_norm, df.ctx, n);
+        const float vs = df.v_scale != 0.0f ? df.v_scale : 1.0f;
+        for (int l = 0; l < df.L; ++l) {
+            const DfLayer& dl = df.layers[size_t(l)];
+            df_mm(enc, dl.k, df.ctx, 0, df.ktmp, 0, n);
+            df_mm(enc, dl.v, df.ctx, 0, df.vtmp, 0, n);
+            df_head(enc, df.ktmp, dl.k_norm, df.kring[size_t(l)], df.nkv, n, pos0, uint32_t(df.ring), 1u | 2u, 1.0f);
+            df_head(enc, df.vtmp, 0, df.vring[size_t(l)], df.nkv, n, pos0, uint32_t(df.ring), 8u, vs);
+        }
+    }
+
+    // Block [anchor, mask x (rows-1)] at positions P..P+rows-1 (embeddings already in df.r) -> draft hidden
+    // df.y, top-k candidates of rows 1..rows-1 through the target head, selector projection df.g. The block is
+    // causal (attention and conv), so running only the first `rows` <= block_size rows gives exactly the
+    // first rows-1 proposals of the full block: fewer drafts cost proportionally less.
+    void encode_df_block(id<MTLComputeCommandEncoder> enc, int P, int rows) {
+        const int B = rows;
+        const uint64_t rowH = uint64_t(df.H) * sizeof(float);
+        const float vs = df.v_scale != 0.0f ? df.v_scale : 1.0f;
+        for (int l = 0; l < df.L; ++l) {
+            const DfLayer& dl = df.layers[size_t(l)];
+            df_norm(enc, df.r, l == 0 ? nil : df.a2, dl.in_norm, df.h, B);
+            id<MTLBuffer> hin = df.h;
+            if (df.ksz > 0) {
+                df_mm(enc, dl.aconv, df.h, 0, df.coef, 0, B);
+                df_conv(enc, df.h, df.coef, dl.abase, df.h2, 0, B);
+                hin = df.h2;
+            }
+            df_mm(enc, dl.q, hin, 0, df.q, 0, B);
+            df_mm(enc, dl.k, hin, 0, df.k, 0, B);
+            df_mm(enc, dl.v, hin, 0, df.v, 0, B);
+            df_head(enc, df.q, dl.q_norm, df.q, df.nh, B, P, 0u, 1u | 2u, 1.0f);
+            df_head(enc, df.k, dl.k_norm, df.kring[size_t(l)], df.nkv, B, P, uint32_t(df.ring), 1u | 2u, 1.0f);
+            df_head(enc, df.v, 0, df.vring[size_t(l)], df.nkv, B, P, uint32_t(df.ring), 8u, vs);
+            DfParams ap{};
+            ap.head_dim = uint32_t(df.hd); ap.q_heads = uint32_t(df.nh); ap.kv_heads = uint32_t(df.nkv);
+            ap.pos0 = uint32_t(P); ap.ring = uint32_t(df.ring); ap.window = uint32_t(df.windows[size_t(l)]);
+            ap.scale = 1.0f / std::sqrt(float(df.hd));
+            df_set(enc, p_df_attn);
+            [enc setBuffer:df.q offset:0 atIndex:0];
+            [enc setBuffer:df.kring[size_t(l)] offset:0 atIndex:1];
+            [enc setBuffer:df.vring[size_t(l)] offset:0 atIndex:2];
+            [enc setBuffer:df.att offset:0 atIndex:3];
+            [enc setBytes:&ap length:sizeof(ap) atIndex:4];
+            [enc dispatchThreadgroups:MTLSizeMake(uint32_t(df.nh), uint32_t(B), 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            df_mm(enc, dl.o, df.att, 0, df.a, 0, B);
+            id<MTLBuffer> aout = df.a;
+            if (df.ksz > 0) { df_conv(enc, df.a, df.coef, dl.abase, df.a2, 1, B); aout = df.a2; }
+            df_norm(enc, df.r, aout, dl.post_norm, df.h, B);
+            hin = df.h;
+            if (df.ksz > 0) {
+                df_mm(enc, dl.mconv, df.h, 0, df.coef2, 0, B);
+                df_conv(enc, df.h, df.coef2, dl.mbase, df.h2, 0, B);
+                hin = df.h2;
+            }
+            df_mm(enc, dl.gate, hin, 0, df.gate, 0, B);
+            df_mm(enc, dl.up, hin, 0, df.up, 0, B);
+            uint32_t n = uint32_t(B * df.I);
+            df_set(enc, p_df_swiglu);
+            [enc setBuffer:df.gate offset:0 atIndex:0];
+            [enc setBuffer:df.up offset:0 atIndex:1];
+            [enc setBuffer:df.act offset:0 atIndex:2];
+            [enc setBytes:&n length:4 atIndex:3];
+            [enc dispatchThreads:MTLSizeMake(n, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            if (df.ksz > 0) {
+                df_mm(enc, dl.down, df.act, 0, df.a, 0, B);
+                df_conv(enc, df.a, df.coef2, dl.mbase, df.a2, 1, B);
+            } else {
+                df_mm(enc, dl.down, df.act, 0, df.a2, 0, B);
+            }
+        }
+        df_norm(enc, df.r, df.a2, df.final_norm, df.y, B);
+        const int R = B - 1;
+        df_mm(enc, lm_head, df.y, rowH, df.logits, 0, R, true);
+        DfParams tp{};
+        tp.vocab = uint32_t(df.vocab); tp.k = uint32_t(df.topk); tp.chunk = 4096u;
+        uint32_t no_ids = 0, with_ids = 1;
+        df_set(enc, p_df_topk);
+        [enc setBuffer:df.logits offset:0 atIndex:0];
+        [enc setBuffer:df.tk_i1 offset:0 atIndex:1];
+        [enc setBuffer:df.tk_v1 offset:0 atIndex:2];
+        [enc setBuffer:df.tk_i1 offset:0 atIndex:3];
+        [enc setBytes:&tp length:sizeof(tp) atIndex:4];
+        [enc setBytes:&no_ids length:4 atIndex:5];
+        [enc dispatchThreadgroups:MTLSizeMake(uint32_t(df.chunks), uint32_t(R), 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        DfParams tp2 = tp;
+        tp2.vocab = uint32_t(df.chunks * df.topk);
+        [enc setBuffer:df.tk_v1 offset:0 atIndex:0];
+        [enc setBuffer:df.tk_i1 offset:0 atIndex:1];
+        [enc setBuffer:df.tk_v2 offset:0 atIndex:2];
+        [enc setBuffer:df.tk_i2 offset:0 atIndex:3];
+        [enc setBytes:&tp2 length:sizeof(tp2) atIndex:4];
+        [enc setBytes:&with_ids length:4 atIndex:5];
+        [enc dispatchThreadgroups:MTLSizeMake(1, uint32_t(R), 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        if (df.rank > 0) df_mm(enc, df.hid_proj, df.y, rowH, df.g, 0, R);
+    }
+
+    // Greedy selector walk on the CPU over memory-mapped codebooks (only the path rows are touched).
+    int df_walk(int32_t anchor, int max_drafts, int32_t* out) {
+        const int R = df.B - 1, K = df.topk, rank = df.rank;
+        const float* vals = static_cast<const float*>([df.tk_v2 contents]);
+        const int32_t* ids = static_cast<const int32_t*>([df.tk_i2 contents]);
+        const float* g = static_cast<const float*>([df.g contents]);
+        int n = std::min(max_drafts, R);
+        int32_t pred = anchor;
+        std::vector<float> ag(size_t(std::max(rank, 1)));
+        for (int e = 0; e < n; ++e) {
+            const float* ve = vals + size_t(e) * size_t(K);
+            const int32_t* ie = ids + size_t(e) * size_t(K);
+            if (rank > 0 && df.pred_cb) {
+                const uint16_t* A = df.pred_cb + size_t(pred) * size_t(rank);
+                const float* ge = g + size_t(e) * size_t(rank);
+                for (int r = 0; r < rank; ++r) ag[size_t(r)] = bf16_to_f32_host(A[r]) * ge[r];
+            }
+            int best = 0;
+            float best_s = -INFINITY;
+            for (int c = 0; c < K; ++c) {
+                if (ie[c] < 0) continue;
+                float u = ve[c] * df.out_mult;
+                if (df.softcap > 0.0f) u = std::tanh(u / df.softcap) * df.softcap;
+                float sc = u;
+                if (rank > 0 && df.succ_cb) {
+                    const uint16_t* Bc = df.succ_cb + size_t(ie[c]) * size_t(rank);
+                    float d = 0.0f;
+                    for (int r = 0; r < rank; ++r) d += ag[size_t(r)] * bf16_to_f32_host(Bc[r]);
+                    sc += d;
+                }
+                if (sc > best_s) { best_s = sc; best = c; }
+            }
+            out[e] = ie[best];
+            pred = ie[best];
+        }
+        return n;
+    }
+
+    // One drafter call: append `n_ctx` committed rows of the tap buffer at positions ctx_pos0.., then (if
+    // want_draft) draft from `anchor` at position P. One command buffer, one wait.
+    int df_step(int n_ctx, int ctx_pos0, int32_t anchor, int P, bool want_draft, int max_drafts, int32_t* out,
+                StepTiming* timing) {
+        const double t0 = now_ms();
+        const int n_rows = 1 + std::max(0, std::min(max_drafts, df.B - 1));
+        if (want_draft) {
+            float* rr = static_cast<float*>([df.r contents]);
+            load_embed_vec(anchor, rr);
+            for (int b = 1; b < n_rows; ++b)
+                std::memcpy(rr + size_t(b) * size_t(df.H), df.mask_embed.data(), size_t(df.H) * sizeof(float));
+        }
+        if (df.dump && n_ctx > 0) {
+            int32_t hdr[3] = {1, n_ctx, ctx_pos0};
+            fwrite(hdr, 4, 3, df.dump);
+            fwrite([df.taps_buf contents], 4, size_t(n_ctx) * size_t(df.ntaps) * size_t(df.target_hidden), df.dump);
+        }
+        static const bool prof = getenv("UNDERTOW_DFLASH_PROF") != nullptr;
+        if (prof && want_draft) {  // UNDERTOW_DFLASH_PROF: GPU time of context append and block, measured apart
+            static double acc[4] = {0, 0, 0, 0};
+            static int calls = 0;
+            auto run = [&](int idx, auto&& fn) {
+                id<MTLCommandBuffer> c1 = [queue commandBuffer];
+                id<MTLComputeCommandEncoder> e1 = [c1 computeCommandEncoder];
+                fn(e1);
+                [e1 endEncoding]; [c1 commit]; [c1 waitUntilCompleted];
+                acc[idx] += (c1.GPUEndTime - c1.GPUStartTime) * 1e3;
+            };
+            run(0, [&](id<MTLComputeCommandEncoder> e) { encode_df_ctx(e, n_ctx, ctx_pos0); });
+            run(1, [&](id<MTLComputeCommandEncoder> e) { encode_df_block(e, P, n_rows); });
+            if (++calls % 16 == 0)
+                fprintf(stderr, "dflash prof (ms/call): ctx=%.2f block+head=%.2f\n", acc[0] / calls, acc[1] / calls);
+        }
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        encode_df_ctx(enc, n_ctx, ctx_pos0);
+        if (want_draft) encode_df_block(enc, P, n_rows);
+        [enc endEncoding];
+        [cb commit];
+        int n = 0;
+        if (want_draft) {
+            [cb waitUntilCompleted];
+            n = df_walk(anchor, max_drafts, out);
+            if (df.dump) {
+                int32_t hdr[5] = {2, anchor, P, n_rows, df.topk};
+                fwrite(hdr, 4, 5, df.dump);
+                fwrite([df.y contents], 4, size_t(n_rows) * size_t(df.H), df.dump);
+                fwrite([df.tk_i2 contents], 4, size_t(n_rows - 1) * size_t(df.topk), df.dump);
+                int32_t d[64] = {};
+                for (int i = 0; i < n; ++i) d[i] = out[i];
+                int32_t nn = n;
+                fwrite(&nn, 4, 1, df.dump);
+                fwrite(d, 4, size_t(n), df.dump);
+                fflush(df.dump);
+            }
+            if (timing) { timing->draft_ms += now_ms() - t0; timing->gpu_busy_ms += (cb.GPUEndTime - cb.GPUStartTime) * 1e3; }
+        }
+        return n;
+    }
+
+    // Diagnostic: after layer l finished (b_hyper = streams after l), record the candidate tap vectors.
+    void tap_mix_into(float* dst, const LayerWeights* next_lw) {
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        if (next_lw) encode_pre_attn(enc, *next_lw, b_hyper, b_tapmix, nil, 1);
+        else encode_final_norm_off(enc, b_hyper, 0, b_tapmix, 0, 1);
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        std::memcpy(dst, [b_tapmix contents], size_t(cfg.hidden_size) * sizeof(float));
+    }
+
+    void tap_after_layer(int l) {
+        const size_t hcw = size_t(cfg.hc_width), hid = size_t(cfg.hidden_size);
+        const size_t per = 2 * hcw + 3 * hid;
+        tap_rec.resize(per * tap_layers.size());
+        const float* hp = static_cast<const float*>([b_hyper contents]);
+        for (size_t i = 0; i < tap_layers.size(); ++i) {
+            const int L = tap_layers[i];
+            float* r = tap_rec.data() + i * per;
+            const LayerWeights* nxt = (l + 1 < cfg.num_layers) ? &layers[l + 1] : nullptr;
+            if (l == L - 1) {
+                std::memcpy(r, hp, hcw * sizeof(float));
+                if (nxt) tap_mix_into(r + 2 * hcw, nxt);
+            }
+            if (l == L) {
+                std::memcpy(r + hcw, hp, hcw * sizeof(float));
+                if (nxt) tap_mix_into(r + 2 * hcw + hid, nxt);
+                else std::fill(r + 2 * hcw + hid, r + 2 * hcw + 2 * hid, 0.0f);
+                tap_mix_into(r + 2 * hcw + 2 * hid, nullptr);
+            }
+        }
+    }
+
     // Sprint 3B-1: Single-Command-Buffer Zero-Sync All-Hit Fast Path!
     // Active automatically whenever all backbone experts are resident in RAM: encodes all layers + lm_head + argmax
     // into ONE MTLCommandBuffer and ONE MTLComputeCommandEncoder with ZERO CPU<->GPU roundtrips!
@@ -3306,6 +3662,7 @@ struct Engine::Impl {
                                int gdn_i, id<MTLBuffer> kc, id<MTLBuffer> vc,
                                id<MTLBuffer> ks, id<MTLBuffer> vs,
                                id<MTLBuffer> hyper_buf, int cur_pos, int T) {
+        if (lw.df_tap >= 0 && df.on && df.tap_residual) encode_df_tap(enc, hyper_buf, uint32_t(cfg.hc_width), lw.df_tap, T);
         if (lw.has_ple) {
             encode_qmv(enc, ple.key_proj, b_ple_emb, b_ple_k, T);
             encode_qmv(enc, ple.value_proj, b_ple_emb, b_ple_v, T);
@@ -3334,6 +3691,7 @@ struct Engine::Impl {
         }
 
         encode_pre_attn(enc, lw, hyper_buf, b_mixed, b_inj, T);
+        if (lw.df_tap >= 0 && df.on && !df.tap_residual) encode_df_tap(enc, b_mixed, uint32_t(cfg.hidden_size), lw.df_tap, T);
 
         if (lw.is_linear) {
             encode_qmv(enc, lw.gdn.qkv, b_mixed, b_qkv, T);
@@ -4064,7 +4422,7 @@ struct Engine::Impl {
                     StepCheckpoints* ckpts, StepTiming* timing,
                     int32_t* out_argmax) {
         if (T > kMaxT && ckpts == nullptr) { forward_40_spec_wide(toks, T, compute_logits, timing, out_argmax); return; }
-        if (pipelined && ckpts == nullptr) { forward_40_pipe(toks, T, compute_logits, timing, out_argmax); return; }
+        if (pipelined && ckpts == nullptr && !tap_f) { forward_40_pipe(toks, T, compute_logits, timing, out_argmax); return; }
         @autoreleasepool {
             double t_start = now_ms();
             double t_embed = 0, t_ple = 0, t_io = 0, t_lm = 0;
@@ -4178,8 +4536,8 @@ struct Engine::Impl {
 
                     encode_hc_write(enc2, b_hyper, b_branch, b_inj, T);
 
-                    bool fuse_next = (l + 1 < cfg.num_layers) && !layers[l + 1].has_ple && (ckpts == nullptr);
-                    bool fuse_lm = (l == cfg.num_layers - 1) && compute_logits && (ckpts == nullptr);
+                    bool fuse_next = (l + 1 < cfg.num_layers) && !layers[l + 1].has_ple && (ckpts == nullptr) && !tap_f;
+                    bool fuse_lm = (l == cfg.num_layers - 1) && compute_logits && (ckpts == nullptr) && !tap_f;
                     if (fuse_next) {
                         int nl = l + 1;
                         int ai = attn_idx[nl];
@@ -4272,6 +4630,7 @@ struct Engine::Impl {
                         pref.iocb = nil;
                     }
                     pref = next_pref;
+                    if (tap_f && T == 1) tap_after_layer(l);
 
                     if (ckpts && (l == 0 || l == 1 || l == 2 || l == 3 || l == cfg.num_layers - 1)) {
                         float* hp = static_cast<float*>([b_hyper contents]);
@@ -4304,6 +4663,12 @@ struct Engine::Impl {
                 }
             }
 
+            if (tap_f && T == 1 && !tap_layers.empty()) {
+                int32_t hdr[2] = {toks[0], int32_t(pos)};
+                fwrite(hdr, sizeof(int32_t), 2, tap_f);
+                fwrite(tap_rec.data(), sizeof(float), tap_rec.size(), tap_f);
+                fflush(tap_f);
+            }
             if (compute_logits) {
                 if (!logits_already_computed) {
                     double tlm0 = now_ms();
@@ -4375,6 +4740,13 @@ bool Engine::load(const std::string& bundle_dir,
             impl_->hits_event = [impl_->device newSharedEvent];
             impl_->ready_event = [impl_->device newSharedEvent];
             impl_->pipelined = getenv("UNDERTOW_SYNC") == nullptr;
+            if (const char* tf = getenv("UNDERTOW_TAP_DUMP")) {
+                if (const char* tl = getenv("UNDERTOW_TAP_LAYERS")) {
+                    for (const char* q = tl; *q;) { char* e; long v = strtol(q, &e, 10); if (e == q) break; impl_->tap_layers.push_back(int(v)); q = (*e == ',') ? e + 1 : e; }
+                }
+                impl_->tap_f = fopen(tf, "wb");
+                impl_->pipelined = false;
+            }
             impl_->split_moe = getenv("UNDERTOW_SPLIT_MOE") != nullptr;
             impl_->pref_t4 = getenv("UNDERTOW_PREF_T2_ONLY") == nullptr;
             impl_->use_split_sdpa = getenv("UNDERTOW_OLD_SDPA") == nullptr;
@@ -4431,6 +4803,13 @@ bool Engine::load(const std::string& bundle_dir,
             impl_->p_rms_grouped     = make_pipe("rms_norm_grouped");
             impl_->p_silu_scale      = make_pipe("silu_div_scale");
             impl_->p_hc_mix          = make_pipe("hc_mix_streams");
+            impl_->p_df_tap          = make_pipe("df_tap_copy");
+            impl_->p_df_norm         = make_pipe("df_rmsnorm");
+            impl_->p_df_rope         = make_pipe("df_head_norm_rope");
+            impl_->p_df_conv         = make_pipe("df_conv");
+            impl_->p_df_swiglu       = make_pipe("df_swiglu");
+            impl_->p_df_attn         = make_pipe("df_attn");
+            impl_->p_df_topk         = make_pipe("df_topk");
             impl_->p_hc_write        = make_pipe("hc_write_branch");
             impl_->p_mtp_fuse        = make_pipe("mtp_fuse_add");
             impl_->p_ple_gate        = make_pipe("ple_gate_values");
@@ -4919,6 +5298,7 @@ bool Engine::load(const std::string& bundle_dir,
             const size_t hcw = size_t(cfg.hc_width);
             impl_->b_hyper = impl_->make_shared(pfT * hcw * 4);
             impl_->b_mixed = impl_->make_shared(pfT * hid * 4);
+            if (impl_->tap_f) impl_->b_tapmix = impl_->make_shared(hid * 4);
             impl_->b_mixed_had = impl_->make_shared(pfT * hid * 4);
             impl_->b_branch = impl_->make_shared(pfT * hid * 4);
             if (cfg.use_hyper_connections) {
@@ -5130,6 +5510,168 @@ bool Engine::load(const std::string& bundle_dir,
             return false;
         }
     }
+}
+
+bool Engine::load_dflash(const std::string& dir, std::string& error_out) {
+    auto& df = impl_->df;
+    auto& cfg = impl_->cfg;
+    @autoreleasepool {
+        NSString* mpath = [@(dir.c_str()) stringByAppendingPathComponent:@"dflash2_manifest.json"];
+        NSData* md = [NSData dataWithContentsOfFile:mpath];
+        if (!md) { error_out = "Cannot read dflash2_manifest.json in " + dir; return false; }
+        NSDictionary* man = [NSJSONSerialization JSONObjectWithData:md options:0 error:nil];
+        if (![man[@"format"] isEqual:@"dflash2-v1"]) { error_out = "Unknown draft format (want dflash2-v1)"; return false; }
+        NSDictionary* c = man[@"config"];
+        NSDictionary* tens = man[@"tensors"];
+        auto ci = [&](NSString* k) { return [c[k] intValue]; };
+        df.L = ci(@"num_hidden_layers"); df.H = ci(@"hidden_size"); df.I = ci(@"intermediate_size");
+        df.nh = ci(@"num_attention_heads"); df.nkv = ci(@"num_key_value_heads"); df.hd = ci(@"head_dim");
+        df.B = ci(@"block_size"); df.ksz = ci(@"conv_kernel_size"); df.gsz = std::max(1, ci(@"conv_group_size"));
+        df.G = df.H / df.gsz; df.rank = ci(@"selector_rank"); df.topk = ci(@"selector_top_k");
+        df.mask_id = ci(@"mask_token_id"); df.vocab = cfg.vocab_size;
+        df.eps = [c[@"rms_norm_eps"] floatValue]; df.theta = [c[@"rope_theta"] floatValue];
+        df.out_mult = [c[@"output_multiplier"] floatValue];
+        df.softcap = [c[@"final_logit_softcapping"] isKindOfClass:[NSNumber class]] ? [c[@"final_logit_softcapping"] floatValue] : 0.0f;
+        df.v_scale = [c[@"attention_value_scale"] isKindOfClass:[NSNumber class]] ? [c[@"attention_value_scale"] floatValue] : 0.0f;
+        df.causal = [c[@"is_causal"] boolValue];
+        df.taps.clear(); df.windows.clear();
+        for (NSNumber* n in c[@"target_layer_ids"]) df.taps.push_back(n.intValue);
+        for (NSNumber* n in c[@"layer_windows"]) df.windows.push_back(n.intValue);
+        df.ntaps = int(df.taps.size());
+        df.target_hidden = cfg.hidden_size;
+        if (df.topk <= 0) df.topk = 1;
+        if (int(df.windows.size()) != df.L) df.windows.assign(size_t(df.L), 0);
+        NSString* tm = man[@"tap_mode"] ?: @"auto";
+        df.tap_residual = [tm isEqual:@"residual"] || ([tm isEqual:@"auto"] && !cfg.use_hyper_connections);
+        if (!df.causal) { error_out = "Bidirectional DFlash blocks are not supported (is_causal=false)"; return false; }
+        if (df.hd > 256 || df.topk > 32 || df.B > 64 || df.B < 2) { error_out = "DFlash2 shape out of range"; return false; }
+        if (df.H != cfg.hidden_size) { error_out = "Draft hidden_size differs from the target's (shared embed/lm_head)"; return false; }
+        df.chunks = (df.vocab + 4095) / 4096;
+        if (df.chunks * df.topk > 4096) { error_out = "Vocabulary too large for two-pass top-k"; return false; }
+        for (int L : df.taps) {
+            if (L < 0 || L + 1 >= cfg.num_layers) { error_out = "Tap layer out of range: " + std::to_string(L); return false; }
+        }
+
+        NSString* bpath = [@(dir.c_str()) stringByAppendingPathComponent:(man[@"file"] ?: @"dflash2.bin")];
+        int fd = open(bpath.UTF8String, O_RDONLY);
+        if (fd < 0) { error_out = "Cannot open dflash2.bin"; return false; }
+        const uint64_t dense = [man[@"dense_bytes"] unsignedLongLongValue];
+        const uint64_t mmo = [man[@"mmap_offset"] unsignedLongLongValue];
+        const uint64_t total = [man[@"total_bytes"] unsignedLongLongValue];
+        df.wbuf = impl_->make_shared(size_t(dense));
+        if (!pread_all(fd, [df.wbuf contents], size_t(dense), 0)) { close(fd); error_out = "Short read on dflash2.bin"; return false; }
+        if (total > mmo) {
+            df.map_len = size_t(total - mmo);
+            df.map = mmap(nullptr, df.map_len, PROT_READ, MAP_SHARED, fd, off_t(mmo));
+            if (df.map == MAP_FAILED) { df.map = nullptr; close(fd); error_out = "mmap of draft codebooks failed"; return false; }
+        }
+        close(fd);
+
+        bool ok = true;
+        std::string missing;
+        auto off = [&](const std::string& name) -> uint64_t {
+            NSDictionary* t = tens[@(name.c_str())];
+            if (!t) { ok = false; missing = name; return 0; }
+            return [t[@"offset"] unsignedLongLongValue];
+        };
+        auto qp = [&](const std::string& base, int out_dim, int in_dim) {
+            QProj p;
+            p.buf = df.wbuf; p.out_dim = uint32_t(out_dim); p.in_dim = uint32_t(in_dim);
+            NSDictionary* t = tens[@((base + ".weight").c_str())];
+            if (!t) { ok = false; missing = base + ".weight"; return p; }
+            p.w.offset = [t[@"offset"] unsignedLongLongValue];
+            if ([t[@"dtype"] isEqual:@"U32"]) {
+                p.bits = [t[@"bits"] unsignedIntValue]; p.group_size = [t[@"group_size"] unsignedIntValue];
+                p.w.bits = p.bits; p.w.group_size = p.group_size;
+                p.s.offset = off(base + ".scales"); p.b.offset = off(base + ".biases");
+                p.is_bf16 = false;
+            } else {
+                p.is_bf16 = true; p.bits = 16;
+            }
+            return p;
+        };
+        const int qd = df.nh * df.hd, kvd = df.nkv * df.hd, cproj = 2 * df.ksz * df.G;
+        df.layers.assign(size_t(df.L), DfLayer{});
+        for (int l = 0; l < df.L; ++l) {
+            const std::string p = "layers." + std::to_string(l) + ".";
+            DfLayer& dl = df.layers[size_t(l)];
+            dl.q = qp(p + "self_attn.q_proj", qd, df.H);
+            dl.k = qp(p + "self_attn.k_proj", kvd, df.H);
+            dl.v = qp(p + "self_attn.v_proj", kvd, df.H);
+            dl.o = qp(p + "self_attn.o_proj", df.H, qd);
+            dl.gate = qp(p + "mlp.gate_proj", df.I, df.H);
+            dl.up = qp(p + "mlp.up_proj", df.I, df.H);
+            dl.down = qp(p + "mlp.down_proj", df.H, df.I);
+            dl.in_norm = off(p + "input_layernorm.weight");
+            dl.post_norm = off(p + "post_attention_layernorm.weight");
+            dl.q_norm = off(p + "self_attn.q_norm.weight");
+            dl.k_norm = off(p + "self_attn.k_norm.weight");
+            if (df.ksz > 0) {
+                dl.aconv = qp(p + "attention_conv.kernel_projection", cproj, df.H);
+                dl.mconv = qp(p + "mlp_conv.kernel_projection", cproj, df.H);
+                dl.abase = off(p + "attention_conv.base_kernel");
+                dl.mbase = off(p + "mlp_conv.base_kernel");
+            }
+        }
+        df.fc = qp("fc", df.H, df.ntaps * df.target_hidden);
+        df.hidden_norm = off("hidden_norm.weight");
+        df.final_norm = off("norm.weight");
+        if (df.rank > 0) {
+            df.hid_proj = qp("candidate_selector.hidden_projection", df.rank, df.H);
+            NSDictionary* pc = tens[@"candidate_selector.predecessor_codebook"];
+            NSDictionary* sc = tens[@"candidate_selector.successor_codebook"];
+            if (!pc || !sc || !df.map) { error_out = "Selector codebooks missing"; return false; }
+            df.pred_cb = reinterpret_cast<const uint16_t*>(static_cast<const uint8_t*>(df.map) + ([pc[@"offset"] unsignedLongLongValue] - mmo));
+            df.succ_cb = reinterpret_cast<const uint16_t*>(static_cast<const uint8_t*>(df.map) + ([sc[@"offset"] unsignedLongLongValue] - mmo));
+        }
+        if (!ok) { error_out = "Draft tensor missing: " + missing; return false; }
+
+        int maxw = 0;
+        for (int w : df.windows) maxw = std::max(maxw, w);
+        bool any_full = false;
+        for (int w : df.windows) any_full |= (w == 0);
+        df.ring = (any_full || maxw == 0) ? (impl_->max_seq + df.B) : std::min(maxw + df.B, impl_->max_seq + df.B);
+        const size_t maxT = size_t(kMaxPrefillT);
+        const size_t B = size_t(df.B), H = size_t(df.H);
+        df.kring.clear(); df.vring.clear();
+        for (int l = 0; l < df.L; ++l) {
+            df.kring.push_back(impl_->make_shared(size_t(df.ring) * size_t(kvd) * 4));
+            df.vring.push_back(impl_->make_shared(size_t(df.ring) * size_t(kvd) * 4));
+        }
+        df.taps_buf = impl_->make_shared(maxT * size_t(df.ntaps) * size_t(df.target_hidden) * 4);
+        df.ctx = impl_->make_shared(maxT * H * 4);
+        df.ktmp = impl_->make_shared(maxT * size_t(kvd) * 4);
+        df.vtmp = impl_->make_shared(maxT * size_t(kvd) * 4);
+        for (id<MTLBuffer> __strong* b : {&df.r, &df.h, &df.h2, &df.a, &df.a2, &df.y}) *b = impl_->make_shared(B * H * 4);
+        df.q = impl_->make_shared(B * size_t(qd) * 4);
+        df.att = impl_->make_shared(B * size_t(qd) * 4);
+        df.k = impl_->make_shared(B * size_t(kvd) * 4);
+        df.v = impl_->make_shared(B * size_t(kvd) * 4);
+        df.coef = impl_->make_shared(B * size_t(std::max(cproj, 1)) * 4);
+        df.coef2 = impl_->make_shared(B * size_t(std::max(cproj, 1)) * 4);
+        df.gate = impl_->make_shared(B * size_t(df.I) * 4);
+        df.up = impl_->make_shared(B * size_t(df.I) * 4);
+        df.act = impl_->make_shared(B * size_t(df.I) * 4);
+        df.logits = impl_->make_shared(B * size_t(df.vocab) * 4);
+        df.tk_v1 = impl_->make_shared(B * size_t(df.chunks) * size_t(df.topk) * 4);
+        df.tk_i1 = impl_->make_shared(B * size_t(df.chunks) * size_t(df.topk) * 4);
+        df.tk_v2 = impl_->make_shared(B * size_t(df.topk) * 4);
+        df.tk_i2 = impl_->make_shared(B * size_t(df.topk) * 4);
+        df.g = impl_->make_shared(B * size_t(std::max(df.rank, 1)) * 4);
+        df.mask_embed.assign(H, 0.0f);
+        impl_->load_embed_vec(df.mask_id, df.mask_embed.data());
+        for (auto& lw : impl_->layers) lw.df_tap = -1;
+        for (int i = 0; i < df.ntaps; ++i) impl_->layers[size_t(df.taps[size_t(i)] + 1)].df_tap = i;
+        if (const char* dp = getenv("UNDERTOW_DFLASH_DUMP")) df.dump = fopen(dp, "wb");
+        df.on = true;
+    }
+    return true;
+}
+
+bool Engine::has_dflash() const { return impl_->df.on; }
+int Engine::dflash_block_size() const { return impl_->df.on ? impl_->df.B : 0; }
+double Engine::dflash_resident_mib() const {
+    return impl_->df.on ? double([impl_->df.wbuf length]) / 1048576.0 : 0.0;
 }
 
 int Engine::load_lora(const std::string& lora_path, std::string& error_out, float scale_override) {
@@ -5469,7 +6011,11 @@ int32_t Engine::prefill_and_spec(const std::vector<int32_t>& prompt_ids,
                                  StepTiming* timing) {
     for (int i = 0; i < 7; ++i) out_drafts[i] = -1;
     out_num_drafts = 0;
-    if (max_drafts <= 0) { impl_->ensure_knobs(true); max_drafts = impl_->tuner.value(impl_->knob_drafts); }
+    const bool use_df = impl_->df.on;
+    if (max_drafts <= 0) {
+        if (use_df) max_drafts = std::min(impl_->df.B - 1, kMaxSpecDrafts);
+        else { impl_->ensure_knobs(true); max_drafts = impl_->tuner.value(impl_->knob_drafts); }
+    }
     if (prompt_ids.empty()) return -1;
     if (timing) *timing = StepTiming{};
     const size_t N = prompt_ids.size();
@@ -5478,7 +6024,7 @@ int32_t Engine::prefill_and_spec(const std::vector<int32_t>& prompt_ids,
     double mtp_ms = 0.0;
 
     size_t i = 0;
-    if (impl_->try_restore_prefix_snapshot(prompt_ids)) {
+    if (!use_df && impl_->try_restore_prefix_snapshot(prompt_ids)) {  // the drafter needs every prompt row's taps
         i = impl_->prefix_snap.tokens.size();
         if (impl_->mtp.enabled && !impl_->prefix_snap.last_hidden.empty()) {
             float dummy_c = 0.0f;
@@ -5505,6 +6051,7 @@ int32_t Engine::prefill_and_spec(const std::vector<int32_t>& prompt_ids,
 
         int32_t chunk[kMaxPrefillT] = {};
         for (int b = 0; b < C; ++b) chunk[b] = prompt_ids[i + size_t(b)];
+        const int chunk_pos0 = impl_->pos;
 
         if (C > kMaxT) {
             int32_t last_am = -1;
@@ -5516,6 +6063,7 @@ int32_t Engine::prefill_and_spec(const std::vector<int32_t>& prompt_ids,
             impl_->commit_state_tn(C, C, chunk);
             if (last_chunk) first_tok = am[C - 1];
         }
+        if (use_df) impl_->df_step(C, chunk_pos0, 0, 0, false, 0, nullptr, timing);
 
         if (at_snap) {
             std::memcpy([impl_->b_saved_hyper contents], [impl_->b_hyper contents], size_t(C) * hcw * sizeof(float));
@@ -5567,6 +6115,17 @@ int32_t Engine::prefill_and_spec(const std::vector<int32_t>& prompt_ids,
         }
         i += size_t(C);
     }
+    if (use_df) {
+        for (int k = 0; k < 7; ++k) out_drafts[k] = -1;
+        out_num_drafts = 0;
+        const bool stop = first_tok < 0 || first_tok == impl_->eos_id || (impl_->cfg.im_end_id >= 0 && first_tok == impl_->cfg.im_end_id);
+        if (!stop && max_drafts > 0 && impl_->pos + 2 < impl_->max_seq) {
+            int32_t d[64] = {};
+            int n = impl_->df_step(0, 0, first_tok, impl_->pos, true, std::min(max_drafts, kMaxSpecDrafts), d, timing);
+            for (int k = 0; k < n; ++k) out_drafts[k] = d[k];
+            out_num_drafts = n;
+        }
+    }
     if (timing) {
         timing->mtp_ms += mtp_ms;
         timing->total_ms += mtp_ms;
@@ -5617,10 +6176,12 @@ int Engine::step_spec_n(int32_t cur_tok,
                         int max_drafts,
                         StepTiming* timing) {
     if (timing) *timing = StepTiming{};
+    const bool use_df = impl_->df.on;
     const bool auto_drafts = max_drafts <= 0;
-    impl_->ensure_knobs(auto_drafts);
-    if (auto_drafts) max_drafts = impl_->tuner.value(impl_->knob_drafts);
+    impl_->ensure_knobs(auto_drafts && !use_df);
+    if (auto_drafts) max_drafts = use_df ? std::min(impl_->df.B - 1, kMaxSpecDrafts) : impl_->tuner.value(impl_->knob_drafts);
     const double t_step0 = now_ms();
+    const int pos_before = impl_->pos;
     for (int i = 0; i < kMaxSpecT; ++i) out_toks[i] = -1;
     for (int i = 0; i < kMaxSpecDrafts; ++i) out_next_drafts[i] = -1;
     out_next_num_drafts = 0;
@@ -5642,9 +6203,19 @@ int Engine::step_spec_n(int32_t cur_tok,
         impl_->match_ngram_drafts(tail, tl, std::min(max_drafts, kMaxSpecDrafts), out_next_drafts, out_next_num_drafts, /*min_gram=*/4);
     };
 
+    auto df_next = [&](int n_ctx, int32_t anchor, bool stop) {
+        bool want = !stop && max_drafts > 0 && impl_->pos + 2 < impl_->max_seq;
+        int32_t d[64] = {};
+        int n = impl_->df_step(n_ctx, pos_before, anchor, impl_->pos, want, std::min(max_drafts, kMaxSpecDrafts), d, timing);
+        for (int k = 0; k < n; ++k) out_next_drafts[k] = d[k];
+        out_next_num_drafts = n;
+    };
+
     if (!drafts || clamped_d <= 0) {
         out_toks[0] = step(cur_tok, true, nullptr, timing);
-        if (out_toks[0] >= 0) {
+        if (out_toks[0] >= 0 && use_df) {
+            df_next(1, out_toks[0], is_stop(out_toks[0]));
+        } else if (out_toks[0] >= 0) {
             if (impl_->mtp.enabled) {
                 std::memcpy([impl_->b_saved_hyper contents], [impl_->b_hyper contents], hcw * sizeof(float));
                 const float* sh = static_cast<const float*>([impl_->b_saved_hyper contents]);
@@ -5705,7 +6276,9 @@ int Engine::step_spec_n(int32_t cur_tok,
     impl_->update_draft_vocab_from_tokens(out_toks, size_t(emitted));
 
     double mtp_ms = 0.0;
-    if (impl_->mtp.enabled) {
+    if (use_df) {
+        df_next(emitted, out_toks[emitted - 1], hit_stop);
+    } else if (impl_->mtp.enabled) {
         const float* sh = static_cast<const float*>([impl_->b_saved_hyper contents]);
         float conf0 = 0.0f;
         bool want_draft = !hit_stop && (max_drafts > 0) && (impl_->pos + 2 < impl_->max_seq);

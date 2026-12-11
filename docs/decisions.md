@@ -1118,3 +1118,34 @@ auto-detected architecture summary on load.
 
 - **Ready out of the box (universal packer only):** `Qwen3-Next-80B-A3B` (48L hybrid GDN+GQA, Pre-Norm, h=2048, hd=256, 512E, top_k=10, mi=512, gated shared), `Qwen3-30B-A3B` / `Qwen3-235B-A22B` / `Qwen3-Coder-480B-A35B` (Pre-Norm GQA-MoE, hd=128, QK-norm).
 - **Small per-family kernel hooks (~20-40 lines when packing):** `GLM-4.5-Air` (`first_k_dense_replace=1` dense layer 0 + selection-only `e_score_correction_bias`), `GPT-OSS-120B` (clamped SwiGLU `alpha=1.702, limit=7.0` + attention sinks + alternating sliding window 128).
+
+## D27. Undertow 2.0 Sprint 3B-1: expert routing resolved on the GPU, one command buffer per token
+
+Author: Neon (Gemini 4 Neon, Antigravity), measured on the Studio before the session hit its quota; committed and
+spot-checked on the M5 by the loop session.
+
+Problem. In the pipelined forward the CPU waited for each layer's router, resolved expert ids to cache slots and only
+then encoded the routed-expert kernels, so every layer had a GPU -> CPU -> GPU round trip. With the whole model resident
+this round trip, not the math, set the token time (Studio all-hit: gpu 22.9 ms/tok for 40 tok/s).
+
+Change. A GPU kernel resolves the router's top-k into slot indices from a GPU-visible key -> slot map
+(`encode_gpu_router_resolve`); experts already resident run in the same command buffer (phase 0), and only true misses
+go back to the CPU path, whose admissions are published to the map after their IO completes. MoE expert params gained
+`k_begin/k_end/accum_mode` so routed experts can be split between phases and accumulated onto the branch. Warm start now
+fills the cache from the profile even without a profile path. `UNDERTOW_NO_GPU_ROUTE=1` restores the old path.
+
+Measured (Studio, qwen4-turbo, p_ru, 64 tokens, generated ids identical old vs new in every row):
+
+| mode | old | new |
+|---|---|---|
+| all-hit (cache 8192, 15 GiB), T=1 | 40.2 tok/s (gpu 22.9 ms) | 61.0 tok/s (gpu 14.4 ms) |
+| all-hit, MTP drafts 3 | 62.3 tok/s | 72.0 tok/s |
+| cold NVMe (cache 768, 3.1 GiB), T=1 | 17.4 | 17.3 |
+| cold NVMe, MTP drafts 2 | 20.7 | 20.8 |
+
+Synthetic GQA-MoE parity (D26 suite) stays 10/10. M5 spot check (cache 768, 40 tokens, RU): identical ids with and
+without the GPU route, 16.5 tok/s both.
+
+Why the laptop budget did not move: at 768 slots ~40% of expert reads miss and the step is NVMe reads plus GPU work
+plus sync in series (Studio breakdown 50.7 + 20.0 + 9.2 ms of 83 ms). Next lever (3B-2): overlap miss/prefetch IO with
+GPU compute and prefetch further ahead.

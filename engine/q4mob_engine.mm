@@ -210,6 +210,35 @@ struct MoeExpertParams {
     uint32_t top_k;
     uint32_t group_size;
     uint32_t flags;
+    uint32_t k_begin;
+    uint32_t k_end;
+    uint32_t accum_mode;
+};
+
+struct GpuRouteDesc {
+    uint32_t layer;
+    uint32_t T;
+    uint32_t num_experts;
+    uint32_t top_k;
+    uint32_t router_flags;
+    uint32_t expert_stride;
+    uint32_t hidden_dim;
+    uint32_t moe_inter;
+    uint32_t group_size;
+    uint32_t moe_flags;
+    uint32_t gu_tgs;
+    uint32_t total_slots_mod;
+    uint32_t gw_off, gs_off, gb_off;
+    uint32_t uw_off, us_off, ub_off;
+    uint32_t dw_off, ds_off, db_off;
+    uint32_t c_gw_off, c_gs_off, c_gb_off;
+    uint32_t c_uw_off, c_us_off, c_ub_off;
+    uint32_t c_dw_off, c_ds_off, c_db_off;
+};
+
+struct GpuRouteOut {
+    int32_t exp[64];
+    float   w[64];
 };
 
 struct MoeExpertParamsTN {
@@ -588,7 +617,14 @@ struct Engine::Impl {
     id<MTLBuffer> b_route_indirect = nil;         // total_layer_slots * 2 x 16 B threadgroup counts for gate/up dispatch
     bool pipelined = true;                        // UNDERTOW_SYNC=1 selects the synchronous per-layer path
     bool split_moe = true;                        // UNDERTOW_NO_SPLIT_MOE=1 disables Phase 0/1 Hit+Miss overlap
+    bool gpu_route_enabled = true;                // UNDERTOW_NO_GPU_ROUTE=1 disables GPU router + 1-CB all-hit fast path
     bool pref_t4 = true;                          // UNDERTOW_PREF_T2_ONLY=1 restricts L->L+1 prefetch to T<=2
+    id<MTLBuffer> b_gpu_key_to_slot = nil;        // [total_layer_slots * num_experts] int16_t (ready RAM slots only!)
+    id<MTLBuffer> b_gpu_slot_off_4k = nil;        // [total_cache_slots + kStagingSlots] uint32_t
+    id<MTLBuffer> b_gpu_exp_fmt = nil;            // [experts_total_slots] uint8_t
+    id<MTLBuffer> b_gpu_route_out = nil;          // [total_layer_slots] GpuRouteOut
+    int resident_backbone_count = 0;              // number of backbone keys (< num_layers*num_experts) ready in gpu_k2s
+    id<MTLComputePipelineState> p_gpu_router_resolve = nil;
     bool kv_q8 = true;                            // Q8 per-(pos,head) KV cache + 8-SG Split-KV FlashAttention
     bool use_split_sdpa = true;                   // UNDERTOW_OLD_SDPA=1 uses legacy barrier SDPA for A/B
     int prefill_chunk_t = kMaxPrefillT;           // UNDERTOW_PREFILL_T=4|16|32|128
@@ -768,6 +804,61 @@ struct Engine::Impl {
         }
     }
 
+    void set_gpu_k2s(int key, int16_t slot) {
+        if (!b_gpu_key_to_slot || key < 0) return;
+        int16_t* g = static_cast<int16_t*>([b_gpu_key_to_slot contents]);
+        const int backbone_keys = cfg.num_layers * cfg.num_experts;
+        int16_t old_v = g[key];
+        if (old_v == slot) return;
+        if (key < backbone_keys) {
+            if (old_v < 0 && slot >= 0) resident_backbone_count++;
+            else if (old_v >= 0 && slot < 0) resident_backbone_count--;
+        }
+        g[key] = slot;
+    }
+
+    int16_t get_gpu_k2s(int key) const {
+        if (!b_gpu_key_to_slot || key < 0) return -1;
+        const int16_t* g = static_cast<const int16_t*>([b_gpu_key_to_slot contents]);
+        return g[key];
+    }
+
+    void encode_gpu_router_resolve(id<MTLComputeCommandEncoder> enc, int l, int T) {
+        GpuRouteDesc d{};
+        d.layer = uint32_t(l);
+        d.T = uint32_t(T);
+        d.num_experts = uint32_t(cfg.num_experts);
+        d.top_k = uint32_t(cfg.top_k);
+        d.router_flags = (cfg.router_norm_topk ? 1u : 0u)
+                       | (cfg.router_sigmoid ? 2u : 0u)
+                       | (cfg.router_top_k_first ? 4u : 0u);
+        d.expert_stride = kSlotAlign;
+        d.hidden_dim = uint32_t(cfg.hidden_size);
+        d.moe_inter = uint32_t(cfg.moe_inter);
+        d.group_size = uint32_t(cfg.expert_group_size);
+        d.moe_flags = moe_flags();
+        d.gu_tgs = uint32_t((cfg.moe_inter + 3) / 4);
+        d.total_slots_mod = uint32_t(experts_total_slots);
+        d.gw_off = uint32_t(ef[0].offset); d.gs_off = uint32_t(ef[1].offset); d.gb_off = uint32_t(ef[2].offset);
+        d.uw_off = uint32_t(ef[3].offset); d.us_off = uint32_t(ef[4].offset); d.ub_off = uint32_t(ef[5].offset);
+        d.dw_off = uint32_t(ef[6].offset); d.ds_off = uint32_t(ef[7].offset); d.db_off = uint32_t(ef[8].offset);
+        d.c_gw_off = uint32_t(cf[0].offset); d.c_gs_off = uint32_t(cf[1].offset); d.c_gb_off = uint32_t(cf[2].offset);
+        d.c_uw_off = uint32_t(cf[3].offset); d.c_us_off = uint32_t(cf[4].offset); d.c_ub_off = uint32_t(cf[5].offset);
+        d.c_dw_off = uint32_t(cf[6].offset); d.c_ds_off = uint32_t(cf[7].offset); d.c_db_off = uint32_t(cf[8].offset);
+
+        const size_t slot0 = size_t(2 * l);
+        [enc setComputePipelineState:p_gpu_router_resolve];
+        [enc setBuffer:b_router offset:0 atIndex:0];
+        [enc setBuffer:b_gpu_key_to_slot offset:0 atIndex:1];
+        [enc setBuffer:b_gpu_slot_off_4k offset:0 atIndex:2];
+        [enc setBuffer:b_gpu_exp_fmt offset:0 atIndex:3];
+        [enc setBuffer:b_route_params offset:slot0 * kRouteStride atIndex:4];
+        [enc setBuffer:b_route_indirect offset:slot0 * 16 atIndex:5];
+        [enc setBuffer:b_gpu_route_out offset:size_t(l) * sizeof(GpuRouteOut) atIndex:6];
+        [enc setBytes:&d length:sizeof(d) atIndex:7];
+        [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+    }
+
     // Apply the governor's target between tokens: nothing reads or DMAs into the pool at this point.
     void apply_budget() {
         if (!governor) return;
@@ -779,7 +870,7 @@ struct Engine::Impl {
             if (nh == active_hot_slots && nc == active_cold_slots) return;
             if (nh < active_hot_slots) {
                 for (int s = nh; s < active_hot_slots; ++s) {
-                    if (slot_key[s] >= 0) { key_to_slot[slot_key[s]] = -1; slot_key[s] = -1; }
+                    if (slot_key[s] >= 0) { set_gpu_k2s(slot_key[s], -1); key_to_slot[slot_key[s]] = -1; slot_key[s] = -1; }
                 }
                 madvise(pool_mem + slot_byte_off[nh], size_t(active_hot_slots - nh) * hot_slot_bytes, MADV_FREE_REUSABLE);
             } else if (nh > active_hot_slots) {
@@ -787,7 +878,7 @@ struct Engine::Impl {
             }
             if (nc < active_cold_slots) {
                 for (int s = hot_slots + nc; s < hot_slots + active_cold_slots; ++s) {
-                    if (slot_key[s] >= 0) { key_to_slot[slot_key[s]] = -1; slot_key[s] = -1; }
+                    if (slot_key[s] >= 0) { set_gpu_k2s(slot_key[s], -1); key_to_slot[slot_key[s]] = -1; slot_key[s] = -1; }
                 }
                 madvise(pool_mem + slot_byte_off[hot_slots + nc], size_t(active_cold_slots - nc) * cold_slot_bytes, MADV_FREE_REUSABLE);
             } else if (nc > active_cold_slots) {
@@ -802,7 +893,7 @@ struct Engine::Impl {
         if (t == active_slots) return;
         if (t < active_slots) {
             for (int s = t; s < active_slots; ++s) {
-                if (slot_key[s] >= 0) { key_to_slot[slot_key[s]] = -1; slot_key[s] = -1; }
+                if (slot_key[s] >= 0) { set_gpu_k2s(slot_key[s], -1); key_to_slot[slot_key[s]] = -1; slot_key[s] = -1; }
             }
             madvise(pool_mem + slot_byte_off[t], size_t(active_slots - t) * hot_slot_bytes, MADV_FREE_REUSABLE);
         } else {
@@ -860,7 +951,10 @@ struct Engine::Impl {
             if (victim >= 0 && slot_key[victim] >= 0 && !(key_freq[key] > best_freq)) victim = -1;
         }
         if (victim < 0) return -1;
-        if (slot_key[victim] >= 0) key_to_slot[slot_key[victim]] = -1;
+        if (slot_key[victim] >= 0) {
+            set_gpu_k2s(slot_key[victim], -1);
+            key_to_slot[slot_key[victim]] = -1;
+        }
         slot_key[victim] = key;
         key_to_slot[key] = int16_t(victim);
         slot_stamp[victim] = ++access_clock;
@@ -903,7 +997,10 @@ struct Engine::Impl {
             if (victim >= 0 && slot_key[victim] >= 0 && !(key_freq[key] > best_freq)) victim = -1;
         }
         if (victim < 0) return -1;
-        if (slot_key[victim] >= 0) key_to_slot[slot_key[victim]] = -1;
+        if (slot_key[victim] >= 0) {
+            set_gpu_k2s(slot_key[victim], -1);
+            key_to_slot[slot_key[victim]] = -1;
+        }
         slot_key[victim] = key;
         key_to_slot[key] = int16_t(victim);
         slot_stamp[victim] = ++access_clock;
@@ -1312,30 +1409,33 @@ struct Engine::Impl {
     void warm_start_from_profile() {
         warm_loaded_slots = 0;
         warm_load_ms = 0.0;
-        if (profile_path.empty() || active_slots <= 0 || !experts_handle || !io_queue || getenv("UNDERTOW_NO_WARMSTART")) return;
+        if (active_slots <= 0 || !experts_handle || !io_queue || getenv("UNDERTOW_NO_WARMSTART")) return;
         const uint32_t kNumKeys = uint32_t(cfg.total_layer_slots * cfg.num_experts);
+        const uint64_t limit = std::min<uint64_t>(kNumKeys, experts_total_slots);
+        const bool fit_all = (uint64_t(active_slots) >= uint64_t(cfg.num_layers * cfg.num_experts));
         std::vector<float> scores(kNumKeys, 0.0f);
-        FILE* fp = fopen(profile_path.c_str(), "rb");
-        if (!fp) return;
-        ProfileHeader hdr{};
         bool ok = false;
-        if (fread(&hdr, sizeof(hdr), 1, fp) == 1 && hdr.magic == kProfileMagic && hdr.num_keys > 0 && hdr.num_keys <= kNumKeys * 2) {
-            uint32_t nread = std::min(hdr.num_keys, kNumKeys);
-            ok = (fread(scores.data(), sizeof(float), nread, fp) == nread);
+        if (!profile_path.empty()) {
+            if (FILE* fp = fopen(profile_path.c_str(), "rb")) {
+                ProfileHeader hdr{};
+                if (fread(&hdr, sizeof(hdr), 1, fp) == 1 && hdr.magic == kProfileMagic && hdr.num_keys > 0 && hdr.num_keys <= kNumKeys * 2) {
+                    uint32_t nread = std::min(hdr.num_keys, kNumKeys);
+                    ok = (fread(scores.data(), sizeof(float), nread, fp) == nread);
+                }
+                fclose(fp);
+            }
         }
-        fclose(fp);
-        if (!ok) return;
+        if (!ok && !fit_all) return;
 
         // Build (dst_slot, key, score) load list respecting dual_arena hot/cold separation
         struct WarmItem { int slot; int32_t key; float score; };
         std::vector<WarmItem> items;
-        uint64_t limit = std::min<uint64_t>(kNumKeys, experts_total_slots);
         if (dual_arena) {
             std::vector<std::pair<float, int32_t>> hot_r, cold_r;
             hot_r.reserve(limit / 2);
             cold_r.reserve(limit / 2);
             for (uint64_t k = 0; k < limit; ++k) {
-                if (scores[k] <= 0.0f) continue;
+                if (!fit_all && scores[k] <= 0.0f) continue;
                 if (expert_fmt(k) == 0u) hot_r.emplace_back(scores[k], int32_t(k));
                 else cold_r.emplace_back(scores[k], int32_t(k));
             }
@@ -1352,7 +1452,7 @@ struct Engine::Impl {
             std::vector<std::pair<float, int32_t>> ranked;
             ranked.reserve(kNumKeys);
             for (uint64_t k = 0; k < limit; ++k) {
-                if (scores[k] > 0.0f) ranked.emplace_back(scores[k], int32_t(k));
+                if (fit_all || scores[k] > 0.0f) ranked.emplace_back(scores[k], int32_t(k));
             }
             int n = std::min<int>(active_slots, int(ranked.size()));
             if (n > 0) std::partial_sort(ranked.begin(), ranked.begin() + n, ranked.end(),
@@ -1387,6 +1487,7 @@ struct Engine::Impl {
         for (const auto& it : items) {
             slot_key[it.slot] = it.key;
             key_to_slot[it.key] = int16_t(it.slot);
+            set_gpu_k2s(it.key, int16_t(it.slot));
             slot_stamp[it.slot] = ++access_clock;
             float norm = (max_s > 0.0f) ? (it.score / max_s) : 0.0f;
             key_freq[it.key] = uint16_t(1 + int(norm * 7.0f));
@@ -1918,7 +2019,9 @@ struct Engine::Impl {
                                  bool* out_need_wait_pref = nullptr,
                                  int* out_ready_count = nullptr,
                                  float* mut_req_w = nullptr,
-                                 bool allow_tail_skip = false) {
+                                 bool allow_tail_skip = false,
+                                 bool gpu_phase0_mode = false,
+                                 MoeExpertParams* out_mp_t1_p1 = nullptr) {
         if (out_pref_hits) *out_pref_hits = 0;
         // undertow stage0: routing trace hook (env UNDERTOW_TRACE=path). Record: u8 layer, u8 T, T*8 u8 ids, T*8 f32 weights.
         static FILE* sw_trace = []() -> FILE* { const char* p = getenv("UNDERTOW_TRACE"); return p ? fopen(p, "wb") : nullptr; }();
@@ -1997,14 +2100,15 @@ struct Engine::Impl {
                 }
                 if (pending) {  // prefetched straight into the cache; check if DMA already finished!
                     pref_hits++;
-                    if (pref_done) {
+                    if (pref_done && !gpu_phase0_mode) {
                         ready_now[u] = true;
-                    } else if (out_need_wait_pref) {
+                    } else if (!pref_done && out_need_wait_pref) {
                         *out_need_wait_pref = true;
                     }
                 } else {
                     hit_count++;
-                    ready_now[u] = true;
+                    // In gpu_phase0_mode, GPU Phase 0 only computed keys present in b_gpu_key_to_slot!
+                    ready_now[u] = gpu_phase0_mode ? (get_gpu_k2s(keys[u]) >= 0) : true;
                 }
             } else if (has_pref) {
                 for (int j = 0; j < pref->count; ++j) {
@@ -2013,9 +2117,9 @@ struct Engine::Impl {
                         pinned_u[u] = true;
                         pref_used[j] = true;
                         pref_hits++;
-                        if (pref_done) {
+                        if (pref_done && !gpu_phase0_mode) {
                             ready_now[u] = true;
-                        } else if (out_need_wait_pref) {
+                        } else if (!pref_done && out_need_wait_pref) {
                             *out_need_wait_pref = true;
                         }
                         break;
@@ -2055,7 +2159,9 @@ struct Engine::Impl {
                 [pref->iocb waitUntilCompleted];
                 pref->iocb = nil;
                 if (out_need_wait_pref) *out_need_wait_pref = false;
-                for (int u = 0; u < unique_count; ++u) if (pinned_u[u]) ready_now[u] = true;
+                if (!gpu_phase0_mode) {
+                    for (int u = 0; u < unique_count; ++u) if (pinned_u[u]) ready_now[u] = true;
+                }
             }
             for (int j = 0; j < pref->count; ++j) {
                 if (!pref_used[j] && pref->slots[j] >= uint32_t(total_cache_slots)) stage_pool[stage_n++] = int(pref->slots[j]);
@@ -2100,6 +2206,34 @@ struct Engine::Impl {
         }
         int n_ready = 0;
         int kept = 0;
+        if (out_mp_t1_p1 && T == 1) {
+            std::memset(out_mp_t1_p1, 0, sizeof(MoeExpertParams));
+            int n_p1 = 0;
+            for (int u = 0; u < unique_count; ++u) {
+                if (skipped_u[u]) continue;
+                if (ready_now[u]) { n_ready++; continue; }
+                out_mp_t1_p1->slots[n_p1] = slot_off_4k[uniq_slots[u]];
+                out_mp_t1_p1->weights[n_p1] = uniq_w[u * 4];
+                uint64_t fs = (uint64_t(layer_slot) * expert_num + uint64_t(uniq_exp[u])) % experts_total_slots;
+                out_mp_t1_p1->fmt[n_p1] = expert_fmt(fs);
+                n_p1++;
+            }
+            out_mp_t1_p1->expert_stride = kSlotAlign;
+            out_mp_t1_p1->hidden_dim = uint32_t(cfg.hidden_size);
+            out_mp_t1_p1->moe_inter = uint32_t(cfg.moe_inter);
+            out_mp_t1_p1->top_k = uint32_t(cfg.top_k);
+            out_mp_t1_p1->group_size = uint32_t(cfg.expert_group_size);
+            out_mp_t1_p1->flags = moe_flags();
+            out_mp_t1_p1->k_begin = 0;
+            out_mp_t1_p1->k_end = uint32_t(n_p1);
+            out_mp_t1_p1->accum_mode = 1;
+            out_mp_t1_p1->gw_off = uint32_t(ef[0].offset); out_mp_t1_p1->gs_off = uint32_t(ef[1].offset); out_mp_t1_p1->gb_off = uint32_t(ef[2].offset);
+            out_mp_t1_p1->uw_off = uint32_t(ef[3].offset); out_mp_t1_p1->us_off = uint32_t(ef[4].offset); out_mp_t1_p1->ub_off = uint32_t(ef[5].offset);
+            out_mp_t1_p1->dw_off = uint32_t(ef[6].offset); out_mp_t1_p1->ds_off = uint32_t(ef[7].offset); out_mp_t1_p1->db_off = uint32_t(ef[8].offset);
+            out_mp_t1_p1->c_gw_off = uint32_t(cf[0].offset); out_mp_t1_p1->c_gs_off = uint32_t(cf[1].offset); out_mp_t1_p1->c_gb_off = uint32_t(cf[2].offset);
+            out_mp_t1_p1->c_uw_off = uint32_t(cf[3].offset); out_mp_t1_p1->c_us_off = uint32_t(cf[4].offset); out_mp_t1_p1->c_ub_off = uint32_t(cf[5].offset);
+            out_mp_t1_p1->c_dw_off = uint32_t(cf[6].offset); out_mp_t1_p1->c_ds_off = uint32_t(cf[7].offset); out_mp_t1_p1->c_db_off = uint32_t(cf[8].offset);
+        }
         if (out_mp) {
             std::memset(out_mp, 0, sizeof(MoeExpertParamsTN));
             out_mp->T = uint32_t(T);
@@ -2406,6 +2540,9 @@ struct Engine::Impl {
                 mp.top_k = uint32_t(cfg.top_k);
                 mp.group_size = uint32_t(cfg.expert_group_size);
                 mp.flags = moe_flags();
+                mp.k_begin = 0;
+                mp.k_end = uint32_t(cfg.top_k);
+                mp.accum_mode = 0;
                 mp.gw_off = uint32_t(ef[0].offset); mp.gs_off = uint32_t(ef[1].offset); mp.gb_off = uint32_t(ef[2].offset);
                 mp.uw_off = uint32_t(ef[3].offset); mp.us_off = uint32_t(ef[4].offset); mp.ub_off = uint32_t(ef[5].offset);
                 mp.dw_off = uint32_t(ef[6].offset); mp.ds_off = uint32_t(ef[7].offset); mp.db_off = uint32_t(ef[8].offset);
@@ -2483,6 +2620,12 @@ struct Engine::Impl {
             [enc2 endEncoding];
             [cb2 commit];
             [cb2 waitUntilCompleted];
+            for (int m = 0; m < miss_count; ++m) {
+                if (miss_slots[m] < uint32_t(total_cache_slots)) {
+                    int mk = cfg.mtp_layer_slot * cfg.num_experts + miss_exp[m];
+                    if (key_to_slot[mk] == int16_t(miss_slots[m])) set_gpu_k2s(mk, int16_t(miss_slots[m]));
+                }
+            }
 
             if (advance_pos) mtp_pos += T;
             out_mtp_ms += (now_ms() - tm0);
@@ -2590,6 +2733,9 @@ struct Engine::Impl {
             mp.top_k = uint32_t(cfg.top_k);
             mp.group_size = uint32_t(cfg.expert_group_size);
             mp.flags = moe_flags();
+            mp.k_begin = 0;
+            mp.k_end = uint32_t(cfg.top_k);
+            mp.accum_mode = 0;
             mp.gw_off = uint32_t(ef[0].offset); mp.gs_off = uint32_t(ef[1].offset); mp.gb_off = uint32_t(ef[2].offset);
             mp.uw_off = uint32_t(ef[3].offset); mp.us_off = uint32_t(ef[4].offset); mp.ub_off = uint32_t(ef[5].offset);
             mp.dw_off = uint32_t(ef[6].offset); mp.ds_off = uint32_t(ef[7].offset); mp.db_off = uint32_t(ef[8].offset);
@@ -2610,6 +2756,23 @@ struct Engine::Impl {
 
             uint8_t* dst1 = dst0 + kRouteStride;
             uint32_t* ind1 = ind0 + 4;
+            MoeExpertParamsTN p1 = mp_tn;
+            p1.u_begin = uint32_t(n_ready); p1.u_end = uint32_t(kept); p1.accum_mode = 1;
+            std::memcpy(dst1, &p1, sizeof(p1));
+            ind1[0] = gu_tgs; ind1[1] = uint32_t(kept - n_ready); ind1[2] = 1;
+        }
+    }
+
+    // Write ONLY Phase 1 (slot 2*l+1) when GPU already wrote Phase 0 (slot 2*l) via gpu_router_resolve!
+    void write_route_phase1(int l, int T, const MoeExpertParams& mp_t1_p1, const MoeExpertParamsTN& mp_tn, int n_ready) {
+        uint8_t* dst1 = static_cast<uint8_t*>([b_route_params contents]) + size_t(2 * l + 1) * kRouteStride;
+        uint32_t* ind1 = static_cast<uint32_t*>([b_route_indirect contents]) + size_t(2 * l + 1) * 4;
+        const uint32_t gu_tgs = uint32_t((cfg.moe_inter + 3) / 4);
+        if (T == 1) {
+            std::memcpy(dst1, &mp_t1_p1, sizeof(mp_t1_p1));
+            ind1[0] = gu_tgs; ind1[1] = mp_t1_p1.k_end - mp_t1_p1.k_begin; ind1[2] = 1;
+        } else {
+            int kept = int(mp_tn.num_unique);
             MoeExpertParamsTN p1 = mp_tn;
             p1.u_begin = uint32_t(n_ready); p1.u_end = uint32_t(kept); p1.accum_mode = 1;
             std::memcpy(dst1, &p1, sizeof(p1));
@@ -2692,19 +2855,95 @@ struct Engine::Impl {
         [enc dispatchThreadgroups:MTLSizeMake(uint32_t(T), 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     }
 
-    // Stage 2 pipelined forward (no checkpoints). Per layer l the command buffer is:
-    //   [partA(l) + signal router(l) unless fused into l-1] shared expert(l) | wait ready(l) | routed experts(l)
-    //   hc write [partA(l+1) + signal router(l+1) | lm head + argmax]
-    // and it is encoded and committed while the GPU still runs layer l-1. The CPU spins on router(l), resolves
-    // slots, writes the params, then either signals ready(l) itself (all hits) or lets the miss IO signal it.
+    // Sprint 3B-1: Single-Command-Buffer Zero-Sync All-Hit Fast Path!
+    // Active automatically whenever all backbone experts are resident in RAM: encodes all layers + lm_head + argmax
+    // into ONE MTLCommandBuffer and ONE MTLComputeCommandEncoder with ZERO CPU<->GPU roundtrips!
+    void forward_40_allhit(const int32_t* toks, int T, bool compute_logits, StepTiming* timing, int32_t* out_argmax) {
+        @autoreleasepool {
+            double t_start = now_ms();
+            double t_embed = 0, t_ple = 0;
+            begin_forward(T);
+
+            double t0 = now_ms();
+            for (int b = 0; b < T; ++b) load_embed_into_hyper(toks[b], b);
+            t_embed = now_ms() - t0;
+
+            if (cfg.has_ple) {
+                double tp0 = now_ms();
+                float* ple_out = static_cast<float*>([b_ple_emb contents]);
+                int64_t h0 = ple_hist[0], h1 = ple_hist[1];
+                for (int b = 0; b < T; ++b) {
+                    load_ple_one(h0, h1, toks[b], ple_out + size_t(b) * size_t(cfg.hidden_size));
+                    h0 = h1; h1 = int64_t(toks[b]);
+                }
+                t_ple = now_ms() - tp0;
+            }
+
+            id<MTLCommandBuffer> cb = [queue commandBuffer];
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            for (int l = 0; l < cfg.num_layers; ++l) {
+                int ai = attn_idx[l];
+                encode_layer_partA(enc, layers[l], gdn_idx[l],
+                                   ai >= 0 ? k_caches[ai] : nil, ai >= 0 ? v_caches[ai] : nil,
+                                   (ai >= 0 && kv_q8) ? k_scales[ai] : nil, (ai >= 0 && kv_q8) ? v_scales[ai] : nil,
+                                   b_hyper, pos, T, nullptr);
+                encode_gpu_router_resolve(enc, l, T);
+                encode_shared_expert(enc, layers[l], T);
+                encode_routed_experts_phase(enc, l, T, 0);
+                encode_hc_write(enc, b_hyper, b_branch, b_inj, T);
+            }
+            if (compute_logits) encode_lm_argmax(enc, T);
+            [enc endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+
+            double gpu_busy = (cb.GPUEndTime - cb.GPUStartTime) * 1e3;
+            if (compute_logits) {
+                const int32_t* ids_gpu = static_cast<const int32_t*>([b_argmax_ids contents]);
+                for (int b = 0; b < T; ++b) out_argmax[b] = ids_gpu[b];
+            }
+            if (timing) {
+                double wall = now_ms() - t_start;
+                int lookups = cfg.num_layers * cfg.top_k;
+                timing->total_ms += wall;
+                timing->embed_ms += t_embed;
+                timing->ple_ms += t_ple;
+                timing->gpu_busy_ms += gpu_busy;
+                timing->syncs += 1;
+                timing->gpu_ms += std::max(0.0, wall - t_embed - t_ple);
+                timing->cache_hits += lookups;
+                timing->cache_total += lookups;
+                timing->unique_experts += lookups;
+            }
+        }
+    }
+
+    // Stage 2 + Sprint 3B-1 pipelined forward (no checkpoints). Per layer l the command buffer is:
+    //   [partA(l) + gpu_router_resolve(l) + signal router(l) unless fused into l-1]
+    //   shared expert(l) + Phase 0 RAM hits(l) (ZERO CPU wait!) | wait ready(l) | Phase 1 misses(l)
+    //   hc write [partA(l+1) + gpu_router_resolve(l+1) + signal router(l+1) | lm head + argmax]
     void forward_40_pipe(const int32_t* toks, int T, bool compute_logits, StepTiming* timing, int32_t* out_argmax) {
+        if (gpu_route_enabled && !SwReplay::get() &&
+            resident_backbone_count == cfg.num_layers * cfg.num_experts &&
+            tail_skip_rank >= cfg.top_k && T <= 4) {
+            forward_40_allhit(toks, T, compute_logits, timing, out_argmax);
+            return;
+        }
         @autoreleasepool {
             double t_start = now_ms();
             double t_embed = 0, t_ple = 0, sw_route = 0;
             int total_hits = 0, total_lookups = 0, total_uniq = 0, total_pref_hits = 0, total_pref_issued = 0;
             const bool use_prefetch = (cur_prefk() > 0 && T <= (pref_t4 ? 4 : 2));
+            const bool use_gpu_route = gpu_route_enabled && !SwReplay::get() && split_moe;
             PrefetchState pref;
             id<MTLIOCommandBuffer> bank_pref_iocb[2] = {nil, nil};  // last prefetch into each staging bank
+            std::vector<std::pair<int, int16_t>> bank_pref_pending[2];
+            auto publish_bank_pending = [&](int bidx) {
+                for (const auto& kv : bank_pref_pending[bidx]) {
+                    if (key_to_slot[kv.first] == kv.second) set_gpu_k2s(kv.first, kv.second);
+                }
+                bank_pref_pending[bidx].clear();
+            };
             begin_forward(T);
             io_lat_us.store(0);
 
@@ -2725,6 +2964,7 @@ struct Engine::Impl {
                                    ai >= 0 ? k_caches[ai] : nil, ai >= 0 ? v_caches[ai] : nil,
                                    (ai >= 0 && kv_q8) ? k_scales[ai] : nil, (ai >= 0 && kv_q8) ? v_scales[ai] : nil,
                                    b_hyper, pos, T, pred_after);
+                if (use_gpu_route) encode_gpu_router_resolve(enc, nl, T);
             };
             const bool use_split = split_moe && (T >= 2);
             std::vector<id<MTLCommandBuffer>> cbs;
@@ -2739,8 +2979,15 @@ struct Engine::Impl {
                     enc = [cb computeCommandEncoder];
                 }
                 encode_shared_expert(enc, layers[l], T);
-                [enc endEncoding];
-                if (use_split) {
+                if (use_gpu_route) {
+                    // Sprint 3B-1: Phase 0 RAM hits execute IMMEDIATELY with ZERO CPU/hits_event wait!
+                    encode_routed_experts_phase(enc, l, T, 0);
+                    [enc endEncoding];
+                    [cb encodeWaitForEvent:ready_event value:base + l + 1];
+                    enc = [cb computeCommandEncoder];
+                    encode_routed_experts_phase(enc, l, T, 1);
+                } else if (use_split) {
+                    [enc endEncoding];
                     [cb encodeWaitForEvent:hits_event value:base + l + 1];
                     enc = [cb computeCommandEncoder];
                     encode_routed_experts_phase(enc, l, T, 0);
@@ -2749,6 +2996,7 @@ struct Engine::Impl {
                     enc = [cb computeCommandEncoder];
                     encode_routed_experts_phase(enc, l, T, 1);
                 } else {
+                    [enc endEncoding];
                     [cb encodeWaitForEvent:ready_event value:base + l + 1];
                     enc = [cb computeCommandEncoder];
                     encode_routed_experts_phase(enc, l, T, 0);
@@ -2788,11 +3036,17 @@ struct Engine::Impl {
 
                     int req_exp[kMaxUniqTN];
                     float req_w[kMaxUniqTN];
-                    const float* rlog = static_cast<const float*>([b_router contents]);
-                    for (int b = 0; b < T; ++b) {
-                        router_top_k(rlog + b * cfg.num_experts, cfg.num_experts, cfg.top_k,
-                                     cfg.router_norm_topk, cfg.router_sigmoid, cfg.router_top_k_first,
-                                     req_exp + b * cfg.top_k, req_w + b * cfg.top_k);
+                    if (use_gpu_route) {
+                        const GpuRouteOut* gro = static_cast<const GpuRouteOut*>([b_gpu_route_out contents]) + l;
+                        const int n_req = T * cfg.top_k;
+                        for (int i = 0; i < n_req; ++i) { req_exp[i] = gro->exp[i]; req_w[i] = gro->w[i]; }
+                    } else {
+                        const float* rlog = static_cast<const float*>([b_router contents]);
+                        for (int b = 0; b < T; ++b) {
+                            router_top_k(rlog + b * cfg.num_experts, cfg.num_experts, cfg.top_k,
+                                         cfg.router_norm_topk, cfg.router_sigmoid, cfg.router_top_k_first,
+                                         req_exp + b * cfg.top_k, req_w + b * cfg.top_k);
+                        }
                     }
                     SwReplay* swr = (T == 1) ? SwReplay::get() : nullptr;
                     if (swr) swr->take(l, req_exp, req_w);
@@ -2806,6 +3060,7 @@ struct Engine::Impl {
                     if (want_next_pref && swr && swr->pref_prec >= 0.0f) pred_cand_n = swr->predict_next(cur_prefk(), cfg.num_experts, pred_cand_exp);
 
                     uint32_t slots[kMaxUniqTN] = {};
+                    MoeExpertParams mp_t1_p1{};
                     MoeExpertParamsTN mp_tn{};
                     int miss_exp[kMaxUniqTN] = {};
                     uint32_t miss_slots[kMaxUniqTN] = {};
@@ -2815,11 +3070,61 @@ struct Engine::Impl {
                                             miss_exp, miss_slots, miss_count, hit_count, uniq_count,
                                             use_prefetch ? (l & 1) : -1, use_prefetch ? &pref : nullptr,
                                             &pref_hits_l, &need_wait_pref, &n_ready, (T == 1 ? req_w : nullptr),
-                                            /*allow_tail_skip=*/(compute_logits && T <= 2));
-                    write_route(l, T, req_exp, slots, req_w, mp_tn, uniq_count, n_ready, use_split);
+                                            /*allow_tail_skip=*/(compute_logits && T <= 2),
+                                            /*gpu_phase0_mode=*/use_gpu_route,
+                                            /*out_mp_t1_p1=*/(use_gpu_route && T == 1 ? &mp_t1_p1 : nullptr));
+                    if (use_gpu_route) {
+                        write_route_phase1(l, T, mp_t1_p1, mp_tn, n_ready);
+                    } else {
+                        write_route(l, T, req_exp, slots, req_w, mp_tn, uniq_count, n_ready, use_split);
+                    }
                     sw_route += now_ms() - sw_r0;
                     total_hits += hit_count; total_lookups += uniq_count; total_uniq += uniq_count;
                     total_pref_hits += pref_hits_l;
+
+                    // Publish admitted misses & completed/waited prefetches into gpu_k2s BEFORE ready_event(l)
+                    // (race-free: GPU cannot run gpu_router_resolve(l+1) until ready_event(l) fires!)
+                    for (int m = 0; m < miss_count; ++m) {
+                        if (miss_slots[m] < uint32_t(total_cache_slots)) {
+                            int mk = l * cfg.num_experts + miss_exp[m];
+                            if (key_to_slot[mk] == int16_t(miss_slots[m])) set_gpu_k2s(mk, int16_t(miss_slots[m]));
+                        }
+                    }
+                    if (pref.layer == l && pref.count > 0) {
+                        bool pref_safe = (need_wait_pref || pref.event_val == 0 || pref_event.signaledValue >= pref.event_val);
+                        for (int j = 0; j < pref.count; ++j) {
+                            if (pref.slots[j] < uint32_t(total_cache_slots)) {
+                                int pk = l * cfg.num_experts + pref.exp_ids[j];
+                                if (key_to_slot[pk] == int16_t(pref.slots[j])) {
+                                    if (pref_safe) set_gpu_k2s(pk, int16_t(pref.slots[j]));
+                                    else bank_pref_pending[l & 1].emplace_back(pk, int16_t(pref.slots[j]));
+                                }
+                            }
+                        }
+                    }
+
+                    // Admit l+1 prefetch slots BEFORE signaling ready_event(l) so any evicted victims are
+                    // cleared from b_gpu_key_to_slot strictly BEFORE gpu_router_resolve(l+1) reads it!
+                    PrefetchState next_pref;
+                    int next_pref_nl = l + 1;
+                    int next_pref_bank_base = total_cache_slots + (next_pref_nl & 1) * 32;
+                    int np = 0;
+                    if (want_next_pref && pred_cand_n > 0) {
+                        int n_stage = 0;
+                        for (int i = 0; i < pred_cand_n && np < cur_prefk(); ++i) {
+                            int e = pred_cand_exp[i];
+                            int key = next_pref_nl * cfg.num_experts + e;
+                            if (key_to_slot[key] >= 0) continue;
+                            uint32_t busy[kMaxUniqTN + 16];
+                            int n_busy = 0;
+                            for (int j = 0; j < T * cfg.top_k; ++j) busy[n_busy++] = slots[j];
+                            if (pref.layer == l) for (int j = 0; j < pref.count; ++j) busy[n_busy++] = pref.slots[j];
+                            int cs = admit_to_cache(key, busy, n_busy);
+                            next_pref.exp_ids[np] = e;
+                            next_pref.slots[np] = cs >= 0 ? uint32_t(cs) : uint32_t(next_pref_bank_base + n_stage++);
+                            np++;
+                        }
+                    }
 
                     const uint64_t rv = base + l + 1;
                     const bool wait_pref = need_wait_pref && pref.event_val > 0;
@@ -2839,49 +3144,34 @@ struct Engine::Impl {
                             lat->fetch_add(uint64_t((now_ms() - t_issue) * 1000.0));
                         }];
                         [iocb commit];
-                        if (use_split) hits_event.signaledValue = rv;
+                        if (!use_gpu_route && use_split) hits_event.signaledValue = rv;
                         prev_io = true;
                     } else {
-                        if (use_split) hits_event.signaledValue = rv;
+                        if (!use_gpu_route && use_split) hits_event.signaledValue = rv;
                         ready_event.signaledValue = rv;
                         prev_io = false;
                     }
 
-                    PrefetchState next_pref;
-                    if (want_next_pref && pred_cand_n > 0) {
-                        int nl = l + 1;
-                        int next_bank_base = total_cache_slots + (nl & 1) * 32;
-                        int np = 0, n_stage = 0;
-                        for (int i = 0; i < pred_cand_n && np < cur_prefk(); ++i) {
-                            int e = pred_cand_exp[i];
-                            int key = nl * cfg.num_experts + e;
-                            if (key_to_slot[key] >= 0) continue;
-                            uint32_t busy[kMaxUniqTN + 16];
-                            int n_busy = 0;
-                            for (int j = 0; j < T * cfg.top_k; ++j) busy[n_busy++] = slots[j];
-                            if (pref.layer == l) for (int j = 0; j < pref.count; ++j) busy[n_busy++] = pref.slots[j];
-                            int cs = admit_to_cache(key, busy, n_busy);
-                            next_pref.exp_ids[np] = e;
-                            next_pref.slots[np] = cs >= 0 ? uint32_t(cs) : uint32_t(next_bank_base + n_stage++);
-                            np++;
+                    if (np > 0) {
+                        id<MTLIOCommandBuffer> __strong& prev_in_bank = bank_pref_iocb[next_pref_nl & 1];
+                        if (prev_in_bank != nil) {
+                            [prev_in_bank waitUntilCompleted];
+                            prev_in_bank = nil;
+                            publish_bank_pending(next_pref_nl & 1);
                         }
-                        if (np > 0) {
-                            id<MTLIOCommandBuffer> __strong& prev_in_bank = bank_pref_iocb[nl & 1];
-                            if (prev_in_bank != nil) { [prev_in_bank waitUntilCompleted]; prev_in_bank = nil; }
-                            id<MTLIOCommandBuffer> iocb_p = [io_queue commandBuffer];
-                            if (prefetch_mode == 0 && miss_ev > 0) [iocb_p waitForEvent:io_event value:miss_ev];
-                            for (int j = 0; j < np; ++j) {
-                                uint64_t file_slot = (uint64_t(nl) * expert_num + uint64_t(next_pref.exp_ids[j])) % experts_total_slots;
-                                load_expert_io(iocb_p, next_pref.slots[j], file_slot);
-                            }
-                            next_pref.event_val = ++pref_event_val;
-                            [iocb_p signalEvent:pref_event value:next_pref.event_val];
-                            [iocb_p commit];
-                            next_pref.layer = nl; next_pref.count = np; next_pref.bank_base = next_bank_base;
-                            next_pref.iocb = iocb_p;
-                            bank_pref_iocb[nl & 1] = iocb_p;
-                            total_pref_issued += np;
+                        id<MTLIOCommandBuffer> iocb_p = [io_queue commandBuffer];
+                        if (prefetch_mode == 0 && miss_ev > 0) [iocb_p waitForEvent:io_event value:miss_ev];
+                        for (int j = 0; j < np; ++j) {
+                            uint64_t file_slot = (uint64_t(next_pref_nl) * expert_num + uint64_t(next_pref.exp_ids[j])) % experts_total_slots;
+                            load_expert_io(iocb_p, next_pref.slots[j], file_slot);
                         }
+                        next_pref.event_val = ++pref_event_val;
+                        [iocb_p signalEvent:pref_event value:next_pref.event_val];
+                        [iocb_p commit];
+                        next_pref.layer = next_pref_nl; next_pref.count = np; next_pref.bank_base = next_pref_bank_base;
+                        next_pref.iocb = iocb_p;
+                        bank_pref_iocb[next_pref_nl & 1] = iocb_p;
+                        total_pref_issued += np;
                     }
 
                     if (cfg.has_ple && l == 0) {
@@ -2900,7 +3190,18 @@ struct Engine::Impl {
                 }
             }
             [cbs.back() waitUntilCompleted];
-            for (id<MTLIOCommandBuffer> b : bank_pref_iocb) if (b != nil) [b waitUntilCompleted];
+            for (int bi = 0; bi < 2; ++bi) {
+                if (bank_pref_iocb[bi] != nil) [bank_pref_iocb[bi] waitUntilCompleted];
+                publish_bank_pending(bi);
+            }
+            if (pref.layer >= 0 && pref.count > 0) {
+                for (int j = 0; j < pref.count; ++j) {
+                    if (pref.slots[j] < uint32_t(total_cache_slots)) {
+                        int pk = pref.layer * cfg.num_experts + pref.exp_ids[j];
+                        if (key_to_slot[pk] == int16_t(pref.slots[j])) set_gpu_k2s(pk, int16_t(pref.slots[j]));
+                    }
+                }
+            }
             double gpu_busy = 0;
             for (id<MTLCommandBuffer> cb : cbs) {
                 if (cb.status == MTLCommandBufferStatusError) fprintf(stderr, "undertow: command buffer error %s\n", cb.error.localizedDescription.UTF8String);
@@ -3303,7 +3604,16 @@ struct Engine::Impl {
                         }
                         [enc2 endEncoding];
                         [cb commit];
-                        if (iocb != nil) { [iocb waitUntilCompleted]; t_io += now_ms() - tio0; }
+                        if (iocb != nil) {
+                            [iocb waitUntilCompleted];
+                            t_io += now_ms() - tio0;
+                            for (int u = n_hits; u < num_unique; ++u) {
+                                if (miss_assigned[u] >= 0) {
+                                    int mk = l * cfg.num_experts + uniq_exp[u];
+                                    if (key_to_slot[mk] == int16_t(miss_assigned[u])) set_gpu_k2s(mk, int16_t(miss_assigned[u]));
+                                }
+                            }
+                        }
                         [cb waitUntilCompleted];
                         gpu_busy += (cb.GPUEndTime - cb.GPUStartTime) * 1e3;
                     } else {
@@ -3353,6 +3663,12 @@ struct Engine::Impl {
                             [cb_w commit];
                             [iocb waitUntilCompleted];
                             t_io += now_ms() - tio0;
+                            for (int uu = u_cur; uu < u_end; ++uu) {
+                                if (miss_assigned[uu] >= 0) {
+                                    int mk = l * cfg.num_experts + uniq_exp[uu];
+                                    if (key_to_slot[mk] == int16_t(miss_assigned[uu])) set_gpu_k2s(mk, int16_t(miss_assigned[uu]));
+                                }
+                            }
                             [cb_w waitUntilCompleted];
                             gpu_busy += (cb_w.GPUEndTime - cb_w.GPUStartTime) * 1e3;
                             u_cur = u_end;
@@ -3621,6 +3937,12 @@ struct Engine::Impl {
                     }
                     if (iocb != nil) {
                         [iocb waitUntilCompleted];
+                        for (int m = 0; m < miss_count; ++m) {
+                            if (miss_slots[m] < uint32_t(total_cache_slots)) {
+                                int mk = l * cfg.num_experts + miss_exp[m];
+                                if (key_to_slot[mk] == int16_t(miss_slots[m])) set_gpu_k2s(mk, int16_t(miss_slots[m]));
+                            }
+                        }
                     }
                     if (iocb != nil || need_wait_pref) {
                         t_io += now_ms() - tio0;
@@ -3827,6 +4149,8 @@ bool Engine::load(const std::string& bundle_dir,
             impl_->p_had128_h_pf     = make_pipe("hadamard128_rotate_h_pf");
             impl_->p_moe_down_pf     = make_pipe("moe_experts_down_pf_grouped");
             impl_->p_moe_reduce_pf   = make_pipe("moe_pf_reduce_branch");
+            impl_->p_gpu_router_resolve = make_pipe("gpu_router_resolve");
+            impl_->gpu_route_enabled = !getenv("UNDERTOW_NO_GPU_ROUTE");
 
             // Parse manifest.json and build dynamic ModelConfig (zero hardcoded model sizes!)
             NSString* mpath = [@(bundle_dir.c_str()) stringByAppendingPathComponent:@"manifest.json"];
@@ -4465,6 +4789,18 @@ bool Engine::load(const std::string& bundle_dir,
             impl_->session_freq.assign(total_keys, 0);
             impl_->key_last_tok.assign(total_keys, 0);
             impl_->total_steps_seen = 0;
+            // Allocate & initialize Sprint 3B-1 GPU router metadata buffers (< 60 KiB total!)
+            impl_->resident_backbone_count = 0;
+            impl_->b_gpu_key_to_slot = impl_->make_shared(size_t(total_keys) * sizeof(int16_t));
+            std::memset([impl_->b_gpu_key_to_slot contents], 0xFF, size_t(total_keys) * sizeof(int16_t));
+            impl_->b_gpu_slot_off_4k = impl_->make_shared(impl_->slot_off_4k.size() * sizeof(uint32_t));
+            std::memcpy([impl_->b_gpu_slot_off_4k contents], impl_->slot_off_4k.data(), impl_->slot_off_4k.size() * sizeof(uint32_t));
+            impl_->b_gpu_exp_fmt = impl_->make_shared(size_t(impl_->experts_total_slots));
+            {
+                uint8_t* fmts = static_cast<uint8_t*>([impl_->b_gpu_exp_fmt contents]);
+                for (uint64_t fs = 0; fs < impl_->experts_total_slots; ++fs) fmts[fs] = uint8_t(impl_->expert_fmt(fs));
+            }
+            impl_->b_gpu_route_out = impl_->make_shared(size_t(cfg.total_layer_slots) * sizeof(GpuRouteOut));
             impl_->warm_start_from_profile();
             impl_->load_flash_head_index(bundle_dir);
 

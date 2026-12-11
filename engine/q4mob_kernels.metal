@@ -534,6 +534,9 @@ struct MoeExpertParams {
     uint top_k;
     uint group_size; // 64 or 128
     uint flags;      // bit0: has_shared_expert, bit1: has_shared_gate
+    uint k_begin;
+    uint k_end;
+    uint accum_mode; // 0 = write shared + routed, 1 = add routed onto branch
 };
 
 inline void unpack_q2_16(uint wv, thread float4 &f0, thread float4 &f1, thread float4 &f2, thread float4 &f3) {
@@ -590,7 +593,7 @@ kernel void hadamard128_rotate_h_t1(
     uint lane                       [[thread_index_in_simdgroup]]
 ) {
     const uint k = tgid.y;
-    if (k >= p.top_k || p.fmt[k] == 0u) return;
+    if (k < p.k_begin || k >= p.k_end || p.fmt[k] == 0u) return;
     threadgroup float sm[128];
     const uint base = k * p.moe_inter + tgid.x * 128u;
     float v = h_all[base + tid];
@@ -633,8 +636,8 @@ kernel void moe_experts_gate_up_swiglu(
     uint sg_id                         [[simdgroup_index_in_threadgroup]],
     uint lane                          [[thread_index_in_simdgroup]]
 ) {
-    const uint k = tgid.y;
-    if (k >= p.top_k || p.weights[k] == 0.0f) return;
+    const uint k = p.k_begin + tgid.y;
+    if (k >= p.k_end || p.weights[k] == 0.0f) return;
     const uint row = tgid.x * 4u + sg_id;
     if (row >= p.moe_inter) return;
 
@@ -724,6 +727,7 @@ kernel void moe_experts_down_accum(
     const uint r1 = r0 + 1u;
     if (r0 >= p.hidden_dim) return;
     const bool a1 = (r1 < p.hidden_dim);
+    if (p.accum_mode != 0u && p.k_begin >= p.k_end) return;
 
     const uint gs_sz = p.group_size;
     const uint ng_inter = p.moe_inter / gs_sz;
@@ -740,7 +744,7 @@ kernel void moe_experts_down_accum(
     device const float4 *h4 = reinterpret_cast<device const float4 *>(h_all);
 
     float tot0 = 0.0f, tot1 = 0.0f;
-    for (uint k = 0; k < p.top_k; ++k) {
+    for (uint k = p.k_begin; k < p.k_end; ++k) {
         const float wk = p.weights[k];
         if (wk == 0.0f) continue;
         device const uchar *ebase = exp_pool + ulong(p.slots[k]) * ulong(p.expert_stride);
@@ -806,13 +810,18 @@ kernel void moe_experts_down_accum(
     tot0 = simd_sum(tot0);
     tot1 = simd_sum(tot1);
     if (lane == 0u) {
-        if ((p.flags & 1u) != 0u) {
-            float sg = ((p.flags & 2u) != 0u) ? sigmoid_f(shared_gate[0]) : 1.0f;
-            branch[r0] = fma(shared_y[r0], sg, tot0);
-            if (a1) branch[r1] = fma(shared_y[r1], sg, tot1);
+        if (p.accum_mode == 0u) {
+            if ((p.flags & 1u) != 0u) {
+                float sg = ((p.flags & 2u) != 0u) ? sigmoid_f(shared_gate[0]) : 1.0f;
+                branch[r0] = fma(shared_y[r0], sg, tot0);
+                if (a1) branch[r1] = fma(shared_y[r1], sg, tot1);
+            } else {
+                branch[r0] = tot0;
+                if (a1) branch[r1] = tot1;
+            }
         } else {
-            branch[r0] = tot0;
-            if (a1) branch[r1] = tot1;
+            branch[r0] += tot0;
+            if (a1) branch[r1] += tot1;
         }
     }
 }
@@ -4608,4 +4617,220 @@ kernel void moe_pf_reduce_branch(
         acc = fma(meta->pair_w[p], pf_y[ulong(p) * hidden_dim + d], acc);
     }
     branch[ulong(b) * hidden_dim + d] = acc;
+}
+
+// ============================================================================
+// Sprint 3B-1: GPU-Side Zero-Sync Router + RAM-Hit Resolution (T = 1..4)
+// Computes exact top-k routing on GPU, writes Phase-0 (ready RAM hits)
+// MoeExpertParams / MoeExpertParamsTN + indirect dispatch grid directly,
+// and records selected (exp, weight) so CPU Phase-1 matches 100% identically.
+// Grid = (1, 1, 1), TPB = 32 (single simdgroup, ~3-4 us on Apple Silicon).
+// ============================================================================
+
+struct GpuRouteDesc {
+    uint layer;
+    uint T;
+    uint num_experts;
+    uint top_k;
+    uint router_flags;    // bit0: norm_topk, bit1: use_sigmoid, bit2: top_k_first
+    uint expert_stride;   // 4096
+    uint hidden_dim;
+    uint moe_inter;
+    uint group_size;
+    uint moe_flags;
+    uint gu_tgs;
+    uint total_slots_mod; // experts_total_slots
+    uint gw_off, gs_off, gb_off;
+    uint uw_off, us_off, ub_off;
+    uint dw_off, ds_off, db_off;
+    uint c_gw_off, c_gs_off, c_gb_off;
+    uint c_uw_off, c_us_off, c_ub_off;
+    uint c_dw_off, c_ds_off, c_db_off;
+};
+
+struct GpuRouteOut {
+    int   exp[64];
+    float w[64];
+};
+
+kernel void gpu_router_resolve(
+    device const float       *rlog           [[buffer(0)]], // [T, num_experts]
+    device const short       *key_to_slot    [[buffer(1)]], // [total_layers * num_experts] (-1 = miss/in-flight)
+    device const uint        *slot_off_4k    [[buffer(2)]], // [total_pool_slots]
+    device const uchar       *exp_fmt_tbl    [[buffer(3)]], // [experts_total_slots]
+    device uchar             *route_params_0 [[buffer(4)]], // Phase 0 MoeExpertParams (T=1) or MoeExpertParamsTN (T>=2)
+    device uint              *route_ind_0    [[buffer(5)]], // [3] MTLDispatchThreadgroupsIndirectArguments
+    device GpuRouteOut       *route_out      [[buffer(6)]], // [1] exact (exp, w) for CPU Phase 1
+    constant GpuRouteDesc    &d              [[buffer(7)]],
+    uint lane                                [[thread_index_in_simdgroup]]
+) {
+    threadgroup float sc[512];
+    threadgroup int   sel_exp[64];
+    threadgroup float sel_w[64];
+
+    const uint E = d.num_experts;
+    const uint tk = d.top_k;
+    const uint T = d.T;
+    const bool norm_topk   = (d.router_flags & 1u) != 0u;
+    const bool use_sigmoid = (d.router_flags & 2u) != 0u;
+    const bool top_k_first = (d.router_flags & 4u) != 0u;
+
+    for (uint b = 0u; b < T; ++b) {
+        device const float *rb = rlog + ulong(b) * E;
+        if (use_sigmoid) {
+            for (uint e = lane; e < E; e += 32u) sc[e] = sigmoid_f(rb[e]);
+        } else if (top_k_first) {
+            for (uint e = lane; e < E; e += 32u) sc[e] = rb[e];
+        } else {
+            float lmax = -1e38f;
+            for (uint e = lane; e < E; e += 32u) lmax = max(lmax, rb[e]);
+            float rmax = simd_max(lmax);
+            float lsum = 0.0f;
+            for (uint e = lane; e < E; e += 32u) {
+                float ex = exp(rb[e] - rmax);
+                sc[e] = ex;
+                lsum += ex;
+            }
+            float inv_s = 1.0f / simd_sum(lsum);
+            for (uint e = lane; e < E; e += 32u) sc[e] *= inv_s;
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint k = 0u; k < tk; ++k) {
+            float bv = -1e38f;
+            uint bi = 0xFFFFFFFFu;
+            for (uint e = lane; e < E; e += 32u) {
+                float v = sc[e];
+                if (v > bv || (v == bv && e < bi)) { bv = v; bi = e; }
+            }
+            for (uint s = 16u; s > 0u; s >>= 1) {
+                float ov = simd_shuffle_xor(bv, s);
+                uint oi = simd_shuffle_xor(bi, s);
+                if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+            }
+            if (lane == 0u) {
+                sel_exp[b * tk + k] = int(bi);
+                sel_w[b * tk + k] = bv;
+                sc[bi] = -1e38f;
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+        }
+
+        if (lane == 0u) {
+            if (top_k_first) {
+                float rmax = sel_w[b * tk];
+                float tw = 0.0f;
+                for (uint k = 0u; k < tk; ++k) {
+                    float ex = exp(sel_w[b * tk + k] - rmax);
+                    sel_w[b * tk + k] = ex;
+                    tw += ex;
+                }
+                float inv = (tw > 0.0f) ? (1.0f / tw) : 0.0f;
+                for (uint k = 0u; k < tk; ++k) sel_w[b * tk + k] *= inv;
+            } else if (norm_topk) {
+                float tw = 0.0f;
+                for (uint k = 0u; k < tk; ++k) tw += sel_w[b * tk + k];
+                if (tw > 0.0f) {
+                    float inv = 1.0f / tw;
+                    for (uint k = 0u; k < tk; ++k) sel_w[b * tk + k] *= inv;
+                }
+            }
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (lane != 0u) return;
+
+    const uint n_req = T * tk;
+    for (uint i = 0u; i < n_req; ++i) {
+        route_out->exp[i] = sel_exp[i];
+        route_out->w[i] = sel_w[i];
+    }
+
+    const uint layer_base = d.layer * E;
+    if (T == 1u) {
+        device MoeExpertParams *mp = reinterpret_cast<device MoeExpertParams *>(route_params_0);
+        uint n_hits = 0u;
+        for (uint k = 0u; k < tk; ++k) {
+            int e = sel_exp[k];
+            short s = key_to_slot[layer_base + uint(e)];
+            if (s >= 0) {
+                mp->slots[n_hits] = slot_off_4k[uint(s)];
+                mp->weights[n_hits] = sel_w[k];
+                uint fs = (layer_base + uint(e)) % d.total_slots_mod;
+                mp->fmt[n_hits] = uint(exp_fmt_tbl[fs]);
+                n_hits++;
+            }
+        }
+        mp->expert_stride = d.expert_stride;
+        mp->gw_off = d.gw_off; mp->gs_off = d.gs_off; mp->gb_off = d.gb_off;
+        mp->uw_off = d.uw_off; mp->us_off = d.us_off; mp->ub_off = d.ub_off;
+        mp->dw_off = d.dw_off; mp->ds_off = d.ds_off; mp->db_off = d.db_off;
+        mp->c_gw_off = d.c_gw_off; mp->c_gs_off = d.c_gs_off; mp->c_gb_off = d.c_gb_off;
+        mp->c_uw_off = d.c_uw_off; mp->c_us_off = d.c_us_off; mp->c_ub_off = d.c_ub_off;
+        mp->c_dw_off = d.c_dw_off; mp->c_ds_off = d.c_ds_off; mp->c_db_off = d.c_db_off;
+        mp->hidden_dim = d.hidden_dim;
+        mp->moe_inter = d.moe_inter;
+        mp->top_k = d.top_k;
+        mp->group_size = d.group_size;
+        mp->flags = d.moe_flags;
+        mp->k_begin = 0u;
+        mp->k_end = n_hits;
+        mp->accum_mode = 0u;
+        route_ind_0[0] = d.gu_tgs;
+        route_ind_0[1] = n_hits;
+        route_ind_0[2] = 1u;
+    } else {
+        device MoeExpertParamsTN *mp = reinterpret_cast<device MoeExpertParamsTN *>(route_params_0);
+        int uniq_e[64];
+        uint uniq_mask[64];
+        float uniq_w[256];
+        uint n_hits = 0u;
+        for (uint b = 0u; b < T; ++b) {
+            for (uint k = 0u; k < tk; ++k) {
+                uint idx = b * tk + k;
+                int e = sel_exp[idx];
+                short s = key_to_slot[layer_base + uint(e)];
+                if (s < 0) continue;
+                int found = -1;
+                for (uint u = 0u; u < n_hits; ++u) {
+                    if (uniq_e[u] == e) { found = int(u); break; }
+                }
+                if (found < 0) {
+                    found = int(n_hits++);
+                    uniq_e[found] = e;
+                    uniq_mask[found] = 0u;
+                    for (uint bb = 0u; bb < 4u; ++bb) uniq_w[uint(found) * 4u + bb] = 0.0f;
+                    mp->uniq_slots[found] = slot_off_4k[uint(s)];
+                    uint fs = (layer_base + uint(e)) % d.total_slots_mod;
+                    mp->uniq_fmt[found] = uint(exp_fmt_tbl[fs]);
+                }
+                uniq_mask[found] |= (1u << b);
+                uniq_w[uint(found) * 4u + b] = sel_w[idx];
+            }
+        }
+        mp->T = T;
+        mp->num_unique = n_hits;
+        for (uint u = 0u; u < n_hits; ++u) {
+            mp->uniq_tok_mask[u] = uniq_mask[u];
+            for (uint bb = 0u; bb < 4u; ++bb) mp->uniq_tok_w[u * 4u + bb] = uniq_w[u * 4u + bb];
+        }
+        mp->expert_stride = d.expert_stride;
+        mp->gw_off = d.gw_off; mp->gs_off = d.gs_off; mp->gb_off = d.gb_off;
+        mp->uw_off = d.uw_off; mp->us_off = d.us_off; mp->ub_off = d.ub_off;
+        mp->dw_off = d.dw_off; mp->ds_off = d.ds_off; mp->db_off = d.db_off;
+        mp->c_gw_off = d.c_gw_off; mp->c_gs_off = d.c_gs_off; mp->c_gb_off = d.c_gb_off;
+        mp->c_uw_off = d.c_uw_off; mp->c_us_off = d.c_us_off; mp->c_ub_off = d.c_ub_off;
+        mp->c_dw_off = d.c_dw_off; mp->c_ds_off = d.c_ds_off; mp->c_db_off = d.c_db_off;
+        mp->u_begin = 0u;
+        mp->u_end = n_hits;
+        mp->accum_mode = 0u;
+        mp->hidden_dim = d.hidden_dim;
+        mp->moe_inter = d.moe_inter;
+        mp->group_size = d.group_size;
+        mp->flags = d.moe_flags;
+        route_ind_0[0] = d.gu_tgs;
+        route_ind_0[1] = n_hits;
+        route_ind_0[2] = 1u;
+    }
 }

@@ -735,3 +735,91 @@ Later list: KV that really grows with the context (separate buffers per position
 wrapping wires the whole buffer; why Ultra phys_footprint is 0.3 GiB above the M5's for the same bundle; q4h decode
 speed and real RAM on the M5 and an iPhone; avg_loops prints 4.03-4.10 at R=4 (off-by-one in the
 token count); a GPU-side exit gate.
+
+## D22. Undertow-Omni voice in Russian: the Talker read the wrong Thinker layer, a 4-bit EOS head, digits it cannot voice
+
+Problem (Nikita, 2026-12-10, after D19's fix): live Russian voice answers still "loop and drift", English is fine.
+Earlier checks used clean `say` questions only. Measured first, on what the app really sends.
+
+How it was measured. `tools/uomni_voice_eval.py` builds 8 hard Russian questions: 5 real crowd phone recordings of
+people talking to a voice assistant (SberDevices Golos test set: a short question, a cooking question, two technical
+ones, an emotional long one) and 3 `say` questions (quiet -28 dBFS, fast and loud with soft clipping, a two-word
+question), each wrapped in 1.5-2 s of room noise with a breath before the speech and encoded as 16 kHz mono AAC
+32 kbps exactly like the app's recorder. Each clip is answered 3 times by the serve engine, every answer is
+transcribed by an independent ASR (whisper-large-v3, mlx-whisper) and scored: loops, Cyrillic share and Ukrainian
+letters, Thinker and Talker EOS (new `thinker_eos` / `talker_eos` in the serve `done` event), word error rate of the
+heard speech against the Thinker text, and "extra words" (speech after the text ended). Whisper word timestamps then
+give the length and loudness of what follows the last text word, to tell real speech from ASR hallucination on silence.
+
+What the baseline showed. The Thinker text was fine: clean Russian, it always ended with EOS, the questions were
+understood (even the quiet one, once misheard as "недовик"). The voice was not: in 13 of 24 answers the Talker kept
+vocalising after the text, pseudo-Russian syllables from a few words up to 35 s ("Шмасда. Харас ряда дань
+криматэш..."), and digits, times, lists and Latin names came out as noise ("15:34" -> "15 и 73. Шиман."). MLX on the
+same clips (its sampling, same prompt) had the same tails, so the cause was shared, not a kernel bug of ours.
+
+Root cause 1, the Thinker layer fed to the Talker. HF builds the Talker input from `hidden_states[accept_hidden_layer]`
+(24), and HF's `hidden_states[0]` is the embedding output (transformers `output_capturing.py`: "the first
+hidden_states output is actually the input of layer 0"), so it is the output of layer 23. mlx_vlm passes
+`target_layer_idx + 1` and captures after layer 24; we copied that and our parity checks were against MLX, so they
+agreed with each other and both were one layer too deep. The user's audio rows reach the Talker through
+`hidden_projection` of this hidden state. Fix: capture after layer `accept_hidden_layer - 1` (`UOMNI_ACCEPT_LAYER`
+overrides for A/B). Same 12 answers (4 clips x 3): extra words 81 -> 32, median WER 0.19 -> 0.07.
+
+Root cause 2, Talker precision. The bundle came from the mlx-community 4-bit checkpoint, which quantizes every Talker
+matrix to 4 bits, including `codec_head` (the codec EOS decision), the router and the codec embedding of a small
+(d 1024) model. A/B in MLX with the original BF16 Talker tensors (fetched by HTTP range from the mlx-community bf16
+repo, 6.6 GB, only the Talker), layer fix and spoken-form prompt in every arm, 12 answers each:
+
+| Talker | answers with a tail | extra words | median WER |
+|---|---|---|---|
+| MLX, 4-bit (control) | 9 | 62 | 0.13 |
+| MLX, all BF16 | 3 | 22 | 0.07 |
+| MLX, BF16 codec_head + router only, rest 4-bit | 5 | 13 | 0.10 |
+| MLX, BF16 dense parts, experts 4-bit | 6 | 18 | 0.08 |
+| MLX, everything 8-bit | 3 | 21 | 0.08 |
+| ours, 4-bit | 5 | 13 | 0.06 |
+| ours, dense Talker tensors 8-bit, experts 4-bit | 3 | 12 | 0.04 |
+
+Our 4-bit engine was already well ahead of MLX's 4-bit because it samples the Talker like HF (top-k 50, repetition
+penalty 1.05, suppressed control ids) and mlx_vlm passes only temperature and top-p. Fix: the kernels became Q4/Q8
+templates (matvec, GEMM, codec embedding; the bit width follows from each tensor's own shapes, so a bundle can mix
+them and old bundles are unchanged, Q4 output checked bit-identical), and `tools/uomni_requant_talker.py` rebuilds
+`talker_resident` with the dense Talker tensors re-quantized to 8 bits from BF16 (`mx.quantize`, MLX affine g64).
+Cost: +78 MiB (357.6 -> 435.4 MiB), frame time unchanged (5.4 ms). The experts stay 4-bit: in MLX the dense-only arm
+already recovered most of the gap, and 8-bit experts would add ~1.6 GiB.
+
+Root cause 3, digits and symbols. The Talker cannot voice "15:34", "300 г", "B1" or list markers in Russian. The
+model card's voice prompt has a `user_system_prompt` slot for custom rules; its first sentence now also says that
+everything is read aloud, so numbers, times, dates, units, symbols and abbreviations are written as spoken words.
+A general rule about the output form, not a list of words. Digits disappeared from the answers ("Сейчас четыре
+часа дня.").
+
+What is left, measured. With all three fixes most Russian answers still end with one or two extra syllables, about
+1 s of speech after the last word ("Вот.", "Ок.", "Пай!"), and an occasional longer tail. English answers on the same
+engine end cleanly (8 of 9 with only 0.2-0.3 s of silence after the text). MLX with the full BF16 Talker shows the
+same Russian tails, and the Talker protocol now matches HF line by line (prefill segments, trailing text one row per
+frame with `tts_eos`, CodePredictor input sum, 1D positions for audio, sampling and suppression), so this looks like
+the model's own weakness on Russian rather than ours. A lower Talker temperature (0.7) did not change it.
+
+Result, all 8 clips x 3 answers, baseline vs the three fixes (Studio, GPU shared with other work):
+
+| | baseline | now |
+|---|---|---|
+| loops (repeated n-grams, runaway babble) | long babble in 13 of 24, up to 35 s | 0 of 24 |
+| Thinker and Talker stop by themselves (EOS) | 24 / 24 | 24 / 24 |
+| clean Russian (Cyrillic, no Ukrainian letters) | 24 / 24 | 24 / 24 |
+| extra words after the text | 145 | 9 |
+| median WER, heard speech vs Thinker text | 0.17 | 0.06 |
+| audio for the same questions | 520 s | 362 s |
+
+Not met: "word for word". About 16 of 24 answers still end with one extra syllable, about 1 s ("Уж?", "Пай!"),
+and 2 answers had a 3-word tail.
+
+Rejected: Talker temperature 0.7 (no measurable change on the spot set); 8-bit experts (cost without a measured
+gain beyond the dense tensors); trimming the audio with an ASR pass (adds latency and a second model to the path).
+
+Later list: an HF PyTorch BF16 reference run on the Russian clips to confirm the remaining 1 s tail is the model's;
+a cheap tail guard driven by the Talker itself (stop when the codec EOS probability stays high after `tts_eos`);
+moving the live node to `bundle_t8.uomni` and the new binary. Not deployed: the Studio voice node still runs the old
+binary with `bundle.uomni`; only the shared kernel source there was updated, and the old binary was checked to give a
+bit-identical answer with it.

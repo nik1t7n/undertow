@@ -160,14 +160,15 @@ bool load_slab(Ctx& c, const std::string& dir, NSDictionary* slabs, const char* 
     return true;
 }
 
-// MLX affine Q4 row (group 64, BF16 scales/biases) -> FP32. w: K/8 words, s/b: K/64 values.
-void dequant_q4_row(const uint32_t* w, const uint16_t* s, const uint16_t* b, uint32_t K, float* out) {
+// MLX affine Q4 / Q8 row (group 64, BF16 scales/biases) -> FP32. w: K * bits / 32 words, s/b: K/64 values.
+void dequant_q4_row(const uint32_t* w, const uint16_t* s, const uint16_t* b, uint32_t K, float* out, uint32_t bits = 4) {
     auto bf = [](uint16_t v) { uint32_t u = uint32_t(v) << 16; float f; memcpy(&f, &u, 4); return f; };
+    const uint32_t vpw = 32 / bits, mask = (1u << bits) - 1u;
     for (uint32_t g = 0; g < K / 64; ++g) {
         float sc = bf(s[g]), bi = bf(b[g]);
-        for (uint32_t c = 0; c < 8; ++c) {
-            uint32_t u = w[g * 8 + c];
-            for (uint32_t j = 0; j < 8; ++j) out[g * 64 + c * 8 + j] = float((u >> (4 * j)) & 0xFu) * sc + bi;
+        for (uint32_t i = 0; i < 64; ++i) {
+            uint32_t k = g * 64 + i;
+            out[k] = float((w[k / vpw] >> (bits * (k % vpw))) & mask) * sc + bi;
         }
     }
 }
@@ -1567,7 +1568,7 @@ struct MoECfg {
 };
 
 struct ExpertPart { size_t w = 0, s = 0, b = 0; };
-struct Q4W { size_t w = 0, s = 0, b = 0; };
+struct Q4W { size_t w = 0, s = 0, b = 0; uint32_t bits = 4; };  // MLX affine, group 64; bits 4 or 8 (D21)
 struct LayerW {
     size_t in_norm = 0, post_norm = 0, q_norm = 0, k_norm = 0;
     Q4W q, k, v, o, router, sh_gate, sh_up, sh_down, sh_sgate;
@@ -1608,7 +1609,7 @@ struct MoEDecoder {
     uint64_t hits = 0, misses = 0;
 
     id<MTLComputePipelineState> pRopeAttn;
-    id<MTLComputePipelineState> pRMS, pQ4, pGemm, pQKRope, pAttn, pRouter, pSilu, pAdd, pAddSig, pBiasAct, pGU, pDown,
+    id<MTLComputePipelineState> pRMS, pQ4, pQ8, pGemm, pGemm8, pQKRope, pAttn, pRouter, pSilu, pAdd, pAddSig, pBiasAct, pGU, pDown,
         pComb, pCopy;
     static constexpr uint32_t TMAX = 256;  // rows per prefill block
     id<MTLBuffer> bX, bNorm, bQ, bK, bV, bO, bRLogits, bRIds, bRWts, bH, bHu, bYp, bShGate, bShUp, bShOut, bShLogit, bUSlot,
@@ -1619,8 +1620,12 @@ struct MoEDecoder {
     bool prof = getenv("UOMNI_PROFILE") != nullptr;  // per-layer sync accounting (prefill, streaming)
     double prof_wait = 0, prof_gpu = 0, prof_moe = 0, prof_moe_wall = 0, prof_cpu = 0;
 
+    // The bit width follows from the tensor shapes: words per row * 32 bits = groups per row * 64 values * bits.
+    static uint32_t qbits(const Tensor& w, const Tensor& s) { return w.shape[1] * 32 / (s.shape[1] * 64); }
     Q4W q4w(const std::string& p) const {
-        return {res.get(p + ".weight").offset, res.get(p + ".scales").offset, res.get(p + ".biases").offset};
+        const auto& w = res.get(p + ".weight");
+        const auto& sc = res.get(p + ".scales");
+        return {w.offset, sc.offset, res.get(p + ".biases").offset, qbits(w, sc)};
     }
 
     bool init(Ctx& ctx, const std::string& dir, NSDictionary* slabs, const MoECfg& cf, uint32_t slots, uint32_t seq,
@@ -1699,6 +1704,8 @@ struct MoEDecoder {
 
         pRMS = ctx.pso("tk_rmsnorm_f32");
         pQ4 = ctx.pso("tk_q4_matvec_f32");
+        pQ8 = ctx.pso("tk_q8_matvec_f32");
+        pGemm8 = ctx.pso("tk_q8_gemm_f32");
         pRopeAttn = ctx.pso("tk_rope_attn");
         pGemm = ctx.pso("tk_q4_gemm_f32");
         pQKRope = ctx.pso("tk_qknorm_rope_kv");
@@ -1754,10 +1761,10 @@ struct MoEDecoder {
              uint32_t M, uint32_t K, uint32_t T) {
         if (T > 1) {
             GemmParams g{M, K, T, 0, 1, 0, (uint32_t)w.w, (uint32_t)w.s, (uint32_t)w.b};
-            gemm(enc, res.buf, x, xo, y, yo, g, 1, T);
+            gemm(enc, res.buf, x, xo, y, yo, g, 1, T, w.bits == 8 ? pGemm8 : pGemm);
             return;
         }
-        [enc setComputePipelineState:pQ4];
+        [enc setComputePipelineState:w.bits == 8 ? pQ8 : pQ4];
         [enc setBuffer:res.buf offset:w.w atIndex:0];
         [enc setBuffer:res.buf offset:w.s atIndex:1];
         [enc setBuffer:res.buf offset:w.b atIndex:2];
@@ -1768,8 +1775,8 @@ struct MoEDecoder {
         [enc dispatchThreadgroups:MTLSizeMake((M + 7) / 8, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
     }
     void gemm(id<MTLComputeCommandEncoder> enc, id<MTLBuffer> base, id<MTLBuffer> x, size_t xo, id<MTLBuffer> y, size_t yo,
-              const GemmParams& g, uint32_t groups, uint32_t max_rows) {
-        [enc setComputePipelineState:pGemm];
+              const GemmParams& g, uint32_t groups, uint32_t max_rows, id<MTLComputePipelineState> pso = nil) {
+        [enc setComputePipelineState:pso ?: pGemm];
         [enc setBuffer:base offset:0 atIndex:0];
         [enc setBuffer:x offset:xo atIndex:1];
         [enc setBuffer:y offset:yo atIndex:2];
@@ -2124,8 +2131,8 @@ struct MoEDecoder {
     void resize_mlp(const std::string& pfx, const float* x, uint32_t N, float* y) {
         const auto& w1 = res.get(pfx + ".linear_fc1.weight");
         const auto& w2 = res.get(pfx + ".linear_fc2.weight");
-        uint32_t in = w1.shape[1] * 8, mid = w1.shape[0], out = w2.shape[0], act1 = 1, act0 = 0;
         Q4W f1 = q4w(pfx + ".linear_fc1"), f2 = q4w(pfx + ".linear_fc2");
+        uint32_t in = w1.shape[1] * 32 / f1.bits, mid = w1.shape[0], out = w2.shape[0], act1 = 1, act0 = 0;
         size_t b1 = res.get(pfx + ".linear_fc1.bias").offset, b2 = res.get(pfx + ".linear_fc2.bias").offset;
         for (uint32_t s = 0; s < N; s += TMAX) {
             @autoreleasepool {
@@ -2157,21 +2164,26 @@ struct MoEDecoder {
         }
     }
 
-    // Row of a resident Q4 embedding table -> FP32
+    // Row of a resident Q4 / Q8 embedding table -> FP32
     void q4_row(const std::string& pfx, uint32_t row, float* out) {
         const auto& w = res.get(pfx + ".weight");
-        uint32_t K = w.shape[1] * 8, words = w.shape[1], groups = K / 64;
+        const auto& sc = res.get(pfx + ".scales");
+        uint32_t bits = qbits(w, sc), K = w.shape[1] * 32 / bits, words = w.shape[1], groups = K / 64;
         const char* base = (const char*)res.buf.contents;
         dequant_q4_row((const uint32_t*)(base + w.offset) + (size_t)row * words,
-                       (const uint16_t*)(base + res.get(pfx + ".scales").offset) + (size_t)row * groups,
-                       (const uint16_t*)(base + res.get(pfx + ".biases").offset) + (size_t)row * groups, K, out);
+                       (const uint16_t*)(base + sc.offset) + (size_t)row * groups,
+                       (const uint16_t*)(base + res.get(pfx + ".biases").offset) + (size_t)row * groups, K, out, bits);
     }
 };
 
 }  // namespace
 
+// The model card's voice prompt; its user_system_prompt slot (the first sentence) also asks for spoken-form numbers,
+// because the Talker voices digits, times and units badly in Russian ("15:34" came out as noise, D22).
 const char* kVoiceSystemPrompt =
-    "You are Qwen-Omni, a smart voice assistant created by Alibaba Qwen. You are a virtual voice assistant with no gender "
+    "You are Qwen-Omni, a smart voice assistant created by Alibaba Qwen. Everything you write is read aloud, so write "
+    "numbers, times, dates, units, symbols and abbreviations as spoken words in the language of your reply. "
+    "You are a virtual voice assistant with no gender "
     "or age.\nYou are communicating with the user.\nIn user messages, \u201cI/me/my/we/our\u201d refer to the user and "
     "\u201cyou/your\u201d refer to the assistant. In your replies, address the user as \u201cyou/your\u201d and yourself as "
     "\u201cI/me/my\u201d; never mirror the user\u2019s pronouns\u2014always shift perspective. Keep original pronouns only in "
@@ -2206,7 +2218,7 @@ struct Engine::Impl {
     std::string dir;
     uint64_t runs = 0;
     // GPU Talker frame: picks, codec embedding, input assembly
-    id<MTLComputePipelineState> pPick = nil, pEmbedQ4 = nil, pAdd2 = nil, pCopy = nil;
+    id<MTLComputePipelineState> pPick = nil, pEmbedQ4 = nil, pEmbedQ8 = nil, pAdd2 = nil, pCopy = nil;
     id<MTLBuffer> bC0 = nil, bCounts = nil, bCodes = nil, bTrail = nil, bTtsPad = nil;
     uint32_t codes_cap = 0, trail_cap = 0;
     double prof_cp = 0, prof_tk = 0;
@@ -2254,7 +2266,11 @@ bool Engine::load(const std::string& bundle_dir, const Options& opt, std::string
         NSDictionary* tc = m.config[@"thinker_config"][@"text_config"];
         NSDictionary* kc = m.config[@"talker_config"];
         NSDictionary* kt = kc[@"text_config"];
-        m.accept_layer = (uint32_t)m.cfg_int(kc, "accept_hidden_layer");
+        // HF reads thinker hidden_states[accept_hidden_layer], and hidden_states[0] is the embedding output, so index
+        // 24 is the output of layer 23. Our capture index counts layers from 0, hence the -1 (MLX takes layer 24's
+        // output, one layer too deep, which is why parity against MLX never showed it).
+        m.accept_layer = (uint32_t)m.cfg_int(kc, "accept_hidden_layer") - 1;
+        if (const char* s = getenv("UOMNI_ACCEPT_LAYER")) m.accept_layer = (uint32_t)atoi(s);  // A/B only
 
         MoECfg th;
         th.name = "thinker";
@@ -2301,8 +2317,10 @@ bool Engine::load(const std::string& bundle_dir, const Options& opt, std::string
             if (g[@"talker_top_p"]) m.opt.talker_top_p = [g[@"talker_top_p"] floatValue];
             if (g[@"talker_repetition_penalty"]) m.opt.talker_repetition_penalty = [g[@"talker_repetition_penalty"] floatValue];
         }
+        if (opt.talker_temperature_override > 0) m.opt.talker_temperature = opt.talker_temperature_override;
         m.pPick = m.ctx.pso("tk_pick_token");
         m.pEmbedQ4 = m.ctx.pso("tk_q4_embed_f32");
+        m.pEmbedQ8 = m.ctx.pso("tk_q8_embed_f32");
         m.pAdd2 = m.ctx.pso("tk_add2_f32");
         m.pCopy = m.ctx.pso("tk_copy_f32");
         m.bC0 = m.ctx.buf(m.talker.cfg.D * 4, MTLResourceStorageModePrivate);
@@ -2650,6 +2668,7 @@ bool Engine::speech_to_speech(const std::vector<float>& wav16k, const std::strin
     const auto& ce = m.talker.res;
     const size_t cew = ce.get("model.codec_embedding.weight").offset, ces = ce.get("model.codec_embedding.scales").offset,
                  ceb = ce.get("model.codec_embedding.biases").offset;
+    const uint32_t ce_bits = MoEDecoder::qbits(ce.get("model.codec_embedding.weight"), ce.get("model.codec_embedding.scales"));
 
     // trailing text rows: answer tokens 1.. through text_projection, then tts_eos once the Thinker is done
     uint32_t rows = 0;
@@ -2708,7 +2727,7 @@ bool Engine::speech_to_speech(const std::vector<float>& wav16k, const std::strin
         [enc setBuffer:m.bCounts offset:0 atIndex:7];
         [enc setBuffer:m.bCounts offset:0 atIndex:8];
         [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1024, 1, 1)];
-        [enc setComputePipelineState:m.pEmbedQ4];
+        [enc setComputePipelineState:ce_bits == 8 ? m.pEmbedQ8 : m.pEmbedQ4];
         [enc setBuffer:ce.buf offset:cew atIndex:0];
         [enc setBuffer:ce.buf offset:ces atIndex:1];
         [enc setBuffer:ce.buf offset:ceb atIndex:2];
@@ -2764,9 +2783,9 @@ bool Engine::speech_to_speech(const std::vector<float>& wav16k, const std::strin
         }
         bool more = !prev || finish(f - 1, prev);
         prev = cb;
-        if (!more) { [cb waitUntilCompleted]; prev = nil; break; }
+        if (!more) { [cb waitUntilCompleted]; prev = nil; m.st.talker_eos = true; break; }
     }
-    if (prev) finish((uint32_t)(out.codes.size() / 16), prev);
+    if (prev && !finish((uint32_t)(out.codes.size() / 16), prev)) m.st.talker_eos = true;
     while (!think_done) think_one();
     emit((uint32_t)(out.codes.size() / 16));
     if (m.talker.prof && !out.codes.empty()) {
@@ -2776,6 +2795,7 @@ bool Engine::speech_to_speech(const std::vector<float>& wav16k, const std::strin
     }
 
     m.st.gen_tokens = (uint32_t)out.ids.size() - P;
+    m.st.thinker_eos = out.ids.size() > P && out.ids.back() == eos;
     m.st.frames = (uint32_t)(out.codes.size() / 16);
     m.st.thinker_hits = m.thinker.hits;
     m.st.thinker_misses = m.thinker.misses;

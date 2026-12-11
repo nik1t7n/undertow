@@ -243,10 +243,12 @@ kernel void tk_rmsnorm_f32(
     for (uint i = tid; i < D; i += tg) y[i] = x[i] * inv * bf16_to_f32(w[i]);
 }
 
-// 2. MLX Q4 affine (group_size=64, BF16 scales/biases) matvec: y[M] = W[M, K] @ x[K]
+// 2. MLX affine Q4 / Q8 (group_size=64, BF16 scales/biases) matvec: y[M] = W[M, K] @ x[K]
 // 2 rows/simdgroup, 4 simdgroups/TG = 8 rows/TG (handles arbitrary M, including M=1 for shared_expert_gate!)
-kernel void tk_q4_matvec_f32(
-    device const uint*   W [[buffer(0)]], // [M, K/8]
+// BITS 8 serves the Talker tensors packed at 8 bits (its EOS head and small dense layers, see D21).
+template <uint BITS>
+kernel void tk_qx_matvec_f32(
+    device const uint*   W [[buffer(0)]], // [M, K * BITS / 32]
     device const ushort* S [[buffer(1)]], // [M, K/64] BF16
     device const ushort* B [[buffer(2)]], // [M, K/64] BF16
     device const float*  x [[buffer(3)]], // [K]
@@ -257,27 +259,28 @@ kernel void tk_q4_matvec_f32(
     uint simd_id [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]
 ) {
+    constexpr uint VPW = 32 / BITS, WPG = 64 / VPW, MASK = (1u << BITS) - 1u;
     uint r0 = (tgid.x * 4 + simd_id) * 2;
     if (r0 >= M) return;
     uint r1 = min(r0 + 1, M - 1);
     uint ng = K / 64;
-    uint ws = K / 8;
+    uint ws = K / VPW;
     float a0 = 0.0f, a1 = 0.0f;
     for (uint g = lane; g < ng; g += 32) {
         float s0 = bf16_to_f32(S[r0 * ng + g]), b0 = bf16_to_f32(B[r0 * ng + g]);
         float s1 = bf16_to_f32(S[r1 * ng + g]), b1 = bf16_to_f32(B[r1 * ng + g]);
         float g0 = 0.0f, g1 = 0.0f, xs = 0.0f;
-        uint wbase0 = r0 * ws + g * 8;
-        uint wbase1 = r1 * ws + g * 8;
+        uint wbase0 = r0 * ws + g * WPG;
+        uint wbase1 = r1 * ws + g * WPG;
         uint xbase  = g * 64;
-        for (uint c = 0; c < 8; ++c) {
+        for (uint c = 0; c < WPG; ++c) {
             uint u0 = W[wbase0 + c];
             uint u1 = W[wbase1 + c];
-            for (uint j = 0; j < 8; ++j) {
-                float xv = x[xbase + c * 8 + j];
+            for (uint j = 0; j < VPW; ++j) {
+                float xv = x[xbase + c * VPW + j];
                 xs += xv;
-                g0 += xv * float((u0 >> (j * 4)) & 0xFu);
-                g1 += xv * float((u1 >> (j * 4)) & 0xFu);
+                g0 += xv * float((u0 >> (j * BITS)) & MASK);
+                g1 += xv * float((u1 >> (j * BITS)) & MASK);
             }
         }
         a0 += g0 * s0 + xs * b0;
@@ -290,6 +293,12 @@ kernel void tk_q4_matvec_f32(
         if (r0 + 1 < M) y[r1] = a1;
     }
 }
+#define QX_MATVEC_ARGS device const uint* W [[buffer(0)]], device const ushort* S [[buffer(1)]], \
+    device const ushort* B [[buffer(2)]], device const float* x [[buffer(3)]], device float* y [[buffer(4)]], \
+    constant uint& M [[buffer(5)]], constant uint& K [[buffer(6)]], uint3 tgid [[threadgroup_position_in_grid]], \
+    uint simd_id [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]
+template [[host_name("tk_q4_matvec_f32")]] kernel void tk_qx_matvec_f32<4>(QX_MATVEC_ARGS);
+template [[host_name("tk_q8_matvec_f32")]] kernel void tk_qx_matvec_f32<8>(QX_MATVEC_ARGS);
 
 // 3. Fused Q/K RMSNorm + split-half RoPE (theta 1e6) + KV cache write. head_dim = 128.
 // Grid: (nQ + nKV, T) threadgroups x 128 threads. For audio + text input all three MRoPE axes equal the
@@ -569,13 +578,15 @@ struct GemmP {
     uint wo, so, bo;   // byte offsets of weight / scales / biases inside the matrix base
 };
 
-kernel void tk_q4_gemm_f32(
+template <uint BITS>
+kernel void tk_qx_gemm_f32(
     device const uchar* base [[buffer(0)]], device const float* X [[buffer(1)]], device float* Y [[buffer(2)]],
     constant GemmP& p [[buffer(3)]], device const int* uslot [[buffer(4)]], device const int* ustart [[buffer(5)]],
     device const int* pairs [[buffer(6)]],
     uint3 tg3 [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
     uint sg [[simdgroup_index_in_threadgroup]]
 ) {
+    constexpr uint VPW = 32 / BITS, MASK = (1u << BITS) - 1u;
     threadgroup float Ws[32][33];
     threadgroup float Xs[32][33];
     threadgroup float Os[32][33];
@@ -600,7 +611,7 @@ kernel void tk_q4_gemm_f32(
     device const uint* W = (device const uint*)(mb + p.wo);
     device const ushort* S = (device const ushort*)(mb + p.so);
     device const ushort* B = (device const ushort*)(mb + p.bo);
-    uint ng = p.K / 64, wpr = p.K / 8;
+    uint ng = p.K / 64, wpr = p.K / VPW;
     uint lr = tid / 4, part = tid % 4;  // loader: tile row (weight row or token) and 8-wide k chunk
     simdgroup_float8x8 C[2][2];
     for (uint i = 0; i < 2; ++i) for (uint j = 0; j < 2; ++j) C[i][j] = simdgroup_float8x8(0.0f);
@@ -610,9 +621,11 @@ kernel void tk_q4_gemm_f32(
         uint kk = k0 + part * 8;
         uint m = m0 + lr;
         if (m < p.M) {
-            uint u = W[(size_t)m * wpr + kk / 8];
             float sc = bf16_to_f32(S[(size_t)m * ng + kk / 64]), bi = bf16_to_f32(B[(size_t)m * ng + kk / 64]);
-            for (uint j = 0; j < 8; ++j) Ws[lr][part * 8 + j] = float((u >> (j * 4)) & 15u) * sc + bi;
+            for (uint j = 0; j < 8; ++j) {
+                uint u = W[(size_t)m * wpr + (kk + j) / VPW];
+                Ws[lr][part * 8 + j] = float((u >> (((kk + j) % VPW) * BITS)) & MASK) * sc + bi;
+            }
         } else {
             for (uint j = 0; j < 8; ++j) Ws[lr][part * 8 + j] = 0.0f;
         }
@@ -645,6 +658,14 @@ kernel void tk_q4_gemm_f32(
     }
 }
 
+#define QX_GEMM_ARGS device const uchar* base [[buffer(0)]], device const float* X [[buffer(1)]], \
+    device float* Y [[buffer(2)]], constant GemmP& p [[buffer(3)]], device const int* uslot [[buffer(4)]], \
+    device const int* ustart [[buffer(5)]], device const int* pairs [[buffer(6)]], \
+    uint3 tg3 [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]], \
+    uint sg [[simdgroup_index_in_threadgroup]]
+template [[host_name("tk_q4_gemm_f32")]] kernel void tk_qx_gemm_f32<4>(QX_GEMM_ARGS);
+template [[host_name("tk_q8_gemm_f32")]] kernel void tk_qx_gemm_f32<8>(QX_GEMM_ARGS);
+
 // X[t, i] += sum_k wts[t, k] * Yp[t * topK + k, i]. Grid: T * D threads.
 kernel void tk_moe_combine_f32(
     device float* X [[buffer(0)]], device const float* Yp [[buffer(1)]], device const float* wts [[buffer(2)]],
@@ -658,20 +679,29 @@ kernel void tk_moe_combine_f32(
     X[i] += acc;
 }
 
-// One row of a Q4 embedding table, the row id read on the GPU: out[i] (and out2[i] when given) = dequant(W[ids[idx]]).
-kernel void tk_q4_embed_f32(
+// One row of a Q4 / Q8 embedding table, the row id read on the GPU: out[i] (and out2[i]) = dequant(W[ids[idx]]).
+template <uint BITS>
+kernel void tk_qx_embed_f32(
     device const uint* W [[buffer(0)]], device const ushort* S [[buffer(1)]], device const ushort* B [[buffer(2)]],
     device const int* ids [[buffer(3)]], constant uint& idx [[buffer(4)]], device float* out [[buffer(5)]],
     device float* out2 [[buffer(6)]], constant uint& K [[buffer(7)]], uint i [[thread_position_in_grid]]
 ) {
+    constexpr uint VPW = 32 / BITS, MASK = (1u << BITS) - 1u;
     if (i >= K) return;
     uint row = uint(ids[idx]);
-    uint q = (W[(size_t)row * (K / 8) + i / 8] >> ((i % 8) * 4)) & 15u;
+    uint q = (W[(size_t)row * (K / VPW) + i / VPW] >> ((i % VPW) * BITS)) & MASK;
     uint g = (size_t)row * (K / 64) + i / 64;
     float v = float(q) * bf16_to_f32(S[g]) + bf16_to_f32(B[g]);
     out[i] = v;
     out2[i] = v;
 }
+
+#define QX_EMBED_ARGS device const uint* W [[buffer(0)]], device const ushort* S [[buffer(1)]], \
+    device const ushort* B [[buffer(2)]], device const int* ids [[buffer(3)]], constant uint& idx [[buffer(4)]], \
+    device float* out [[buffer(5)]], device float* out2 [[buffer(6)]], constant uint& K [[buffer(7)]], \
+    uint i [[thread_position_in_grid]]
+template [[host_name("tk_q4_embed_f32")]] kernel void tk_qx_embed_f32<4>(QX_EMBED_ARGS);
+template [[host_name("tk_q8_embed_f32")]] kernel void tk_qx_embed_f32<8>(QX_EMBED_ARGS);
 
 kernel void tk_add2_f32(device float* out [[buffer(0)]], device const float* a [[buffer(1)]], device const float* b [[buffer(2)]],
                         constant uint& N [[buffer(3)]], uint i [[thread_position_in_grid]]) {

@@ -275,7 +275,9 @@ static int serve(Engine& eng, const std::string& default_speaker, uint32_t def_t
                          @"peak_fp_gib": @(s.peak_footprint_mib / 1024.0), @"prompt_tokens": @(s.prompt_tokens),
                          @"prefix_reused": @(s.prefix_reused), @"at_audio_ms": @(s.at_audio_ms),
                          @"at_prefill_ms": @(s.at_prefill_ms), @"at_talker_ms": @(s.at_talker_ms),
-                         @"at_frames_ms": @(s.at_frames_ms), @"first_c2w_ms": @(s.first_c2w_ms)});
+                         @"at_frames_ms": @(s.at_frames_ms), @"first_c2w_ms": @(s.first_c2w_ms),
+                         @"gen_tokens": @(s.gen_tokens), @"frames": @(s.frames), @"thinker_eos": @(s.thinker_eos),
+                         @"talker_eos": @(s.talker_eos)});
         }
     }
     return 0;
@@ -310,6 +312,8 @@ int main(int argc, char** argv) {
             else if (a == "--tail-skip") opt.tail_skip = (uint32_t)std::stoul(next());
             else if (a == "--max-seq") opt.max_seq = (uint32_t)std::stoul(next());
             else if (a == "--seed") opt.seed = std::stoull(next());
+            else if (a == "--talker-temp") opt.talker_temperature_override = std::stof(next());  // A/B only: the bundle's generation_config wins otherwise
+            else if (a == "--thinker-temp") opt.thinker_temperature = std::stof(next());
             else if (a == "--json") json = next();
             else if (a == "--serve") serve_mode = true;
             else if (a == "--system") { opt.system_prompt = next(); custom_system = true; }

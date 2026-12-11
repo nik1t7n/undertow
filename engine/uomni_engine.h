@@ -32,6 +32,7 @@ struct Options {
     bool greedy = false;
     uint64_t seed = 1;
     float talker_temperature = 0.9f, talker_top_p = 1.0f, talker_repetition_penalty = 1.05f;
+    float talker_temperature_override = -1.0f;  // > 0: replaces the bundle's generation_config value (A/B only)
     uint32_t talker_top_k = 50;
     // Thinker text: the model card's sampling (temperature 0.6, top-p 0.95, top-k 20). Greedy text loops on unclear
     // audio (a 2.7 s mic question looped "відтворити аудіо, відтворити відео" for 400 tokens, 2026-12-10).
@@ -61,6 +62,7 @@ struct Stats {
     // prefill done, first chunk's frames done (Code2Wav starts); first_c2w_ms is that chunk's Code2Wav time
     double at_audio_ms = 0, at_prefill_ms = 0, at_talker_ms = 0, at_frames_ms = 0, first_c2w_ms = 0;
     uint32_t frames = 0;
+    bool thinker_eos = false, talker_eos = false;  // each stopped by itself (EOS), not at max_tokens / max_frames
     double code2wav_ms = 0;
     uint64_t thinker_hits = 0, thinker_misses = 0, talker_hits = 0, talker_misses = 0, thinker_skipped = 0;
     double peak_footprint_mib = 0;

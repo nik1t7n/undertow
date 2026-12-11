@@ -1,6 +1,7 @@
 // undertow CLI (Stage 1): greedy generation on a q4mob bundle with full telemetry.
 // usage: undertow_cli BUNDLE [--metal PATH] [--prompt-file F | --ids a,b,c] [--max-new N] [--cache SLOTS]
 //                     [--mtp] [--spec] [--dflash DIR] [--max-drafts D] [--prefetch K] [--json OUT]
+//                     [--batch N (--ids-list "a,b;c,d" | --prompts-file F, one prompt per line) [--batch-ref]]
 // Prints generated ids (for exact parity checks across machines and cache settings) and one RESULT line.
 #import <Foundation/Foundation.h>
 #include "q4mob_engine.h"
@@ -40,6 +41,9 @@ int main(int argc, char** argv) {
         int max_new = 128, cache = 1024, max_drafts = 0, prefk = -1, tail_skip = -1;  // 0 / -1 = online-tuned; -1 = exact
         float lora_scale = 0.0f;
         bool mtp = false, spec_ngram = false, kv_q8 = true, prefix_cache = false, repeat_prefix = false;
+        int batch = 0;                 // D30: --batch N runs N independent slots through decode_batch
+        bool batch_ref = false;        // --batch-ref: first decode every slot alone, then all together, compare
+        std::string prompts_file, ids_list;
         for (int i = 2; i < argc; ++i) {
             std::string a = argv[i];
             auto next = [&]() { return i + 1 < argc ? std::string(argv[++i]) : std::string(); };
@@ -60,6 +64,10 @@ int main(int argc, char** argv) {
             else if (a == "--lora") lora_path = next();
             else if (a == "--lora-scale") lora_scale = float(atof(next().c_str()));
             else if (a == "--json") json_out = next();
+            else if (a == "--batch") batch = atoi(next().c_str());
+            else if (a == "--batch-ref") batch_ref = true;
+            else if (a == "--prompts-file") prompts_file = next();
+            else if (a == "--ids-list") ids_list = next();
         }
         std::string err;
         q4mob::Tokenizer tok;
@@ -73,12 +81,34 @@ int main(int argc, char** argv) {
         } else if ([fm fileExistsAtPath:[NSString stringWithUTF8String:hf_path.c_str()]]) {
             if (!tok.load_hf_json(hf_path, err)) { fprintf(stderr, "tokenizer: %s\n", err.c_str()); return 1; }
             has_tok = true;
-        } else if (ids_arg.empty()) {
+        } else if (ids_arg.empty() && ids_list.empty()) {
             fprintf(stderr, "tokenizer: neither tiktoken.model nor tokenizer.json found in %s\n", bundle.c_str());
             return 1;
         }
+        auto parse_ids = [](const std::string& txt) {
+            std::vector<int32_t> v;
+            const char* p = txt.c_str();
+            while (*p) { char* e; long x = strtol(p, &e, 10); if (e == p) break; v.push_back(int32_t(x)); p = (*e == ',') ? e + 1 : e; }
+            return v;
+        };
+        std::vector<std::vector<int32_t>> batch_prompts;  // D30: one prompt per slot (cycled when fewer than N)
+        if (batch > 0) {
+            if (!ids_list.empty()) {
+                std::stringstream ss(ids_list); std::string part;
+                while (std::getline(ss, part, ';')) if (!part.empty()) batch_prompts.push_back(parse_ids(part));
+            } else if (!prompts_file.empty()) {
+                std::ifstream f(prompts_file); std::string line;
+                while (std::getline(f, line)) if (!line.empty()) batch_prompts.push_back(tok.encode_chat_user(line));
+            }
+            if (batch_prompts.empty()) { fprintf(stderr, "--batch needs --ids-list or --prompts-file\n"); return 2; }
+        }
         std::vector<int32_t> prompt;
-        if (!ids_arg.empty()) {
+        if (batch > 0) {
+            for (int k = 0; k < batch; ++k) {
+                const auto& bp = batch_prompts[size_t(k) % batch_prompts.size()];
+                if (bp.size() > prompt.size()) prompt = bp;  // longest prompt sizes max_seq
+            }
+        } else if (!ids_arg.empty()) {
             const char* p = ids_arg.c_str();
             while (*p) { char* e; long v = strtol(p, &e, 10); if (e == p) break; prompt.push_back(int32_t(v)); p = (*e == ',') ? e + 1 : e; }
         } else {
@@ -112,6 +142,108 @@ int main(int argc, char** argv) {
                eng.cache_hot_slots(), eng.cache_cold_slots(), eng.warm_loaded_slots(), eng.warm_load_ms(),
                eng.kv_q8() ? "q8" : "bf16", mtp, prefk, eng.footprint_gib());
         fflush(stdout);
+
+        if (batch > 0) {
+            // D30 batch mode: N slots, each prefilled alone, then decoded together one token per slot per step.
+            if (eng.slots_init(batch, err) != batch) { fprintf(stderr, "slots: %s\n", err.c_str()); return 1; }
+            auto is_stop = [&](int32_t t) { return t == eng.eos_token_id() || (eng.im_end_token_id() >= 0 && t == eng.im_end_token_id()); };
+            struct Run { std::vector<uint64_t> hash; std::vector<std::vector<int32_t>> ids; double dec_s = 0, pf_s = 0; int steps = 0; q4mob::StepTiming t; std::vector<double> ttft; };
+            std::vector<int32_t> oracle_b;
+            int forced_n = 0, forced_ok = 0;
+            if (const char* of = getenv("UNDERTOW_ORACLE")) {
+                std::ifstream f(of); std::string line;
+                while (std::getline(f, line)) if (line.rfind("GEN_IDS:", 0) == 0) { std::stringstream ls(line.substr(8)); int v; while (ls >> v) oracle_b.push_back(v); }
+            }
+            auto run = [&](const std::vector<int>& group) {  // prefill each slot of the group, then batched decode
+                Run r; r.ids.resize(size_t(batch)); r.ttft.resize(size_t(batch), 0);
+                double tp0 = CFAbsoluteTimeGetCurrent();
+                std::vector<int32_t> cur(size_t(batch), -1);
+                for (int s : group) {
+                    eng.slot_reset(s);
+                    double ts = CFAbsoluteTimeGetCurrent();
+                    cur[size_t(s)] = eng.slot_prefill(s, batch_prompts[size_t(s) % batch_prompts.size()]);
+                    r.ttft[size_t(s)] = (CFAbsoluteTimeGetCurrent() - ts) * 1000.0;
+                    r.ids[size_t(s)].push_back(cur[size_t(s)]);
+                }
+                r.pf_s = CFAbsoluteTimeGetCurrent() - tp0;
+                double td0 = CFAbsoluteTimeGetCurrent();
+                for (;;) {
+                    std::vector<int> act; std::vector<int32_t> tk;
+                    for (int s : group) {
+                        const auto& v = r.ids[size_t(s)];
+                        if ((int)v.size() < max_new && !is_stop(v.back())) { act.push_back(s); tk.push_back(v.back()); }
+                    }
+                    if (act.empty()) break;
+                    std::vector<int32_t> out(act.size(), -1);
+                    q4mob::StepTiming st;
+                    eng.decode_batch(act.data(), tk.data(), int(act.size()), out.data(), &st);
+                    r.t.expert_io_ms += st.expert_io_ms; r.t.gpu_busy_ms += st.gpu_busy_ms; r.t.total_ms += st.total_ms;
+                    r.t.cache_hits += st.cache_hits; r.t.cache_total += st.cache_total; r.t.route_ms += st.route_ms;
+                    r.t.unique_experts += st.unique_experts; r.t.embed_ms += st.embed_ms; r.t.ple_ms += st.ple_ms;
+                    r.steps++;
+                    for (size_t k = 0; k < act.size(); ++k) {
+                        auto& v = r.ids[size_t(act[k])];
+                        v.push_back(out[k]);
+                        // diagnostic (UNDERTOW_ORACLE): slot 0 is fed the reference continuation, its argmax is scored
+                        if (act[k] == 0 && v.size() < oracle_b.size()) { forced_n++; forced_ok += (out[k] == oracle_b[v.size() - 1]); v.back() = oracle_b[v.size() - 1]; }
+                    }
+                }
+                r.dec_s = CFAbsoluteTimeGetCurrent() - td0;
+                r.hash.resize(size_t(batch), 0);
+                for (int s : group) r.hash[size_t(s)] = eng.slot_logit_hash(s);
+                return r;
+            };
+            std::vector<int> all;
+            for (int s = 0; s < batch; ++s) all.push_back(s);
+            std::vector<Run> solo;
+            double solo_tok_s = 0; int solo_n = 0;
+            if (batch_ref) {
+                for (int s = 0; s < batch; ++s) {
+                    solo.push_back(run({s}));
+                    int n = int(solo.back().ids[size_t(s)].size()) - 1;
+                    if (n > 0) { solo_tok_s += n / std::max(1e-9, solo.back().dec_s); solo_n++; }
+                }
+            }
+            Run R = run(all);
+            int total_dec = 0, match = 0, first_div_min = -1;
+            for (int s = 0; s < batch; ++s) {
+                const auto& v = R.ids[size_t(s)];
+                total_dec += int(v.size()) - 1;
+                printf("SLOT %d pos=%d ttft=%.1f ms GEN_IDS:", s, eng.slot_pos(s), R.ttft[size_t(s)]);
+                for (int32_t g : v) printf(" %d", g);
+                printf("\n");
+                if (has_tok && s < 3) printf("SLOT %d TEXT: %s\n", s, tok.decode(v).c_str());
+                if (batch_ref) {
+                    const auto& ref = solo[size_t(s)].ids[size_t(s)];
+                    if (getenv("UNDERTOW_ROWS_HASH"))
+                        printf("SLOT %d LOGITS %s\n", s, solo[size_t(s)].hash[size_t(s)] == R.hash[size_t(s)] ? "bitwise-equal" : "DIFFER");
+                    if (ref == v) match++;
+                    else {
+                        size_t d = 0; while (d < ref.size() && d < v.size() && ref[d] == v[d]) ++d;
+                        printf("SLOT %d DIVERGES at token %zu (solo len %zu, batch len %zu)\n", s, d, ref.size(), v.size());
+                        if (first_div_min < 0 || int(d) < first_div_min) first_div_min = int(d);
+                    }
+                }
+            }
+            const double per_step = R.steps ? 1.0 / R.steps : 0;
+            printf("BATCH_RESULT B=%d steps=%d tokens=%d aggregate=%.2f tok/s per_slot=%.2f tok/s step=%.1f ms "
+                   "io=%.1f busy=%.1f route=%.1f emb+ple=%.1f ms/step uniq=%.1f/layer hit=%.1f%% prefill_all=%.2f s fp=%.3f GiB "
+                   "slots_state=%.1f MiB swap_delta=%.0f MiB swapouts=%llu thermal=%s",
+                   batch, R.steps, total_dec, total_dec / std::max(1e-9, R.dec_s),
+                   total_dec / std::max(1e-9, R.dec_s) / batch, R.dec_s * 1000.0 * per_step,
+                   R.t.expert_io_ms * per_step, R.t.gpu_busy_ms * per_step, R.t.route_ms * per_step,
+                   (R.t.embed_ms + R.t.ple_ms) * per_step,
+                   R.steps ? double(R.t.unique_experts) / R.steps / eng.num_layers() : 0.0,
+                   R.t.cache_total ? 100.0 * R.t.cache_hits / R.t.cache_total : 0.0, R.pf_s,
+                   eng.footprint_gib(), eng.slots_state_mib(), swap_used_mib() - sw0,
+                   (unsigned long long)(swapouts() - so0), thermal());
+            if (batch_ref) printf(" solo_avg=%.2f tok/s parity=%d/%d", solo_n ? solo_tok_s / solo_n : 0.0, match, batch);
+            printf("\n");
+            if (!oracle_b.empty()) printf("FORCED slot0 argmax agrees with the reference on %d/%d steps\n", forced_ok, forced_n);
+            if (batch_ref) printf("PARITY %s %d/%d slots identical alone vs together%s\n", match == batch ? "PASS" : "FAIL",
+                                  match, batch, first_div_min >= 0 ? " (see DIVERGES)" : "");
+            return (batch_ref && match != batch) ? 3 : 0;
+        }
 
         std::vector<int32_t> gen;
         q4mob::StepTiming pt, dt, st;

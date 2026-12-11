@@ -129,6 +129,20 @@ public:
                     int max_drafts = 7,
                     StepTiming* timing = nullptr);
 
+    // D30 multi-slot serving: independent sequences in one process that share weights, the expert cache and the
+    // GPU. Each slot owns its position, recurrent (PLE / GDN) state and KV cache, sized like the engine's own
+    // state (max_seq_len from load). decode_batch runs one token for each listed slot in a single batched forward
+    // (distinct slots per call); a row's result does not depend on which or how many other rows share the batch.
+    int slots_init(int n, std::string& error_out);   // (re)allocates n slots, all empty; returns n
+    int num_slots() const;
+    int max_batch_rows() const;                      // rows per forward; larger batches run in groups
+    double slots_state_mib() const;                  // RAM held by all slot states
+    int slot_pos(int slot) const;
+    uint64_t slot_logit_hash(int slot) const;        // diagnostic: FNV-1a of every logits row (UNDERTOW_ROWS_HASH=1)
+    void slot_reset(int slot);
+    int32_t slot_prefill(int slot, const std::vector<int32_t>& ids, StepTiming* timing = nullptr);  // first token
+    void decode_batch(const int* slots, const int32_t* toks, int B, int32_t* out, StepTiming* timing = nullptr);
+
     void set_prefetch_k(int k);
     int prefetch_k() const;
     void set_tail_skip_rank(int rank); // 8 = off (exact), 6 or 7 = Turbo (skip missed tail experts, renorm=0)

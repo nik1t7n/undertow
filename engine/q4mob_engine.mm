@@ -676,12 +676,19 @@ struct Engine::Impl {
     id<MTLBuffer> b_gpu_route_out = nil;          // [total_layer_slots] GpuRouteOut
     int resident_backbone_count = 0;              // number of backbone keys (< num_layers*num_experts) ready in gpu_k2s
     id<MTLComputePipelineState> p_gpu_router_resolve = nil;
+    id<MTLComputePipelineState> p_gpu_rows_route = nil;     // D30 batched GPU routing (all experts resident)
+    id<MTLBuffer> b_rows_ind = nil;                         // D30 [layers] x 2 indirect grids (gate-up, down)
+    id<MTLBuffer> b_rows_route_exp = nil, b_rows_route_w = nil;
+    bool rows_allhit = true;                                // UNDERTOW_ROWS_NO_ALLHIT=1 keeps the per-layer CPU route
     bool kv_q8 = true;                            // Q8 per-(pos,head) KV cache + 8-SG Split-KV FlashAttention
     bool use_split_sdpa = true;                   // UNDERTOW_OLD_SDPA=1 uses legacy barrier SDPA for A/B
     int prefill_chunk_t = kMaxPrefillT;           // UNDERTOW_PREFILL_T=4|16|32|128
     int tail_skip_rank = kMaxTopK;                // >= top_k = off (exact); < top_k = Turbo skip missed tail experts
     bool allow_draft_zero = true;                 // UNDERTOW_NO_SPEC_GOV=1 locks drafts >= 1
     std::atomic<uint64_t> io_lat_us{0};           // miss-IO latency (issue -> completion), overlaps GPU work
+    bool rows_mode = false;                       // D30 batched decode: dense matmuls in fixed 4-row tn chunks
+    static constexpr int kRowsPerPass = 8;        // D30 rows kernels: token rows per weight read
+    bool lba_sort = true;                         // D30: issue miss reads in ascending file offset (UNDERTOW_NO_LBA_SORT=1)
     int prefetch_mode = 0; // 0=chained waitForEvent (measured fastest: 29.09 tok/s on Studio!)
     float prefetch_tau = 0.0f;
 
@@ -699,6 +706,9 @@ struct Engine::Impl {
     id<MTLComputePipelineState> p_qmv_q6_tn = nil;
     id<MTLComputePipelineState> p_qmv_q4_tn = nil;
     id<MTLComputePipelineState> p_mv_bf16_tn = nil;
+    // D30 rows kernels, specialized for 1/2/4/8 rows per weight read: index 0..3 = 1, 2, 4, 8 rows
+    id<MTLComputePipelineState> p_qmv_q4_rows[4] = {}, p_qmv_q6_rows[4] = {}, p_qmv_q8_rows[4] = {}, p_mv_bf16_rows[4] = {};
+    static int rows_variant(int T) { return T <= 1 ? 0 : (T <= 2 ? 1 : (T <= 4 ? 2 : 3)); }
     id<MTLComputePipelineState> p_moe_gu = nil;
     id<MTLComputePipelineState> p_moe_down = nil;
     id<MTLComputePipelineState> p_moe_gu_t2_fast = nil;
@@ -1633,8 +1643,47 @@ struct Engine::Impl {
         [enc dispatchThreads:MTLSizeMake(n, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     }
 
+    // D30: batched decode uses only the rows kernels (one weight read per 8 rows, specialized for 1/2/4/8 rows).
+    // Each row runs the same scalar code at any position, so its result does not depend on how many or which
+    // other rows share the batch. The 4-row tn kernels pack rows into float4 lanes and lanes .z/.w round
+    // differently from .x/.y on M3 Ultra (measured), so they are not used here.
+    void encode_qmv_rows(id<MTLComputeCommandEncoder> enc, const QProj& p,
+                             id<MTLBuffer> x, uint64_t x_off, id<MTLBuffer> y, uint64_t y_off, int T) {
+        id<MTLBuffer> wb = p.buf ? p.buf : resident_buf;
+        uint32_t od = p.out_dim, idim = p.in_dim, bt = uint32_t(T);
+        if (p.is_bf16) {
+            [enc setComputePipelineState:p_mv_bf16_rows[rows_variant(T)]];
+            [enc setBuffer:x offset:x_off atIndex:0];
+            [enc setBuffer:wb offset:p.w.offset atIndex:1];
+            [enc setBuffer:y offset:y_off atIndex:2];
+            [enc setBytes:&od length:4 atIndex:3];
+            [enc setBytes:&idim length:4 atIndex:4];
+            [enc setBytes:&bt length:4 atIndex:5];
+        } else {
+            id<MTLComputePipelineState> pipe =
+                ((p.bits == 4) ? p_qmv_q4_rows : ((p.bits == 6) ? p_qmv_q6_rows : p_qmv_q8_rows))[rows_variant(T)];
+            QMVParams qp{p.out_dim, p.in_dim, p.group_size, p.bits, bt};
+            [enc setComputePipelineState:pipe];
+            [enc setBuffer:x offset:x_off atIndex:0];
+            [enc setBuffer:wb offset:p.w.offset atIndex:1];
+            [enc setBuffer:wb offset:p.s.offset atIndex:2];
+            [enc setBuffer:wb offset:p.b.offset atIndex:3];
+            [enc setBuffer:y offset:y_off atIndex:4];
+            [enc setBytes:&qp length:sizeof(qp) atIndex:5];
+        }
+        [enc dispatchThreadgroups:MTLSizeMake((od + 7u) / 8u, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        if (p.has_bias) encode_add_bias_bf16(enc, y, y_off, p.bias, p.out_dim, T);
+    }
+
     void encode_qmv_off(id<MTLComputeCommandEncoder> enc, const QProj& p,
                         id<MTLBuffer> x, uint64_t x_off, id<MTLBuffer> y, uint64_t y_off, int T) {
+        if (rows_mode) {
+            for (int o = 0; o < T; o += kRowsPerPass) {
+                encode_qmv_rows(enc, p, x, x_off + uint64_t(o) * uint64_t(p.in_dim) * sizeof(float),
+                                y, y_off + uint64_t(o) * uint64_t(p.out_dim) * sizeof(float), std::min(kRowsPerPass, T - o));
+            }
+            return;
+        }
         id<MTLBuffer> wb = p.buf ? p.buf : resident_buf;
         if (T > 4 && T < mma_min_t) {
             for (int off_t = 0; off_t < T; off_t += 4) {
@@ -1728,6 +1777,20 @@ struct Engine::Impl {
                        id<MTLBuffer> x, id<MTLBuffer> y, int T) {
         if (lw.moe.gate_is_quant) {
             encode_qmv(enc, lw.moe.gate_q, x, y, T);
+        } else if (rows_mode) {
+            uint32_t ne = uint32_t(cfg.num_experts), hid = uint32_t(cfg.hidden_size);
+            for (int o = 0; o < T; o += kRowsPerPass) {
+                uint32_t bt = uint32_t(std::min(kRowsPerPass, T - o));
+                [enc setComputePipelineState:p_mv_bf16_rows[rows_variant(int(bt))]];
+                [enc setBuffer:x offset:uint64_t(o) * hid * sizeof(float) atIndex:0];
+                [enc setBuffer:resident_buf offset:lw.moe.gate_bf16.offset atIndex:1];
+                [enc setBuffer:y offset:uint64_t(o) * ne * sizeof(float) atIndex:2];
+                [enc setBytes:&ne length:4 atIndex:3];
+                [enc setBytes:&hid length:4 atIndex:4];
+                [enc setBytes:&bt length:4 atIndex:5];
+                [enc dispatchThreadgroups:MTLSizeMake((ne + 7u) / 8u, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            }
+            if (lw.moe.has_gate_bias) encode_add_bias_bf16(enc, y, 0, lw.moe.gate_bias, uint32_t(cfg.num_experts), T);
         } else {
             uint32_t ne = uint32_t(cfg.num_experts), hid = uint32_t(cfg.hidden_size), bt = uint32_t(T);
             if (T > 4) {
@@ -2402,9 +2465,9 @@ struct Engine::Impl {
         }
     }
 
-    void load_embed_vec(int32_t token_id, float* out_vec) {
-        if (embed_row_scratch.size() < embed_row_bytes) embed_row_scratch.resize(size_t(embed_row_bytes));
-        uint8_t* row = embed_row_scratch.data();
+    void load_embed_vec(int32_t token_id, float* out_vec, uint8_t* scratch = nullptr) {  // scratch: thread-safe use
+        if (!scratch && embed_row_scratch.size() < embed_row_bytes) embed_row_scratch.resize(size_t(embed_row_bytes));
+        uint8_t* row = scratch ? scratch : embed_row_scratch.data();
         uint64_t r = uint64_t(token_id < 0 ? 0 : token_id) % embed_num_rows;
         pread_all(embed_fd, row, size_t(embed_row_bytes), off_t(r * embed_row_bytes));
         const int hid = cfg.hidden_size;
@@ -4416,6 +4479,588 @@ struct Engine::Impl {
         }
     }
 
+    // ======================= D30: multi-slot serving =======================
+    // A slot is one independent sequence: its own position, PLE history, PLE conv state, GDN conv + recurrent
+    // states and KV cache (one bank, it never runs speculative rollback). Weights, expert cache, scratch and
+    // command queue stay shared. Prefill binds a slot into the engine's single-sequence state (pointer swaps,
+    // no copies) and reuses the wide prefill path unchanged; decode runs B slots in one batched forward.
+    struct SeqSlot {
+        bool live = false;
+        int pos = 0;
+        std::vector<int64_t> ple_hist;
+        std::vector<int32_t> tok_history;
+        id<MTLBuffer> ple_conv = nil;
+        std::vector<id<MTLBuffer>> gdn_conv, gdn_state, kc, vc, ks, vs;
+        uint64_t logit_hash = 1469598103934665603ull;  // diagnostic (UNDERTOW_ROWS_HASH): FNV-1a over every logits row
+    };
+    std::vector<SeqSlot> seq_slots;
+    size_t slot_state_bytes = 0;
+
+    void bind_slot(SeqSlot& s) {  // symmetric: calling it twice restores the engine's own state
+        std::swap(ple_conv_state[cur_bank], s.ple_conv);
+        std::swap(gdn_conv_states[cur_bank], s.gdn_conv);
+        std::swap(gdn_states[cur_bank], s.gdn_state);
+        std::swap(k_caches, s.kc);
+        std::swap(v_caches, s.vc);
+        std::swap(k_scales, s.ks);
+        std::swap(v_scales, s.vs);
+        std::swap(pos, s.pos);
+        std::swap(ple_hist, s.ple_hist);
+        std::swap(tok_history, s.tok_history);
+    }
+
+    void reset_slot(SeqSlot& s) {
+        s.pos = 0;
+        s.logit_hash = 1469598103934665603ull;
+        s.ple_hist = {int64_t(eos_id), int64_t(eos_id)};
+        s.tok_history.clear();
+        auto z = [](id<MTLBuffer> b) { if (b) std::memset([b contents], 0, [b length]); };
+        z(s.ple_conv);
+        for (auto b : s.gdn_conv) z(b);
+        for (auto b : s.gdn_state) z(b);
+        for (auto b : s.kc) z(b);
+        for (auto b : s.vc) z(b);
+        for (auto b : s.ks) z(b);
+        for (auto b : s.vs) z(b);
+    }
+
+    // Layer part A for B rows that belong to B different slots (one row each). Stateless work (norms, HC,
+    // projections, router) runs once over all rows; each stateful kernel (PLE conv, GDN conv + recurrence, RoPE
+    // at the row's own position, KV write, attention over the slot's own cache) is the exact T=1 kernel bound to
+    // that row's slices and that slot's buffers.
+    void encode_layer_partA_rows(id<MTLComputeCommandEncoder> enc, const LayerWeights& lw, int gdn_i, int attn_i,
+                                 const int* sids, int B) {
+        const int T = B;
+        const uint64_t f4 = sizeof(float);
+        if (lw.has_ple) {
+            encode_qmv(enc, ple.key_proj, b_ple_emb, b_ple_k, T);
+            encode_qmv(enc, ple.value_proj, b_ple_emb, b_ple_v, T);
+            encode_norm_grouped(enc, b_ple_k, ple.norm_key, b_ple_k, uint32_t(T * cfg.hc_streams), uint32_t(cfg.hidden_size), 1u, uint32_t(cfg.hc_streams));
+            encode_norm_grouped(enc, b_hyper, ple.norm_query, b_ple_q, uint32_t(T * cfg.hc_streams), uint32_t(cfg.hidden_size), 1u, uint32_t(cfg.hc_streams));
+            uint32_t hid = uint32_t(cfg.hidden_size);
+            [enc setComputePipelineState:p_ple_gate];
+            [enc setBuffer:b_ple_k offset:0 atIndex:0];
+            [enc setBuffer:b_ple_q offset:0 atIndex:1];
+            [enc setBuffer:b_ple_v offset:0 atIndex:2];
+            [enc setBuffer:b_ple_gv offset:0 atIndex:3];
+            [enc setBytes:&hid length:4 atIndex:4];
+            [enc dispatchThreadgroups:MTLSizeMake(uint32_t(cfg.hc_streams), uint32_t(T), 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            encode_norm_grouped(enc, b_ple_gv, ple.norm_conv, b_ple_gn, uint32_t(T * cfg.hc_streams), uint32_t(cfg.hidden_size), 1u, uint32_t(cfg.hc_streams));
+            uint32_t wid = uint32_t(cfg.hc_width);
+            const uint64_t row = uint64_t(wid) * f4;
+            [enc setComputePipelineState:p_ple_conv];
+            [enc setBuffer:resident_buf offset:ple.conv_w.offset atIndex:4];
+            [enc setBytes:&wid length:4 atIndex:5];
+            for (int r = 0; r < B; ++r) {
+                [enc setBuffer:b_hyper offset:row * r atIndex:0];
+                [enc setBuffer:b_ple_gv offset:row * r atIndex:1];
+                [enc setBuffer:b_ple_gn offset:row * r atIndex:2];
+                [enc setBuffer:seq_slots[sids[r]].ple_conv offset:0 atIndex:3];
+                [enc dispatchThreads:MTLSizeMake(wid, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            }
+        }
+
+        encode_pre_attn(enc, lw, b_hyper, b_mixed, b_inj, T);
+
+        if (lw.is_linear) {
+            encode_qmv(enc, lw.gdn.qkv, b_mixed, b_qkv, T);
+            encode_qmv(enc, lw.gdn.z,   b_mixed, b_z, T);
+            encode_qmv(enc, lw.gdn.b,   b_mixed, b_b, T);
+            encode_qmv(enc, lw.gdn.a,   b_mixed, b_a, T);
+            uint32_t C = uint32_t(cfg.gdn_c);
+            const uint64_t rc = uint64_t(C) * f4, rh = uint64_t(cfg.gdn_hv) * f4, rv = uint64_t(cfg.gdn_v) * f4;
+            for (int r = 0; r < B; ++r) {
+                SeqSlot& s = seq_slots[sids[r]];
+                [enc setComputePipelineState:p_gdn_conv];
+                [enc setBuffer:b_qkv offset:rc * r atIndex:0];
+                [enc setBuffer:s.gdn_conv[gdn_i] offset:0 atIndex:1];
+                [enc setBuffer:resident_buf offset:lw.gdn.conv_w.offset atIndex:2];
+                [enc setBuffer:b_conv_out offset:rc * r atIndex:3];
+                [enc setBytes:&C length:4 atIndex:4];
+                [enc dispatchThreads:MTLSizeMake(C, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+                [enc setComputePipelineState:p_gdn_step];
+                [enc setBuffer:b_conv_out offset:rc * r atIndex:0];
+                [enc setBuffer:b_a offset:rh * r atIndex:1];
+                [enc setBuffer:b_b offset:rh * r atIndex:2];
+                [enc setBuffer:resident_buf offset:lw.gdn.A_log.offset atIndex:3];
+                [enc setBuffer:resident_buf offset:lw.gdn.dt_bias.offset atIndex:4];
+                [enc setBuffer:s.gdn_state[gdn_i] offset:0 atIndex:5];
+                [enc setBuffer:b_gdn_y offset:rv * r atIndex:6];
+                [enc dispatchThreadgroups:MTLSizeMake(1, uint32_t(cfg.gdn_vd), uint32_t(cfg.gdn_hv)) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+            }
+            float eps = cfg.rms_eps;
+            [enc setComputePipelineState:p_gdn_norm];
+            [enc setBuffer:b_gdn_y offset:0 atIndex:0];
+            [enc setBuffer:b_z offset:0 atIndex:1];
+            [enc setBuffer:resident_buf offset:lw.gdn.norm_w.offset atIndex:2];
+            [enc setBytes:&eps length:4 atIndex:3];
+            [enc dispatchThreadgroups:MTLSizeMake(uint32_t(cfg.gdn_hv), uint32_t(T), 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+            encode_qmv(enc, lw.gdn.out, b_gdn_y, b_branch, T);
+        } else {
+            encode_qmv(enc, lw.attn.q, b_mixed, b_q_proj, T);
+            encode_qmv(enc, lw.attn.k, b_mixed, b_k, T);
+            encode_qmv(enc, lw.attn.v, b_mixed, b_v, T);
+            const uint32_t hd = uint32_t(cfg.attn_head_dim), qh = uint32_t(cfg.attn_q_heads), kvh = uint32_t(cfg.attn_kv_heads);
+            const uint64_t rq = uint64_t(qh) * hd * f4, rk = uint64_t(kvh) * hd * f4;
+            const uint64_t rqp = rq * (cfg.attn_has_gate ? 2u : 1u);
+            id<MTLBuffer> gate_buf = cfg.attn_has_gate ? b_gate : b_q;
+            for (int r = 0; r < B; ++r) {
+                SeqSlot& s = seq_slots[sids[r]];
+                AttnPrepParams ap = make_attn_params(s.pos, lw.attn);
+                [enc setComputePipelineState:p_attn_q];
+                [enc setBuffer:b_q_proj offset:rqp * r atIndex:0];
+                [enc setBuffer:resident_buf offset:(lw.attn.has_q_norm ? lw.attn.q_norm.offset : 0) atIndex:1];
+                [enc setBuffer:b_q offset:rq * r atIndex:2];
+                [enc setBuffer:gate_buf offset:rq * r atIndex:3];
+                [enc setBytes:&ap length:sizeof(ap) atIndex:4];
+                [enc dispatchThreadgroups:MTLSizeMake(qh, 1, 1) threadsPerThreadgroup:MTLSizeMake(hd, 1, 1)];
+                if (kv_q8) {
+                    [enc setComputePipelineState:p_attn_kv_q8];
+                    [enc setBuffer:b_k offset:rk * r atIndex:0];
+                    [enc setBuffer:b_v offset:rk * r atIndex:1];
+                    [enc setBuffer:resident_buf offset:(lw.attn.has_k_norm ? lw.attn.k_norm.offset : 0) atIndex:2];
+                    [enc setBuffer:s.kc[attn_i] offset:0 atIndex:3];
+                    [enc setBuffer:s.vc[attn_i] offset:0 atIndex:4];
+                    [enc setBuffer:s.ks[attn_i] offset:0 atIndex:5];
+                    [enc setBuffer:s.vs[attn_i] offset:0 atIndex:6];
+                    [enc setBytes:&ap length:sizeof(ap) atIndex:7];
+                    [enc dispatchThreadgroups:MTLSizeMake(kvh, 1, 1) threadsPerThreadgroup:MTLSizeMake(hd, 1, 1)];
+                    [enc setComputePipelineState:p_attn_sdpa_split_q8];
+                    [enc setBuffer:b_q offset:rq * r atIndex:0];
+                    [enc setBuffer:gate_buf offset:rq * r atIndex:1];
+                    [enc setBuffer:s.kc[attn_i] offset:0 atIndex:2];
+                    [enc setBuffer:s.vc[attn_i] offset:0 atIndex:3];
+                    [enc setBuffer:s.ks[attn_i] offset:0 atIndex:4];
+                    [enc setBuffer:s.vs[attn_i] offset:0 atIndex:5];
+                    [enc setBuffer:b_attn_out offset:rq * r atIndex:6];
+                    [enc setBytes:&ap length:sizeof(ap) atIndex:7];
+                    [enc dispatchThreadgroups:MTLSizeMake(qh, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                } else {
+                    [enc setComputePipelineState:p_attn_kv];
+                    [enc setBuffer:b_k offset:rk * r atIndex:0];
+                    [enc setBuffer:b_v offset:rk * r atIndex:1];
+                    [enc setBuffer:resident_buf offset:(lw.attn.has_k_norm ? lw.attn.k_norm.offset : 0) atIndex:2];
+                    [enc setBuffer:s.kc[attn_i] offset:0 atIndex:3];
+                    [enc setBuffer:s.vc[attn_i] offset:0 atIndex:4];
+                    [enc setBytes:&ap length:sizeof(ap) atIndex:5];
+                    [enc dispatchThreadgroups:MTLSizeMake(kvh, 1, 1) threadsPerThreadgroup:MTLSizeMake(hd, 1, 1)];
+                    [enc setComputePipelineState:(use_split_sdpa ? p_attn_sdpa_split : p_attn_sdpa)];
+                    [enc setBuffer:b_q offset:rq * r atIndex:0];
+                    [enc setBuffer:gate_buf offset:rq * r atIndex:1];
+                    [enc setBuffer:s.kc[attn_i] offset:0 atIndex:2];
+                    [enc setBuffer:s.vc[attn_i] offset:0 atIndex:3];
+                    [enc setBuffer:b_attn_out offset:rq * r atIndex:4];
+                    [enc setBytes:&ap length:sizeof(ap) atIndex:5];
+                    [enc dispatchThreadgroups:MTLSizeMake(qh, 1, 1)
+                        threadsPerThreadgroup:MTLSizeMake(use_split_sdpa ? 256u : hd, 1, 1)];
+                }
+            }
+            encode_qmv(enc, lw.attn.o, b_attn_out, b_branch, T);
+        }
+
+        encode_hc_write(enc, b_hyper, b_branch, b_inj, T);
+        encode_pre_mlp(enc, lw, b_hyper, b_mixed, b_inj, T);
+        encode_router(enc, lw, b_mixed, b_router, T);
+    }
+
+    void encode_gpu_rows_route(id<MTLComputeCommandEncoder> enc, int l, int B) {
+        GpuRouteDesc d{};
+        d.layer = uint32_t(l);
+        d.T = uint32_t(B);
+        d.num_experts = uint32_t(cfg.num_experts);
+        d.top_k = uint32_t(cfg.top_k);
+        d.router_flags = (cfg.router_norm_topk ? 1u : 0u) | (cfg.router_sigmoid ? 2u : 0u) | (cfg.router_top_k_first ? 4u : 0u);
+        d.expert_stride = kSlotAlign;
+        d.hidden_dim = uint32_t(cfg.hidden_size);
+        d.moe_inter = uint32_t(cfg.moe_inter);
+        d.group_size = uint32_t(cfg.expert_group_size);
+        d.moe_flags = moe_flags();
+        d.total_slots_mod = uint32_t(experts_total_slots);
+        d.gw_off = uint32_t(ef[0].offset); d.gs_off = uint32_t(ef[1].offset); d.gb_off = uint32_t(ef[2].offset);
+        d.uw_off = uint32_t(ef[3].offset); d.us_off = uint32_t(ef[4].offset); d.ub_off = uint32_t(ef[5].offset);
+        d.dw_off = uint32_t(ef[6].offset); d.ds_off = uint32_t(ef[7].offset); d.db_off = uint32_t(ef[8].offset);
+        d.c_gw_off = uint32_t(cf[0].offset); d.c_gs_off = uint32_t(cf[1].offset); d.c_gb_off = uint32_t(cf[2].offset);
+        d.c_uw_off = uint32_t(cf[3].offset); d.c_us_off = uint32_t(cf[4].offset); d.c_ub_off = uint32_t(cf[5].offset);
+        d.c_dw_off = uint32_t(cf[6].offset); d.c_ds_off = uint32_t(cf[7].offset); d.c_db_off = uint32_t(cf[8].offset);
+        [enc setComputePipelineState:p_gpu_rows_route];
+        [enc setBuffer:b_router offset:0 atIndex:0];
+        [enc setBuffer:b_gpu_key_to_slot offset:0 atIndex:1];
+        [enc setBuffer:b_gpu_slot_off_4k offset:0 atIndex:2];
+        [enc setBuffer:b_gpu_exp_fmt offset:0 atIndex:3];
+        [enc setBuffer:b_pf_meta offset:0 atIndex:4];
+        [enc setBuffer:b_rows_ind offset:size_t(l) * 32 atIndex:5];
+        [enc setBuffer:b_rows_route_exp offset:0 atIndex:6];
+        [enc setBuffer:b_rows_route_w offset:0 atIndex:7];
+        [enc setBytes:&d length:sizeof(d) atIndex:8];
+        [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+    }
+
+    // Expert-grouped MoE over the GPU-built meta: grids come from gpu_rows_route through b_rows_ind.
+    void encode_rows_moe_indirect(id<MTLComputeCommandEncoder> enc, int l, int B) {
+        const uint32_t u0 = 0, u1 = uint32_t(kMaxExperts), total_pairs = uint32_t(B * cfg.top_k);
+        [enc setComputePipelineState:p_moe_gu_pf];
+        [enc setBuffer:b_mixed offset:0 atIndex:0];
+        [enc setBuffer:b_exp_pool offset:0 atIndex:1];
+        [enc setBuffer:b_pf_h offset:0 atIndex:2];
+        [enc setBuffer:b_pf_meta offset:0 atIndex:3];
+        [enc setBuffer:(has_expert_index ? b_mixed_had : b_mixed) offset:0 atIndex:4];
+        [enc setBytes:&u0 length:4 atIndex:5];
+        [enc setBytes:&u1 length:4 atIndex:6];
+        [enc dispatchThreadgroupsWithIndirectBuffer:b_rows_ind indirectBufferOffset:size_t(l) * 32
+                              threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        if (has_expert_index) {
+            [enc setComputePipelineState:p_had128_h_pf];
+            [enc setBuffer:b_pf_h offset:0 atIndex:0];
+            [enc setBuffer:b_pf_meta offset:0 atIndex:1];
+            [enc setBytes:&u0 length:4 atIndex:2];
+            [enc setBytes:&u1 length:4 atIndex:3];
+            [enc dispatchThreadgroups:MTLSizeMake(uint32_t(cfg.moe_inter / 128), total_pairs, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        }
+        [enc setComputePipelineState:p_moe_down_pf];
+        [enc setBuffer:b_pf_h offset:0 atIndex:0];
+        [enc setBuffer:b_exp_pool offset:0 atIndex:1];
+        [enc setBuffer:b_pf_y offset:0 atIndex:2];
+        [enc setBuffer:b_pf_meta offset:0 atIndex:3];
+        [enc setBytes:&u0 length:4 atIndex:4];
+        [enc setBytes:&u1 length:4 atIndex:5];
+        [enc dispatchThreadgroupsWithIndirectBuffer:b_rows_ind indirectBufferOffset:size_t(l) * 32 + 12
+                              threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        [enc setComputePipelineState:p_moe_reduce_pf];
+        [enc setBuffer:b_pf_y offset:0 atIndex:0];
+        [enc setBuffer:(b_sh_y ? b_sh_y : b_branch) offset:0 atIndex:1];
+        [enc setBuffer:(b_sh_gate ? b_sh_gate : b_argmax_probs) offset:0 atIndex:2];
+        [enc setBuffer:b_branch offset:0 atIndex:3];
+        [enc setBuffer:b_pf_meta offset:0 atIndex:4];
+        [enc dispatchThreads:MTLSizeMake(uint32_t(cfg.hidden_size), uint32_t(B), 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    }
+
+    // Embedding + PLE rows are uncached preads (F_NOCACHE): issued for all rows in parallel, since one row
+    // after another cost 14.5 ms per step at B=8 (17 reads per row).
+    void load_rows_inputs(const int* sids, const int32_t* toks, int B, double& t_embed, double& t_ple) {
+        double te0 = now_ms();
+        float* hyper = static_cast<float*>([b_hyper contents]);
+        float* ple_out = cfg.has_ple ? static_cast<float*>([b_ple_emb contents]) : nullptr;
+        const size_t erb = size_t(embed_row_bytes);
+        dispatch_apply(size_t(B), dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^(size_t b) {
+            std::vector<uint8_t> scratch(erb);
+            float* h = hyper + b * size_t(cfg.hc_width);
+            load_embed_vec(toks[b], h, scratch.data());
+            for (int c = 1; c < cfg.hc_streams; ++c)
+                std::memcpy(h + size_t(c) * size_t(cfg.hidden_size), h, size_t(cfg.hidden_size) * sizeof(float));
+            if (ple_out) {
+                const SeqSlot& s = seq_slots[sids[b]];
+                load_ple_one(s.ple_hist[0], s.ple_hist[1], toks[b], ple_out + b * size_t(cfg.hidden_size));
+            }
+        });
+        t_embed = now_ms() - te0;
+        t_ple = 0;
+    }
+
+    void finish_rows(const int* sids, const int32_t* toks, int B, int32_t* out_argmax) {
+        const int32_t* ids_gpu = static_cast<const int32_t*>([b_argmax_ids contents]);
+        static const bool want_hash = getenv("UNDERTOW_ROWS_HASH") != nullptr;
+        if (want_hash) {
+            const uint8_t* lg = static_cast<const uint8_t*>([b_logits contents]);
+            const size_t rb = size_t(cfg.vocab_size) * sizeof(float);
+            for (int b = 0; b < B; ++b) {
+                uint64_t h = seq_slots[sids[b]].logit_hash;
+                for (size_t i = 0; i < rb; ++i) { h ^= lg[size_t(b) * rb + i]; h *= 1099511628211ull; }
+                seq_slots[sids[b]].logit_hash = h;
+            }
+        }
+        for (int b = 0; b < B; ++b) {
+            if (out_argmax) out_argmax[b] = ids_gpu[b];
+            SeqSlot& s = seq_slots[sids[b]];
+            s.pos += 1;
+            s.ple_hist[0] = s.ple_hist[1];
+            s.ple_hist[1] = int64_t(toks[b]);
+            s.tok_history.push_back(toks[b]);
+        }
+    }
+
+    // All experts resident: the whole batched step (40 layers, routing included) is one command buffer.
+    void forward_rows_allhit(const int* sids, const int32_t* toks, int B, StepTiming* timing, int32_t* out_argmax) {
+        @autoreleasepool {
+            double t_start = now_ms(), t_embed = 0, t_ple = 0;
+            rows_mode = true;
+            begin_forward(B);
+            load_rows_inputs(sids, toks, B, t_embed, t_ple);
+            id<MTLCommandBuffer> cb = [queue commandBuffer];
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            for (int l = 0; l < cfg.num_layers; ++l) {
+                encode_layer_partA_rows(enc, layers[l], gdn_idx[l], attn_idx[l], sids, B);
+                encode_gpu_rows_route(enc, l, B);
+                encode_shared_expert(enc, layers[l], B);
+                if (has_expert_index) {
+                    [enc setComputePipelineState:p_had128];
+                    [enc setBuffer:b_mixed offset:0 atIndex:0];
+                    [enc setBuffer:b_mixed_had offset:0 atIndex:1];
+                    [enc dispatchThreadgroups:MTLSizeMake(uint32_t(B * (cfg.hidden_size / 128)), 1, 1)
+                        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                }
+                encode_rows_moe_indirect(enc, l, B);
+                encode_hc_write(enc, b_hyper, b_branch, b_inj, B);
+            }
+            encode_lm_argmax(enc, B);
+            [enc endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+            rows_mode = false;
+            const double gpu_busy = (cb.GPUEndTime - cb.GPUStartTime) * 1e3;
+            finish_rows(sids, toks, B, out_argmax);
+            if (timing) {
+                double wall = now_ms() - t_start;
+                const int lookups = cfg.num_layers * cfg.top_k * B;
+                timing->total_ms += wall;
+                timing->embed_ms += t_embed;
+                timing->ple_ms += t_ple;
+                timing->gpu_busy_ms += gpu_busy;
+                timing->syncs += 1;
+                timing->gpu_ms += std::max(0.0, wall - t_embed - t_ple);
+                timing->cache_hits += lookups;
+                timing->cache_total += lookups;
+            }
+        }
+    }
+
+    // One decode token for each of B slots (B <= kMaxRows). Expert-grouped MoE: an expert routed by several
+    // rows is read (RAM or NVMe) once for all of them; misses are issued in ascending file offset.
+    static constexpr int kMaxRows = 16;
+    void forward_rows(const int* sids, const int32_t* toks, int B, StepTiming* timing, int32_t* out_argmax) {
+        if (rows_allhit && gpu_route_enabled && p_gpu_rows_route &&
+            resident_backbone_count == cfg.num_layers * cfg.num_experts) {
+            forward_rows_allhit(sids, toks, B, timing, out_argmax);
+            return;
+        }
+        @autoreleasepool {
+            const int T = B;
+            double t_start = now_ms();
+            double t_embed = 0, t_ple = 0, t_io = 0, gpu_busy = 0, sw_route = 0;
+            int total_hits = 0, total_lookups = 0, total_uniq = 0;
+            rows_mode = true;
+            begin_forward(T);
+            load_rows_inputs(sids, toks, T, t_embed, t_ple);
+
+            // Routing runs on the GPU in both batched paths (same kernel, bitwise the same experts and weights),
+            // so a slot's tokens do not depend on whether its experts were resident or streamed.
+            const bool gpu_rt = p_gpu_rows_route && b_gpu_key_to_slot && b_rows_ind;
+            {
+                id<MTLCommandBuffer> cb0 = [queue commandBuffer];
+                id<MTLComputeCommandEncoder> enc0 = [cb0 computeCommandEncoder];
+                encode_layer_partA_rows(enc0, layers[0], gdn_idx[0], attn_idx[0], sids, T);
+                if (gpu_rt) encode_gpu_rows_route(enc0, 0, T);
+                [enc0 endEncoding];
+                [cb0 commit];
+                [cb0 waitUntilCompleted];
+                gpu_busy += (cb0.GPUEndTime - cb0.GPUStartTime) * 1e3;
+            }
+
+            std::vector<uint8_t> busy_flag(size_t(std::max(1, total_cache_slots)), 0);
+            const uint32_t total_pairs = uint32_t(T * cfg.top_k);
+            id<MTLBuffer> sh_y_buf = b_sh_y ? b_sh_y : b_branch;
+            id<MTLBuffer> sh_g_buf = b_sh_gate ? b_sh_gate : b_argmax_probs;
+
+            for (int l = 0; l < cfg.num_layers; ++l) {
+                @autoreleasepool {
+                    double sr0 = now_ms();
+                    const float* rlog = static_cast<const float*>([b_router contents]);
+                    int tok_exp[kMaxRows * kMaxTopK];
+                    float tok_w[kMaxRows * kMaxTopK];
+                    if (gpu_rt) {
+                        std::memcpy(tok_exp, [b_rows_route_exp contents], size_t(T * cfg.top_k) * sizeof(int));
+                        std::memcpy(tok_w, [b_rows_route_w contents], size_t(T * cfg.top_k) * sizeof(float));
+                    } else {
+                        for (int b = 0; b < T; ++b) {
+                            router_top_k(rlog + b * cfg.num_experts, cfg.num_experts, cfg.top_k,
+                                         cfg.router_norm_topk, cfg.router_sigmoid, cfg.router_top_k_first,
+                                         tok_exp + b * cfg.top_k, tok_w + b * cfg.top_k);
+                        }
+                    }
+                    int exp_to_raw[kMaxExperts];
+                    std::memset(exp_to_raw, -1, sizeof(exp_to_raw));
+                    int raw_exp[kMaxExperts];
+                    int raw_cnt[kMaxExperts] = {};
+                    int n_raw = 0;
+                    for (int i = 0; i < T * cfg.top_k; ++i) {
+                        int e = tok_exp[i];
+                        int r = exp_to_raw[e];
+                        if (r < 0) { r = n_raw++; exp_to_raw[e] = r; raw_exp[r] = e; }
+                        raw_cnt[r]++;
+                    }
+                    int hit_raw[kMaxExperts], miss_raw[kMaxExperts];
+                    int n_hits = 0, n_misses = 0;
+                    for (int r = 0; r < n_raw; ++r) {
+                        int key = l * cfg.num_experts + raw_exp[r];
+                        if (key_freq[key] < 65000) key_freq[key] += 1;
+                        session_freq[key] += 1;
+                        key_last_tok[key] = total_steps_seen;
+                        step_ws++;
+                        if (dual_arena) {
+                            uint64_t fs = uint64_t(key) % experts_total_slots;
+                            if (expert_fmt(fs) == 0u) step_ws_hot++; else step_ws_cold++;
+                        }
+                        if (key_to_slot[key] >= 0) hit_raw[n_hits++] = r;
+                        else miss_raw[n_misses++] = r;
+                    }
+                    int raw_to_u[kMaxExperts], uniq_exp[kMaxExperts], uniq_cnt[kMaxExperts];
+                    int u_idx = 0;
+                    for (int i = 0; i < n_hits; ++i) { int r = hit_raw[i]; raw_to_u[r] = u_idx; uniq_exp[u_idx] = raw_exp[r]; uniq_cnt[u_idx] = raw_cnt[r]; u_idx++; }
+                    for (int i = 0; i < n_misses; ++i) { int r = miss_raw[i]; raw_to_u[r] = u_idx; uniq_exp[u_idx] = raw_exp[r]; uniq_cnt[u_idx] = raw_cnt[r]; u_idx++; }
+                    const int num_unique = u_idx;
+
+                    MoePrefillMeta* meta = static_cast<MoePrefillMeta*>([b_pf_meta contents]);
+                    meta->T = uint32_t(T);
+                    meta->num_unique = uint32_t(num_unique);
+                    meta->expert_stride = kSlotAlign;
+                    meta->hidden_dim = uint32_t(cfg.hidden_size);
+                    meta->moe_inter = uint32_t(cfg.moe_inter);
+                    meta->top_k = uint32_t(cfg.top_k);
+                    meta->group_size = uint32_t(cfg.expert_group_size);
+                    meta->flags = moe_flags();
+                    meta->gw_off = uint32_t(ef[0].offset); meta->gs_off = uint32_t(ef[1].offset); meta->gb_off = uint32_t(ef[2].offset);
+                    meta->uw_off = uint32_t(ef[3].offset); meta->us_off = uint32_t(ef[4].offset); meta->ub_off = uint32_t(ef[5].offset);
+                    meta->dw_off = uint32_t(ef[6].offset); meta->ds_off = uint32_t(ef[7].offset); meta->db_off = uint32_t(ef[8].offset);
+                    meta->c_gw_off = uint32_t(cf[0].offset); meta->c_gs_off = uint32_t(cf[1].offset); meta->c_gb_off = uint32_t(cf[2].offset);
+                    meta->c_uw_off = uint32_t(cf[3].offset); meta->c_us_off = uint32_t(cf[4].offset); meta->c_ub_off = uint32_t(cf[5].offset);
+                    meta->c_dw_off = uint32_t(cf[6].offset); meta->c_ds_off = uint32_t(cf[7].offset); meta->c_db_off = uint32_t(cf[8].offset);
+                    uint32_t off_cur = 0;
+                    uint32_t fill_cur[kMaxExperts];
+                    for (int u = 0; u < num_unique; ++u) {
+                        meta->pair_off[u] = off_cur;
+                        meta->pair_cnt[u] = uint32_t(uniq_cnt[u]);
+                        fill_cur[u] = off_cur;
+                        off_cur += uint32_t(uniq_cnt[u]);
+                        uint64_t fs = (uint64_t(l) * expert_num + uint64_t(uniq_exp[u])) % experts_total_slots;
+                        meta->uniq_fmt[u] = expert_fmt(fs);
+                    }
+                    for (int b = 0; b < T; ++b) {
+                        for (int k = 0; k < cfg.top_k; ++k) {
+                            int i = b * cfg.top_k + k;
+                            int u = raw_to_u[exp_to_raw[tok_exp[i]]];
+                            uint32_t p = fill_cur[u]++;
+                            meta->pair_tok[p] = uint32_t(b);
+                            meta->pair_uniq[p] = uint32_t(u);
+                            meta->pair_w[p] = tok_w[i];
+                            meta->tok_pair_idx[i] = p;
+                        }
+                    }
+                    if (total_cache_slots > 0) std::fill(busy_flag.begin(), busy_flag.end(), 0);
+                    for (int u = 0; u < n_hits; ++u) {
+                        int key = l * cfg.num_experts + uniq_exp[u];
+                        int s = key_to_slot[key];
+                        slot_stamp[s] = ++access_clock;
+                        meta->uniq_slots[u] = slot_off_4k[s];
+                        busy_flag[s] = 1;
+                    }
+                    const bool pf_force_lfu = (num_unique * cfg.num_layers > active_slots);
+                    int miss_dst[kMaxExperts];
+                    int miss_assigned[kMaxExperts];
+                    int st_cur = 0;
+                    for (int u = n_hits; u < num_unique; ++u) {
+                        int key = l * cfg.num_experts + uniq_exp[u];
+                        int s = (total_cache_slots > 0) ? admit_to_cache_fast(key, busy_flag.data(), pf_force_lfu) : -1;
+                        if (s >= 0) {
+                            busy_flag[s] = 1;
+                            miss_assigned[u] = s;
+                            miss_dst[u] = s;
+                        } else {
+                            miss_assigned[u] = -1;
+                            miss_dst[u] = total_cache_slots + (st_cur++ % kStagingSlots);
+                        }
+                        meta->uniq_slots[u] = slot_off_4k[miss_dst[u]];
+                    }
+                    sw_route += now_ms() - sr0;
+                    total_hits += n_hits; total_lookups += num_unique; total_uniq += num_unique;
+
+                    uint64_t wait_ev = 0;
+                    id<MTLIOCommandBuffer> iocb = nil;
+                    double tio0 = now_ms();
+                    if (n_misses > 0) {
+                        int order[kMaxExperts];
+                        uint64_t src[kMaxExperts];
+                        int n_ord = 0;
+                        for (int u = n_hits; u < num_unique; ++u) {
+                            uint64_t fs = (uint64_t(l) * expert_num + uint64_t(uniq_exp[u])) % experts_total_slots;
+                            src[u] = (has_expert_index && fs < expert_index.size()) ? expert_index[fs].offset : fs * expert_bytes;
+                            order[n_ord++] = u;
+                        }
+                        if (lba_sort) std::sort(order, order + n_ord, [&](int a, int b) { return src[a] < src[b]; });
+                        iocb = [io_queue commandBuffer];
+                        for (int i = 0; i < n_ord; ++i) {
+                            int u = order[i];
+                            uint64_t fs = (uint64_t(l) * expert_num + uint64_t(uniq_exp[u])) % experts_total_slots;
+                            load_expert_io(iocb, uint32_t(miss_dst[u]), fs);
+                        }
+                        wait_ev = ++io_event_val;
+                        [iocb signalEvent:io_event value:wait_ev];
+                        [iocb commit];
+                    }
+
+                    id<MTLCommandBuffer> cb = [queue commandBuffer];
+                    id<MTLComputeCommandEncoder> enc1 = [cb computeCommandEncoder];
+                    encode_shared_expert(enc1, layers[l], T);
+                    if (has_expert_index) {
+                        [enc1 setComputePipelineState:p_had128];
+                        [enc1 setBuffer:b_mixed offset:0 atIndex:0];
+                        [enc1 setBuffer:b_mixed_had offset:0 atIndex:1];
+                        [enc1 dispatchThreadgroups:MTLSizeMake(uint32_t(T * (cfg.hidden_size / 128)), 1, 1)
+                            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    }
+                    if (n_hits > 0) encode_pf_moe_wave(enc1, 0, uint32_t(n_hits), total_pairs);
+                    [enc1 endEncoding];
+                    if (wait_ev > 0) [cb encodeWaitForEvent:io_event value:wait_ev];
+                    id<MTLComputeCommandEncoder> enc2 = [cb computeCommandEncoder];
+                    if (n_misses > 0) encode_pf_moe_wave(enc2, uint32_t(n_hits), uint32_t(num_unique), total_pairs);
+                    [enc2 setComputePipelineState:p_moe_reduce_pf];
+                    [enc2 setBuffer:b_pf_y offset:0 atIndex:0];
+                    [enc2 setBuffer:sh_y_buf offset:0 atIndex:1];
+                    [enc2 setBuffer:sh_g_buf offset:0 atIndex:2];
+                    [enc2 setBuffer:b_branch offset:0 atIndex:3];
+                    [enc2 setBuffer:b_pf_meta offset:0 atIndex:4];
+                    [enc2 dispatchThreads:MTLSizeMake(uint32_t(cfg.hidden_size), uint32_t(T), 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    encode_hc_write(enc2, b_hyper, b_branch, b_inj, T);
+                    if (l + 1 < cfg.num_layers) {
+                        encode_layer_partA_rows(enc2, layers[l + 1], gdn_idx[l + 1], attn_idx[l + 1], sids, T);
+                        if (gpu_rt) encode_gpu_rows_route(enc2, l + 1, T);
+                    } else {
+                        encode_lm_argmax(enc2, T);
+                    }
+                    [enc2 endEncoding];
+                    [cb commit];
+                    if (iocb != nil) {
+                        [iocb waitUntilCompleted];
+                        t_io += now_ms() - tio0;
+                        for (int u = n_hits; u < num_unique; ++u) {
+                            if (miss_assigned[u] >= 0) {
+                                int mk = l * cfg.num_experts + uniq_exp[u];
+                                if (key_to_slot[mk] == int16_t(miss_assigned[u])) set_gpu_k2s(mk, int16_t(miss_assigned[u]));
+                            }
+                        }
+                    }
+                    [cb waitUntilCompleted];
+                    gpu_busy += (cb.GPUEndTime - cb.GPUStartTime) * 1e3;
+                }
+            }
+            rows_mode = false;
+            finish_rows(sids, toks, T, out_argmax);
+            if (timing) {
+                double wall = now_ms() - t_start;
+                timing->total_ms += wall;
+                timing->embed_ms += t_embed;
+                timing->ple_ms += t_ple;
+                timing->expert_io_ms += t_io;
+                timing->gpu_busy_ms += gpu_busy;
+                timing->route_ms += sw_route;
+                timing->syncs += cfg.num_layers + 1;
+                timing->gpu_ms += std::max(0.0, wall - t_embed - t_ple);
+                timing->cache_hits += total_hits;
+                timing->cache_total += total_lookups;
+                timing->unique_experts += total_uniq;
+            }
+        }
+    }
+
     // Core forward pass supporting T in {1..8}!
     // For T>=2: cur_bank is READ-ONLY (S_before_t0), alt_bank gets S_after_t_{T-1}, replay trace holds 0..T-2!
     void forward_40(const int32_t* toks, int T, bool compute_logits,
@@ -4740,6 +5385,8 @@ bool Engine::load(const std::string& bundle_dir,
             impl_->hits_event = [impl_->device newSharedEvent];
             impl_->ready_event = [impl_->device newSharedEvent];
             impl_->pipelined = getenv("UNDERTOW_SYNC") == nullptr;
+            impl_->lba_sort = getenv("UNDERTOW_NO_LBA_SORT") == nullptr;
+            impl_->rows_allhit = getenv("UNDERTOW_ROWS_NO_ALLHIT") == nullptr;
             if (const char* tf = getenv("UNDERTOW_TAP_DUMP")) {
                 if (const char* tl = getenv("UNDERTOW_TAP_LAYERS")) {
                     for (const char* q = tl; *q;) { char* e; long v = strtol(q, &e, 10); if (e == q) break; impl_->tap_layers.push_back(int(v)); q = (*e == ',') ? e + 1 : e; }
@@ -4842,6 +5489,25 @@ bool Engine::load(const std::string& bundle_dir,
             impl_->p_ple_conv_pf     = make_pipe("ple_conv_add_pf");
             impl_->p_gdn_conv_pf     = make_pipe("gdn_conv1d_step_pf");
             impl_->p_gdn_step_pf     = make_pipe("gdn_recurrent_step_pf");
+            impl_->p_gpu_rows_route  = make_pipe("gpu_rows_route");
+            for (int v = 0; v < 4; ++v) {
+                MTLFunctionConstantValues* fcv = [MTLFunctionConstantValues new];
+                uint32_t rows = 1u << v;
+                [fcv setConstantValue:&rows type:MTLDataTypeUInt atIndex:0];
+                auto make_rows = [&](const char* fn) -> id<MTLComputePipelineState> {
+                    NSError* ferr = nil;
+                    id<MTLFunction> f = [lib newFunctionWithName:@(fn) constantValues:fcv error:&ferr];
+                    if (!f) throw std::runtime_error(std::string("Missing Metal kernel: ") + fn);
+                    NSError* perr = nil;
+                    id<MTLComputePipelineState> pp = [impl_->device newComputePipelineStateWithFunction:f error:&perr];
+                    if (!pp) throw std::runtime_error(std::string("Pipeline error ") + fn + ": " + perr.localizedDescription.UTF8String);
+                    return pp;
+                };
+                impl_->p_qmv_q4_rows[v]  = make_rows("qmv_q4_rows");
+                impl_->p_qmv_q6_rows[v]  = make_rows("qmv_q6_rows");
+                impl_->p_qmv_q8_rows[v]  = make_rows("qmv_q8_rows");
+                impl_->p_mv_bf16_rows[v] = make_rows("mv_bf16_rows");
+            }
             impl_->p_moe_gu_pf       = make_pipe("moe_experts_gu_pf");
             impl_->p_had128_h_pf     = make_pipe("hadamard128_rotate_h_pf");
             impl_->p_moe_down_pf     = make_pipe("moe_experts_down_pf_grouped");
@@ -6368,6 +7034,126 @@ int Engine::warm_loaded_slots() const {
 
 double Engine::warm_load_ms() const {
     return impl_->warm_load_ms;
+}
+
+// ======================= D30: multi-slot serving =======================
+int Engine::slots_init(int n, std::string& error_out) {
+    auto& I = *impl_;
+    if (!I.device || I.layers.empty()) { error_out = "slots_init: engine not loaded"; return 0; }
+    n = std::max(0, n);
+    I.seq_slots.clear();
+    I.seq_slots.resize(size_t(n));
+    size_t bytes = 0;
+    auto mk = [&](id<MTLBuffer> like) -> id<MTLBuffer> {
+        if (!like) return nil;
+        id<MTLBuffer> b = I.make_shared([like length]);
+        bytes += [b length];
+        return b;
+    };
+    for (auto& s : I.seq_slots) {
+        s.ple_conv = mk(I.ple_conv_state[0]);
+        for (auto b : I.gdn_conv_states[0]) s.gdn_conv.push_back(mk(b));
+        for (auto b : I.gdn_states[0]) s.gdn_state.push_back(mk(b));
+        for (auto b : I.k_caches) s.kc.push_back(mk(b));
+        for (auto b : I.v_caches) s.vc.push_back(mk(b));
+        for (auto b : I.k_scales) s.ks.push_back(mk(b));
+        for (auto b : I.v_scales) s.vs.push_back(mk(b));
+        I.reset_slot(s);
+    }
+    I.slot_state_bytes = bytes;
+    if (!I.b_rows_ind) {
+        I.b_rows_ind = I.make_shared(size_t(I.cfg.total_layer_slots) * 32);
+        I.b_rows_route_exp = I.make_shared(size_t(Impl::kMaxRows) * kMaxTopK * sizeof(int32_t));
+        I.b_rows_route_w = I.make_shared(size_t(Impl::kMaxRows) * kMaxTopK * sizeof(float));
+    }
+    const size_t rows = size_t(Impl::kMaxRows);
+    if ([I.b_argmax_ids length] < rows * sizeof(int32_t)) {
+        I.b_logits = I.make_shared(rows * size_t(I.cfg.vocab_size) * sizeof(float));
+        I.b_argmax_ids = I.make_shared(rows * sizeof(int32_t));
+        I.b_argmax_probs = I.make_shared(rows * sizeof(float));
+    }
+    return n;
+}
+
+int Engine::num_slots() const { return int(impl_->seq_slots.size()); }
+uint64_t Engine::slot_logit_hash(int slot) const {
+    return (slot >= 0 && slot < int(impl_->seq_slots.size())) ? impl_->seq_slots[size_t(slot)].logit_hash : 0;
+}
+int Engine::max_batch_rows() const { return Impl::kMaxRows; }
+double Engine::slots_state_mib() const { return impl_->slot_state_bytes / 1048576.0; }
+
+int Engine::slot_pos(int slot) const {
+    if (slot < 0 || slot >= int(impl_->seq_slots.size())) return -1;
+    return impl_->seq_slots[size_t(slot)].pos;
+}
+
+void Engine::slot_reset(int slot) {
+    if (slot < 0 || slot >= int(impl_->seq_slots.size())) return;
+    impl_->reset_slot(impl_->seq_slots[size_t(slot)]);
+    impl_->seq_slots[size_t(slot)].live = false;
+}
+
+int32_t Engine::slot_prefill(int slot, const std::vector<int32_t>& ids, StepTiming* timing) {
+    auto& I = *impl_;
+    if (slot < 0 || slot >= int(I.seq_slots.size()) || ids.empty()) return -1;
+    if (timing) *timing = StepTiming{};
+    I.ensure_knobs(false);
+    Impl::SeqSlot& s = I.seq_slots[size_t(slot)];
+    I.bind_slot(s);
+    const int max_pf_for_tk = std::min(kMaxPrefillT, kMaxPrefillPairs / std::max(1, I.cfg.top_k));
+    const size_t pf_chunk = size_t(std::max(kMaxT, std::min(max_pf_for_tk, I.prefill_chunk_t)));
+    const size_t N = ids.size();
+    int32_t first = -1;
+    size_t i = 0;
+    while (i < N) {
+        int C = int(std::min(pf_chunk, N - i));
+        const int avail = I.max_seq - I.pos - 1;
+        if (avail <= 0) break;
+        if (C > avail) C = avail;
+        const bool last = (i + size_t(C) == N);
+        if (C > kMaxT) {  // wide prefill mutates the bound state in place
+            int32_t am = -1;
+            I.forward_40_prefill(ids.data() + i, C, last, timing, &am);
+            if (last) first = am;
+        } else {          // short tail: T=1 steps (also in place, no second bank needed)
+            for (int b = 0; b < C; ++b) {
+                int32_t am[4] = {-1, -1, -1, -1};
+                const int32_t t = ids[i + size_t(b)];
+                const bool lg = last && b + 1 == C;
+                I.forward_40(&t, 1, lg, nullptr, timing, am);
+                I.pos += 1;
+                I.ple_hist[0] = I.ple_hist[1];
+                I.ple_hist[1] = int64_t(t);
+                I.tok_history.push_back(t);
+                if (lg) first = am[0];
+            }
+        }
+        i += size_t(C);
+    }
+    I.bind_slot(s);
+    s.live = true;
+    return first;
+}
+
+void Engine::decode_batch(const int* slots, const int32_t* toks, int B, int32_t* out, StepTiming* timing) {
+    auto& I = *impl_;
+    if (timing) *timing = StepTiming{};
+    for (int b0 = 0; b0 < B; b0 += Impl::kMaxRows) {
+        int sids[Impl::kMaxRows], idx[Impl::kMaxRows];
+        int32_t tk[Impl::kMaxRows], am[Impl::kMaxRows];
+        int n = 0;
+        for (int b = b0; b < std::min(B, b0 + Impl::kMaxRows); ++b) {
+            const int s = slots[b];
+            if (s < 0 || s >= int(I.seq_slots.size()) || I.seq_slots[size_t(s)].pos + 1 >= I.max_seq) {
+                out[b] = I.eos_id;
+                continue;
+            }
+            sids[n] = s; tk[n] = toks[b]; idx[n] = b; ++n;
+        }
+        if (n == 0) continue;
+        I.forward_rows(sids, tk, n, timing, am);
+        for (int k = 0; k < n; ++k) out[idx[k]] = am[k];
+    }
 }
 
 bool Engine::has_mtp() const {

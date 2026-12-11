@@ -1316,3 +1316,115 @@ Net: DFlash2 d3 wins on math (768: 23.0 vs 20.7 MTP, +11%; 1024: +9%; 2048: +8%)
 3. Drafter kernels: fuse norm+conv+rope, one dispatch per projection pair, FlashHead vocabulary for the draft head;
    expected ~2-3 ms/step.
 4. Bit-exact verifier (`T = 2..8` kernels summing in T=1 order) if strict token parity across modes is required.
+
+## D30. Multi-slot serving, Stage 1: B independent sequences in one batched forward, bitwise the same as alone
+
+Goal: serve 5-10+ parallel agents (or users) from one process on Apple Silicon without changing any agent's answer,
+and raise total tokens per second by reading weights and experts once for the whole batch. Stage 1 of four
+(engine; then prefix forking + memory reclaim + eviction A/B + speculation governor; then an HTTP server; then
+release). This entry covers Stage 1 only.
+
+### 1. What was built
+
+- `Engine::slots_init / slot_prefill / decode_batch / slot_reset / slot_pos` (`engine/q4mob_engine.h`). A slot owns
+  its position, PLE history, PLE conv state, GDN conv + recurrent states and KV cache (one bank, sized like the
+  engine's own state: 34.3 MiB per slot on `qwen4-turbo` at a 113-token window, 30 MiB of it the FP16 GDN state).
+  Weights, the expert cache, scratch and the command queue are shared.
+- Prefill binds the slot into the engine's single-sequence state by swapping buffer pointers (no copies) and runs
+  the existing wide prefill unchanged; the tail shorter than 5 tokens runs as T=1 steps, so no second state bank
+  is needed.
+- `decode_batch` runs one token for each of up to 16 slots per forward (more run in groups of 16):
+  stateless work (norms, hyper-connections, projections, router, shared expert, lm_head) runs once over all rows;
+  each stateful kernel (PLE conv, GDN conv + recurrence, RoPE at the row's own position, KV write, attention over
+  the slot's own cache) is the exact T=1 kernel bound to that row's slices and that slot's buffers. Measured: these
+  per-row dispatches cost nothing visible at B=8 (step time unchanged with them skipped).
+- Routed experts go through the expert-grouped prefill MoE kernels: an expert picked by several slots is read once
+  (RAM or NVMe) for all of them. Miss reads are issued in ascending file offset.
+- Routing runs on the GPU in every batched step (`gpu_rows_route`: top-k with the same math as
+  `gpu_router_resolve`, then the expert-grouped pair lists and the indirect grids of the MoE waves). When every
+  expert is resident (Studio, cache >= 8192 with the dual arena), the whole step, 40 layers and routing included, is
+  one command buffer (`forward_rows_allhit`); otherwise the per-layer path reads the GPU's routing back, so both
+  paths give the same experts and weights bitwise and a slot's tokens do not depend on what was resident.
+- Embedding and PLE rows (uncached preads, 17 per token) are read for all rows in parallel: one after another they
+  cost 14.5 ms per step at B=8, in parallel 2-4 ms.
+- CLI: `--batch N` with `--prompts-file F` (one prompt per line) or `--ids-list "a,b;c,d"`, `--batch-ref` (every
+  slot decoded alone first, then all together, compared token by token), `BATCH_RESULT` line. Diagnostics:
+  `UNDERTOW_ROWS_HASH=1` (FNV hash of every logits row, alone vs together), `UNDERTOW_ORACLE` (slot 0 is fed a
+  reference continuation and its argmax is scored), `UNDERTOW_ROWS_NO_ALLHIT=1`, `UNDERTOW_NO_LBA_SORT=1`.
+- `tools/test_gqa_moe.py`: every case also decodes B=4 slots with different prompts (5-20 tokens) together and
+  checks each against the Python reference for its own prompt and against itself decoded alone.
+
+### 2. Exactness: the batch must not change any slot's answer
+
+The requirement is that a slot gives the same tokens alone and next to 7 other agents. Measured, step by step:
+
+| Batched matmul kernels | Logits alone vs together (qwen4-turbo, B=4..10) | Cost at B=8 (GPU busy per step) |
+|---|---|---|
+| existing 4-row `tn` kernels | rows in float4 lanes .x/.y bitwise equal, lanes .z/.w differ; tokens diverge at 23-33 | 71 ms |
+| `tn` in 2-row passes | bitwise equal | 107 ms |
+| 32x32 MMA (`qmm_*_pf`) for every row count | bitwise equal | 145 ms (131 ms already at B=1) |
+| **new rows kernels, 1 weight read per 8 rows** | **bitwise equal (B=3, 8, 10; RAM and cold NVMe)** | **58 ms** |
+
+The lane finding was isolated by forcing every width except one into single-row passes: each of Q4, Q6, Q8 and
+BF16 alone reproduced it, and with all of them single-row every slot was bitwise equal, which also cleared the
+expert-grouped MoE kernels (a pair's lane there does not matter). The rows kernels (`qmv_q4/q6/q8_rows`,
+`mv_bf16_rows`) run the same unconditional scalar code for every row and are specialized by a Metal function
+constant for 1, 2, 4 or 8 rows; the specializations agree bitwise with each other.
+
+Against the engine's own single-sequence T=1 path (different kernels, so not bitwise): with slot 0 fed the T=1
+run's tokens, its argmax agreed on 61/62 (Russian) and 62/62 (math) steps. A free-running Russian answer of the
+aggressive `turbo` bundle can fall into a short loop ("ilaila") on either path once the trajectories part; that is
+trajectory sensitivity of this bundle, not a batching error.
+
+Synthetic suite: 16/16 (the 12 existing + 4 new B=4 checks), every slot equal to the reference.
+
+### 3. Speed (Mac Studio M3 Ultra, `qwen4-turbo.q4mob`, 10 different prompts, 32 new tokens)
+
+Caveat: an unrelated training job held the Studio GPU at 94-98% for the whole session (as in D29); absolute
+numbers are below an idle machine, comparisons are back to back.
+
+Aggregate tok/s (all slots together), 31 decode steps after per-slot prefill. Reference rows are the existing
+single-sequence paths on the same model and cache. fp = process footprint.
+
+| Expert cache | B=1 | B=4 | B=8 | B=10 | legacy T=1 | legacy MTP | fp at B=10 |
+|---|---|---|---|---|---|---|---|
+| 10496 (all in RAM) | 50.7 | 93.3 | 117.3 | **121.7** | 44.3 | 60.7 | 15.44 GiB |
+| 2048 | 19.8 | 26.7 | 28.7 | **30.9** | 23.1 | 28.2 | 5.67 GiB |
+| 1024 | 16.2 | 19.5 | 21.7 | 22.5 | 18.6 | 23.3 | 3.98 GiB |
+| 768 | 14.9 | 17.4 | 14.9 (*) | 20.7 | 15.9 | 22.0 | 3.56 GiB |
+
+(*) single outlier run (io 451 ms vs 388 ms at B=10, embed/PLE 6.9 ms vs 2.5 ms), consistent with the contended GPU;
+not re-measured.
+
+Earlier sweep in RAM: B=16 133.2 tok/s. Swapouts were 0 in every run; slot state is 34.3 MiB per slot.
+
+Reading:
+- In RAM the step is GPU-bound and one weight read serves up to 8 rows: B=10 gives 2.0x the best single-sequence
+  path (MTP) and 2.7x plain T=1, about 12 tok/s per agent. The rows path also makes B=1 faster than legacy T=1
+  (50.7 vs 44.3), because it is one command buffer with GPU routing.
+- With the expert cache on NVMe the step is SSD-bound (io is 75-80% of the step at B>=4). Batching helps only through
+  expert dedup (8 slots x 8 experts = 64 requests become 49.7 unique per layer), and the hit rate falls as the
+  working set grows (cache 1024: 67% at B=1, 37% at B=8). Aggregate stays near the MTP single-sequence number
+  (cache 2048: +10%, cache 1024/768: -4..6%). The rows path also lacks the IO/compute overlap that legacy T=1 has
+  (`pipelined`), which is why B=1 is behind legacy T=1 at small caches. Both are Stage 2 levers (eviction policy
+  A/B at B=8, overlapping miss IO with the dense pass).
+
+LBA-sorted miss reads (cache 1024, B=8, paired back to back, 2 reps):
+
+| | rep 1 | rep 2 | mean | io ms/step (mean) |
+|---|---|---|---|---|
+| sorted by file offset (default) | 21.62 | 21.09 | 21.36 | 293.7 |
+| unsorted (`UNDERTOW_NO_LBA_SORT=1`) | 21.31 | 20.02 | 20.67 | 304.1 |
+
++3% with lower io in both pairs; a small but consistent win, so sorting stays on. It costs one sort of at most a
+few hundred entries per layer.
+
+### 4. What was deliberately left out of Stage 1
+
+- Decode rows riding on a prefill chunk in the same forward (piggybacking): a new slot's prefill runs between decode
+  steps. Mixing would also change the dense kernels of the decode rows unless the prefill rows run their own pass,
+  so the gain is limited to shared expert reads; it waits for a measured need.
+- Paged / shared KV and prefix forking, elastic RAM return, eviction policy A/B at B=8, the speculation governor
+  (MTP stays the single-sequence default; batched decode drafts nothing), the HTTP server: Stages 2-3.
+- 16-row passes (one weight read for B=9..16) and fused per-row stateful kernels: the step is GPU-bound in RAM, so
+  the next measured lever is the dense pass and the MoE waves, not the per-row dispatches.

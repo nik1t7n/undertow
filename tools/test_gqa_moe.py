@@ -627,6 +627,42 @@ def run_cli(cli_path, metal_path, bundle_dir, prompt_ids, max_new, cache_slots,
     return gen_ids, top5, loaded_line, result_line
 
 
+def run_cli_batch(cli_path, metal_path, bundle_dir, prompts, max_new, cache_slots, kv_quant="bf16", extra_env=None):
+    """D30: B independent slots decoded together; returns per-slot ids and the CLI's alone-vs-together verdict."""
+    cmd = [
+        cli_path, bundle_dir, "--metal", metal_path,
+        "--batch", str(len(prompts)), "--batch-ref",
+        "--ids-list", ";".join(",".join(str(x) for x in p) for p in prompts),
+        "--max-new", str(max_new), "--cache", str(cache_slots), "--kv-quant", kv_quant,
+    ]
+    env = os.environ.copy()
+    env["UNDERTOW_NO_PROFILE_SAVE"] = "1"
+    if extra_env:
+        env.update(extra_env)
+    proc = subprocess.run(cmd, capture_output=True, text=True, env=env)
+    if proc.returncode not in (0, 3):
+        raise RuntimeError(f"CLI batch failed (rc={proc.returncode}):\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}")
+    slots = {}
+    parity = ""
+    for line in proc.stdout.splitlines():
+        if line.startswith("SLOT ") and "GEN_IDS:" in line:
+            k = int(line.split()[1])
+            slots[k] = [int(x) for x in line.split("GEN_IDS:")[1].split()]
+        elif line.startswith("PARITY "):
+            parity = line
+    return [slots.get(k) for k in range(len(prompts))], parity
+
+
+def batch_prompts_for(prompt_ids, vocab):
+    """Four prompts of different lengths and content, so the slots sit at different positions."""
+    return [
+        list(prompt_ids),
+        [(t * 7 + 3) % vocab for t in prompt_ids[:-3]],
+        list(reversed(prompt_ids))[:5],
+        [(t + 11) % vocab for t in prompt_ids] + [1, 2],
+    ]
+
+
 def compare_top5(ref_top5, gpu_top5):
     ref_map = dict(ref_top5)
     diffs = []
@@ -742,6 +778,21 @@ def main():
                 if not id_match:
                     print(f"         loaded: {loaded}")
                     print(f"         gpu TOP5@1: {gpu_top5}")
+
+            # D30: B=4 slots decoded together, each checked against the reference for its own prompt
+            # and against the same slot decoded alone (bitwise batch invariance).
+            prompts = batch_prompts_for(prompt_ids, spec["vocab_size"])
+            refs = [ref_ids] + [model.reference_generate(p, max_new)[0] for p in prompts[1:]]
+            for kvq in (("bf16", "q8") if idx == 0 else ("bf16",)):
+                got, parity = run_cli_batch(args.cli, args.metal, bdir, prompts, max_new, 64, kvq)
+                ok = all(g == r for g, r in zip(got, refs)) and parity.startswith("PARITY PASS")
+                if not ok:
+                    all_ok = False
+                print(f"  [{'PASS' if ok else 'FAIL'}] {'B=4 multi-slot decode ' + kvq.upper() + '-KV':36s} | "
+                      f"slots_match_ref={[g == r for g, r in zip(got, refs)]} | {parity}")
+                if not ok:
+                    for k, (g, r) in enumerate(zip(got, refs)):
+                        print(f"         slot {k}: gpu={g} ref={r}")
     finally:
         if not args.keep_dir:
             shutil.rmtree(work, ignore_errors=True)

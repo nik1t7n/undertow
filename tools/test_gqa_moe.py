@@ -586,7 +586,7 @@ class SyntheticModel:
 
 
 def run_cli(cli_path, metal_path, bundle_dir, prompt_ids, max_new, cache_slots,
-            kv_quant="bf16", extra_env=None):
+            kv_quant="bf16", extra_env=None, extra_args=None):
     cmd = [
         cli_path, bundle_dir,
         "--metal", metal_path,
@@ -595,6 +595,8 @@ def run_cli(cli_path, metal_path, bundle_dir, prompt_ids, max_new, cache_slots,
         "--cache", str(cache_slots),
         "--kv-quant", kv_quant,
     ]
+    if extra_args:
+        cmd.extend(extra_args)
     env = os.environ.copy()
     env["UNDERTOW_TOP5_AT"] = "1"
     env["UNDERTOW_NO_PROFILE_SAVE"] = "1"
@@ -661,6 +663,8 @@ def main():
                 ("Wide PF_T pipelined BF16-KV", "bf16", {"UNDERTOW_BATCHED_PREFILL": "1"}),
                 ("T=1 UNDERTOW_SYNC=1 BF16-KV", "bf16", {"UNDERTOW_SYNC": "1"}),
                 ("Low-cache eviction (cache=16)", "bf16", {"_CACHE": "16"}),
+                ("Zero-RAM --spec N-Gram (T<=8)", "bf16", {"_ARGS": "--spec"}),
+                ("Wide T=8 Spec Verify (oracle)", "bf16", {"_ARGS": "--spec --max-drafts 7", "_ORACLE": "1"}),
             ],
         ),
         (
@@ -720,8 +724,14 @@ def main():
             for label, kvq, env_ov in runs:
                 env_clean = dict(env_ov)
                 cache = int(env_clean.pop("_CACHE", "64"))
+                xargs = env_clean.pop("_ARGS", "").split()
+                if env_clean.pop("_ORACLE", ""):
+                    of = os.path.join(work, f"oracle_{idx}.txt")
+                    with open(of, "w") as f:
+                        f.write("GEN_IDS: " + " ".join(str(x) for x in ref_ids) + "\n")
+                    env_clean["UNDERTOW_ORACLE"] = of
                 gpu_ids, gpu_top5, loaded, res = run_cli(
-                    args.cli, args.metal, bdir, prompt_ids, max_new, cache, kvq, env_clean
+                    args.cli, args.metal, bdir, prompt_ids, max_new, cache, kvq, env_clean, xargs
                 )
                 id_match = (gpu_ids == ref_ids)
                 max_diff = compare_top5(ref_top5, gpu_top5) if (ref_top5 and gpu_top5) else 0.0

@@ -1149,3 +1149,72 @@ without the GPU route, 16.5 tok/s both.
 Why the laptop budget did not move: at 768 slots ~40% of expert reads miss and the step is NVMe reads plus GPU work
 plus sync in series (Studio breakdown 50.7 + 20.0 + 9.2 ms of 83 ms). Next lever (3B-2): overlap miss/prefetch IO with
 GPU compute and prefetch further ahead.
+
+## D28. Undertow 2.0 Sprint 3B-2/3B-3: Generalized `T <= 8` Speculative Engine, Zero-RAM N-Gram, Fast `T=5..8` Dense GEMM, and NVMe Pipeline Findings
+
+Goal: push lossless decode speed across all large MoE models (`qwen4_hc` and `gqa_moe`) without model-specific hardcoding
+or major RAM growth, and test whether deeper NVMe prefetch (`L->L+2`), dual-priority `MTLIOCommandQueue`, or wider
+speculation (`T <= 8`) breaks the ~20 tok/s wall at 3.3 GiB cold NVMe.
+
+### 1. Tested & Rejected NVMe Pipeline Hypotheses (Measured on Mac Studio, `qwen4-turbo.q4mob`, `cache=768`, 3.3 GiB)
+
+Every hypothesis was benchmarked head-to-head and cleanly reverted when it lost:
+
+| Hypothesis Tested | Measured Result (`cache=768`) | Root Cause & Disposition |
+|---|---:|---|
+| Dual `MTLIOCommandQueue` (`MTLIOPriorityNormal` for prefetch) | 21.93 -> **14.04 tok/s** (-36%) | macOS severely throttles `MTLIOPriorityNormal` queues behind `MTLIOPriorityHigh`. **Reverted.** |
+| Unchained concurrent `L->L+1` prefetch (`Q4MOB_PREF_MODE=1`) | 21.93 -> **19.36 tok/s** (-12%) | `miss_iocb(l)` already saturates physical SSD (~6.2-6.4 GB/s); concurrent prefetch competes for SSD queue depth and delays current-layer misses. **Reverted.** |
+| Deeper `L->L+2` cascade prefetch (`mode=0` / `mode=1`) | 21.93 -> **21.41 / 19.98 tok/s** | Extra speculative reads compete with physical NVMe bandwidth and lower precision at L+2. **Reverted.** |
+| `32x32` Simdgroup-MMA (`qmm_*_pf`) at `T = 4..8` | 64.14 -> **31.96 tok/s** (-50%) | 64 threadgroups under-occupy a 60-core GPU and 24-28 of 32 MMA columns are wasted zeros. **Fixed via `mma_min_t = 9`** (2-chunk 256-TG `qmv_*_tn` for `T=5..8`, `32x32` MMA for `T >= 9` wide prefill). |
+| `min_gram = 2` / `3` N-gram matching | `p_512` `--spec`: 57.56 -> **47.74 tok/s** (2.2% acc) | Short 2/3-token structural sequences (`\n- `, ` | `) match unrelated table rows. **Fixed via `min_gram = 4`** (`<=3` drafts on 4-gram inside `T<=4` fast path, `4..7` drafts only on `>=5`-gram). |
+
+Kept from 3B-2: `maxCommandBufferCount = 16` and explicit `pref->stage_used` tracking (cleanly prevents staging-slot
+collisions under `T=3..4` misses).
+
+### 2. Generalized `T <= 8` Speculative Engine + Zero-RAM `--spec` + Fixed MTP Chaining (Sprint 3B-3)
+
+- **Engine API (`engine/q4mob_engine.h`, `engine/q4mob_engine.mm`):** added `prefill_and_spec` and `step_spec_n`
+  supporting up to `T = 8` (`7` drafts) with exact replay rollback (`kMaxSpecT = 8`, `kMaxSpecDrafts = 7`, +~10 MiB on
+  `qwen4_hc`, 0 MiB on `gqa_moe`). Existing `prefill_and_draft_n` / `step_mtp_n` / `step_mtp` remain ABI-compatible
+  wrappers for `app/bridge/undertow_bridge.mm`.
+- **Wide Speculative Verifier (`forward_40_spec_wide`, `T in 5..8`):** non-destructive ping-pong `encode_layer_partA`
+  + Expert-Grouped Hit/Miss Wave-Split MoE + fast 2-chunk `qmv_*_tn` dense GEMM (`mma_min_t = 9`) + exact state
+  rollback on partial acceptance. Works identically for `qwen4_hc` and `gqa_moe`, and is ready to plug into an external
+  block-diffusion drafter (e.g. DFlash2) with zero verifier changes.
+- **Zero-RAM Prompt/History N-Gram (`match_ngram_drafts`, CLI `--spec`):** 0 MiB extra RAM, ~2 us lookup, works on ANY
+  `q4mob` model even without an MTP head. Requires `min_gram = 4` (caps 4-gram to `<= 3` drafts to stay in `T <= 4`
+  1-CB / pipelined fast path; unlocks `4..7` drafts on `>= 5`-gram verbatim matches). Opt-in via `--spec` because
+  non-repetitive cold-NVMe table prompts pay SSD reads on rejected drafts.
+- **Fixed Self-MTP Chaining (`extend_drafts`):** fixed legacy `if (max_drafts < 3) return;` bug that blocked `d1`
+  chaining when `max_drafts == 2`, and added adaptive confidence thresholds (`0.78` in all-hit RAM vs `0.85` on cold
+  NVMe so rejected drafts avoid wasted SSD reads).
+
+### 3. Verification & Measured Results (Mac Studio, `UNDERTOW_NO_PROFILE_SAVE=1`, 96 tokens)
+
+**A. Synthetic GQA-MoE Exact Mathematical Parity (`tools/test_gqa_moe.py`):** **12 / 12 PASS** (including two new Case A
+tests: `Zero-RAM --spec N-Gram (T<=8)` and `Wide T=8 Spec Verify (oracle)` with `ids_match=True`, `max_logit_diff=0.00000`).
+
+**B. All-Hit RAM (`qwen4-turbo.q4mob`, `cache=8192`, `fp=15.08-15.19 GiB`):**
+
+| Prompt | `T=1` OLD -> NEW | `--spec` (no MTP) | `mtp d=3` OLD -> NEW | `mtp d=7` NEW |
+|---|---:|---:|---:|---:|
+| `p_ru` | 38.74 -> **58.14 tok/s** (+50.1%) | **58.52 tok/s** (56% acc) | 57.55 -> **64.07 tok/s** (+11.3%) | 61.32 tok/s |
+| `p_en` | 39.95 -> **58.94 tok/s** (+47.5%) | **59.85-61.17 tok/s** (56-63% acc) | 72.73 -> **78.10-78.73 tok/s** (+8.2%) | 74.77 tok/s |
+| `p_512` | 39.06 -> **57.56 tok/s** (+47.4%) | 57.34 tok/s (0% false fires) | 58.78 -> **65.23 tok/s** (+11.0%) | **66.02 tok/s** (70.7% acc) |
+
+**C. NVMe Streaming Roofline (`qwen4-turbo.q4mob`, physical SSD ~6.4 GB/s):**
+
+| Budget (`--cache` / `fp`) | Prompt | `T=1` | `--spec` (no MTP) | `mtp d=2` | `mtp d=3` | `mtp d=7` |
+|---|---|---:|---:|---:|---:|---:|
+| `768` (~3.1-3.3 GiB) | `p_ru` / `p_en` / `p_512` | 17.1 / 15.1 / 14.8 | 17.8 / 15.4 / 12.0 | **20.7 / 20.6 / 16.7** | 19.8 / 19.7 / 16.6 | - / **19.9** / 16.2 |
+| `1024` (~3.6-3.7 GiB) | `p_ru` / `p_en` / `p_512` | 19.0 / 16.3 / 14.7 | 18.9 / 16.5 / 13.0 | **23.0** / 22.3 / **18.2** | 22.2 / **24.1** / - | - |
+| `2048` (~5.3-5.4 GiB) | `p_ru` / `p_en` / `p_512` | 26.1 / 21.9 / 19.4 | 26.0 / **23.0** / 15.1 | **30.1** / 27.9 / **22.5** | 29.5 / **30.5** / 20.3 | 28.3 / 27.5 / 19.6 |
+
+### 4. Fundamental Cold-NVMe Physics Law & Next Lever
+
+At 3.3 GiB (`cache=768`), hit rate is 40-50% and physical SSD bandwidth (~6.4 GB/s) is already 100% saturated by
+`miss_iocb(l)` (~28-36 ms/tok). Every rejected draft pulls ~100-150 wasted NVMe expert misses, so an autoregressive MTP
+head saturates around `tok/step = 2.2-2.9` (~20-21 tok/s at 3.3 GiB, ~24 tok/s at 3.7 GiB, ~30.5 tok/s at 5.4 GiB).
+Breaking **35-45+ tok/s at 3.3 GiB cold NVMe** requires amortizing one SSD pass across `tau = 5-6` accepted tokens per
+step - i.e. plugging a lightweight block-diffusion drafter (such as `RadixArk/Qwen4-35B-A3B-Dflash2`, ~350 MB Q4) directly
+into the now-verified `T <= 8` `step_spec_n` / `forward_40_spec_wide` verifier.

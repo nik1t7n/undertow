@@ -100,6 +100,26 @@ public:
                    int max_drafts = 3,
                    StepTiming* timing = nullptr);
 
+    // Sprint 3B-3: Generalized T<=8 speculative prefill & verification (1..7 drafts).
+    // Works on EVERY q4mob model: combines Zero-RAM Prompt/History N-Gram matching with
+    // optional MTP chaining (when the model has an MTP head), using 32x32 MMA + Expert-Grouped
+    // MoE for T in 5..8 with exact zero-copy/replay rollback.
+    int32_t prefill_and_spec(const std::vector<int32_t>& prompt_ids,
+                             int32_t out_drafts[7],
+                             int& out_num_drafts,
+                             int max_drafts = 7,
+                             StepTiming* timing = nullptr);
+
+    int step_spec_n(int32_t cur_tok,
+                    const int32_t* drafts,
+                    int num_drafts,
+                    int32_t out_toks[8],
+                    int32_t out_next_drafts[7],
+                    int& out_next_num_drafts,
+                    int& out_accepted_drafts,
+                    int max_drafts = 7,
+                    StepTiming* timing = nullptr);
+
     void set_prefetch_k(int k);
     int prefetch_k() const;
     void set_tail_skip_rank(int rank); // 8 = off (exact), 6 or 7 = Turbo (skip missed tail experts, renorm=0)

@@ -39,7 +39,7 @@ int main(int argc, char** argv) {
         std::string bundle = argv[1], metal = "engine/q4mob_kernels.metal", prompt_file, ids_arg, json_out, lora_path;
         int max_new = 128, cache = 1024, max_drafts = 0, prefk = -1, tail_skip = -1;  // 0 / -1 = online-tuned; -1 = exact
         float lora_scale = 0.0f;
-        bool mtp = false, kv_q8 = true, prefix_cache = false, repeat_prefix = false;
+        bool mtp = false, spec_ngram = false, kv_q8 = true, prefix_cache = false, repeat_prefix = false;
         for (int i = 2; i < argc; ++i) {
             std::string a = argv[i];
             auto next = [&]() { return i + 1 < argc ? std::string(argv[++i]) : std::string(); };
@@ -49,6 +49,7 @@ int main(int argc, char** argv) {
             else if (a == "--max-new") max_new = atoi(next().c_str());
             else if (a == "--cache") cache = atoi(next().c_str());
             else if (a == "--mtp") mtp = true;
+            else if (a == "--spec") spec_ngram = true;
             else if (a == "--max-drafts") max_drafts = atoi(next().c_str());
             else if (a == "--prefetch") prefk = atoi(next().c_str());
             else if (a == "--turbo") tail_skip = atoi(next().c_str());
@@ -120,18 +121,20 @@ int main(int argc, char** argv) {
             std::ifstream f(of); std::string line;
             while (std::getline(f, line)) if (line.rfind("GEN_IDS:", 0) == 0) { std::stringstream ls(line.substr(8)); int v; while (ls >> v) oracle.push_back(v); }
         }
-        if (mtp) {
-            int32_t drafts[3] = {-1, -1, -1};
+        if (mtp || spec_ngram) {
+            int32_t drafts[7] = {-1, -1, -1, -1, -1, -1, -1};
             int nd = 0;
-            int32_t cur = eng.prefill_and_draft_n(prompt, drafts, nd, max_drafts, &pt);
+            int eff_max_d = (spec_ngram && !mtp && max_drafts <= 0) ? 7 : max_drafts;
+            int32_t cur = eng.prefill_and_spec(prompt, drafts, nd, eff_max_d, &pt);
             t_prefill = CFAbsoluteTimeGetCurrent() - t0;
             gen.push_back(cur);
             double td0 = CFAbsoluteTimeGetCurrent();
             while ((int)gen.size() < max_new && !is_eos(cur)) {
-                int32_t out[4] = {-1, -1, -1, -1}, nxt[3] = {-1, -1, -1};
+                int32_t out[8] = {-1, -1, -1, -1, -1, -1, -1, -1};
+                int32_t nxt[7] = {-1, -1, -1, -1, -1, -1, -1};
                 int nnd = 0, nacc = 0;
                 drafted += nd;
-                int emitted = eng.step_mtp_n(cur, drafts, nd, out, nxt, nnd, nacc, max_drafts, &st);
+                int emitted = eng.step_spec_n(cur, drafts, nd, out, nxt, nnd, nacc, eff_max_d, &st);
                 acc(st);
                 steps++; accepted += nacc;
                 bool stop = false;
@@ -140,11 +143,12 @@ int main(int argc, char** argv) {
                     if (is_eos(cur)) { stop = true; break; }
                 }
                 if (stop) break;
-                for (int k = 0; k < 3; ++k) drafts[k] = nxt[k];
+                for (int k = 0; k < 7; ++k) drafts[k] = nxt[k];
                 nd = nnd;
                 if (!oracle.empty()) {  // diagnostic: drafts = the reference continuation, so every step is all-accept
                     nd = 0;
-                    for (int k = 0; k < max_drafts && gen.size() + k < oracle.size(); ++k) drafts[nd++] = oracle[gen.size() + k];
+                    int lim = std::min(7, eff_max_d > 0 ? eff_max_d : 3);
+                    for (int k = 0; k < lim && gen.size() + k < oracle.size(); ++k) drafts[nd++] = oracle[gen.size() + k];
                 }
             }
             t_decode = CFAbsoluteTimeGetCurrent() - td0;

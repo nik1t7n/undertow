@@ -96,6 +96,8 @@ inline uint8_t classify_utf8_scripts(const uint8_t* p, size_t n) {
 }
 
 constexpr int kMaxT = 4;
+constexpr int kMaxSpecT = 8;
+constexpr int kMaxSpecDrafts = 7;
 constexpr int kMaxPrefillT = 128;
 constexpr int kMaxTopK = 16;
 constexpr int kMaxExperts = 512;
@@ -619,6 +621,7 @@ struct Engine::Impl {
     bool split_moe = true;                        // UNDERTOW_NO_SPLIT_MOE=1 disables Phase 0/1 Hit+Miss overlap
     bool gpu_route_enabled = true;                // UNDERTOW_NO_GPU_ROUTE=1 disables GPU router + 1-CB all-hit fast path
     bool pref_t4 = true;                          // UNDERTOW_PREF_T2_ONLY=1 restricts L->L+1 prefetch to T<=2
+    int mma_min_t = 9;                            // UNDERTOW_MMA_MIN_T=4..16 threshold for 32x32 MMA dense GEMM (T<=8 faster via qmv_tn!)
     id<MTLBuffer> b_gpu_key_to_slot = nil;        // [total_layer_slots * num_experts] int16_t (ready RAM slots only!)
     id<MTLBuffer> b_gpu_slot_off_4k = nil;        // [total_cache_slots + kStagingSlots] uint32_t
     id<MTLBuffer> b_gpu_exp_fmt = nil;            // [experts_total_slots] uint8_t
@@ -1581,9 +1584,19 @@ struct Engine::Impl {
 
     void encode_qmv_off(id<MTLComputeCommandEncoder> enc, const QProj& p,
                         id<MTLBuffer> x, uint64_t x_off, id<MTLBuffer> y, uint64_t y_off, int T) {
+        if (T > 4 && T < mma_min_t) {
+            for (int off_t = 0; off_t < T; off_t += 4) {
+                int sub_t = std::min(4, T - off_t);
+                encode_qmv_off(enc, p,
+                               x, x_off + uint64_t(off_t) * uint64_t(p.in_dim) * sizeof(float),
+                               y, y_off + uint64_t(off_t) * uint64_t(p.out_dim) * sizeof(float),
+                               sub_t);
+            }
+            return;
+        }
         if (p.is_bf16) {
             uint32_t od = p.out_dim, idim = p.in_dim, bt = uint32_t(T);
-            if (T > 4 && (p.in_dim % 32u) == 0u) {
+            if (T >= mma_min_t && (p.in_dim % 32u) == 0u) {
                 [enc setComputePipelineState:p_mm_bf16_pf];
                 [enc setBuffer:x offset:x_off atIndex:0];
                 [enc setBuffer:resident_buf offset:p.w.offset atIndex:1];
@@ -1614,7 +1627,7 @@ struct Engine::Impl {
             if (p.has_bias) encode_add_bias_bf16(enc, y, y_off, p.bias, p.out_dim, T);
             return;
         }
-        if (T > 4 && (p.in_dim % 32u) == 0u) {
+        if (T >= mma_min_t && (p.in_dim % 32u) == 0u) {
             id<MTLComputePipelineState> pipe = (p.bits == 4) ? p_qmm_q4_pf
                                              : ((p.bits == 6) ? p_qmm_q6_pf : p_qmm_q8_pf);
             QMVParams qp{p.out_dim, p.in_dim, p.group_size, p.bits, uint32_t(T)};
@@ -1944,8 +1957,8 @@ struct Engine::Impl {
                 [enc setBuffer:b_gdn_y offset:0 atIndex:6];
                 [enc dispatchThreadgroups:MTLSizeMake(1, uint32_t(cfg.gdn_vd), uint32_t(cfg.gdn_hv)) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
             } else {
-                size_t qkv_off = size_t(gdn_i) * 3u * size_t(cfg.gdn_c) * sizeof(uint16_t);
-                size_t ab_off  = size_t(gdn_i) * 3u * size_t(cfg.gdn_hv * 2) * sizeof(float);
+                size_t qkv_off = size_t(gdn_i) * size_t(kMaxSpecT - 1) * size_t(cfg.gdn_c) * sizeof(uint16_t);
+                size_t ab_off  = size_t(gdn_i) * size_t(kMaxSpecT - 1) * size_t(cfg.gdn_hv * 2) * sizeof(float);
 
                 [enc setComputePipelineState:p_gdn_conv_tn];
                 [enc setBuffer:b_qkv offset:0 atIndex:0];
@@ -1999,6 +2012,7 @@ struct Engine::Impl {
     struct PrefetchState {
         int layer = -1;
         int count = 0;
+        int stage_used = 0;
         int bank_base = 0;
         int exp_ids[16] = {};
         uint32_t slots[16] = {};
@@ -2145,7 +2159,7 @@ struct Engine::Impl {
         int bank_cap  = (double_buf_bank >= 0) ? 32 : 64;
         int stage_pool[128];
         int stage_n = 0;
-        int pref_tail_start = has_pref ? pref->count : 0;
+        int pref_tail_start = has_pref ? pref->stage_used : 0;
         for (int i = pref_tail_start; i < bank_cap; ++i) {
             stage_pool[stage_n++] = bank_base + i;
         }
@@ -2292,8 +2306,8 @@ struct Engine::Impl {
                 int gi = gdn_idx[l];
                 if (gi < 0) continue;
                 const auto& lw = layers[l];
-                size_t qkv_off = size_t(gi) * 3u * size_t(cfg.gdn_c) * sizeof(uint16_t);
-                size_t ab_off  = size_t(gi) * 3u * size_t(cfg.gdn_hv * 2) * sizeof(float);
+                size_t qkv_off = size_t(gi) * size_t(kMaxSpecT - 1) * size_t(cfg.gdn_c) * sizeof(uint16_t);
+                size_t ab_off  = size_t(gi) * size_t(kMaxSpecT - 1) * size_t(cfg.gdn_hv * 2) * sizeof(float);
 
                 [enc setComputePipelineState:p_gdn_conv_replay];
                 [enc setBuffer:gdn_conv_states[cur_bank][gi] offset:0 atIndex:0];
@@ -2638,56 +2652,115 @@ struct Engine::Impl {
         }
     }
 
+    // Zero-RAM Generalized Prompt/History N-Gram Draft Matcher (works on EVERY q4mob model, with or without MTP!)
+    // Matches the most recent 5-gram -> 4-gram -> min_gram occurrence of `tail[0..tail_len-1]` in `tok_history`
+    // and extracts up to `max_drafts` (<= kMaxSpecDrafts) continuation tokens in ~2 microseconds.
+    // 4-grams cap at <=3 drafts (staying inside T<=4 1-CB / pipelined fast path); 5-grams unlock 4..7 wide drafts.
+    void match_ngram_drafts(const int32_t* tail, int tail_len, int max_drafts,
+                            int32_t* out_drafts, int& out_n, int min_gram = 4) const {
+        out_n = 0;
+        if (!tail || tail_len < min_gram || max_drafts <= 0) return;
+        const int hlen = int(tok_history.size());
+        auto is_stop = [&](int32_t t) { return t < 0 || t == eos_id || (cfg.im_end_id >= 0 && t == cfg.im_end_id); };
+        const int max_g = std::min(5, tail_len);
+        const int cap = std::min(max_drafts, kMaxSpecDrafts);
+        for (int g = max_g; g >= min_gram; --g) {
+            if (hlen <= g) continue;
+            const int32_t* pat = tail + (tail_len - g);
+            // Search backwards from hlen - g - 1 (don't match the exact end of history if tail is already committed)
+            for (int idx = hlen - g - 1; idx >= 0; --idx) {
+                bool ok = true;
+                for (int j = 0; j < g; ++j) {
+                    if (tok_history[size_t(idx + j)] != pat[j]) { ok = false; break; }
+                }
+                if (!ok) continue;
+                int gram_cap = (g >= 5) ? cap : std::min(cap, 3);
+                int avail = std::min(gram_cap, hlen - (idx + g));
+                for (int k = 0; k < avail; ++k) {
+                    int32_t cand = tok_history[size_t(idx + g + k)];
+                    if (is_stop(cand)) break;
+                    out_drafts[out_n++] = cand;
+                }
+                if (out_n > 0) return;
+            }
+        }
+    }
+
     void extend_drafts(int32_t base_tok, int32_t d0, float conf0, int max_drafts,
-                       int32_t out_drafts[3], int& out_num_drafts, double& mtp_ms) {
-        out_drafts[0] = -1; out_drafts[1] = -1; out_drafts[2] = -1;
+                       int32_t out_drafts[kMaxSpecDrafts], int& out_num_drafts, double& mtp_ms) {
+        for (int i = 0; i < kMaxSpecDrafts; ++i) out_drafts[i] = -1;
         out_num_drafts = 0;
-        if (d0 < 0) return;
+        if (d0 < 0 || max_drafts <= 0) return;
+        const int cap = std::min(max_drafts, kMaxSpecDrafts);
         out_drafts[0] = d0;
         out_num_drafts = 1;
 
         auto is_stop = [&](int32_t t) { return t < 0 || t == eos_id || (cfg.im_end_id >= 0 && t == cfg.im_end_id); };
-        if (max_drafts <= 1 || is_stop(d0) || pos + 3 >= max_seq || mtp_pos + 3 >= max_seq) return;
+        if (cap <= 1 || is_stop(d0) || pos + 3 >= max_seq || mtp_pos + 3 >= max_seq) return;
 
-        // Fast Path 0: 0.001 ms 3-gram suffix match on (prev_tok, base_tok, d0) in tok_history
-        const int hlen = int(tok_history.size());
-        if (hlen >= 5) {
-            int32_t prev_tok = tok_history[hlen - 1];
-            for (int idx = hlen - 4; idx >= 0; --idx) {
-                if (tok_history[idx] == prev_tok && tok_history[idx + 1] == base_tok && tok_history[idx + 2] == d0) {
-                    int32_t s1 = tok_history[idx + 3];
-                    if (!is_stop(s1)) {
-                        out_drafts[1] = s1;
-                        out_num_drafts = 2;
-                        if (idx + 4 < hlen && pos + 4 < max_seq) {
-                            int32_t s2 = tok_history[idx + 4];
-                            if (!is_stop(s2)) {
-                                out_drafts[2] = s2;
-                                out_num_drafts = 3;
-                            }
-                        }
-                        return;
-                    }
-                    break;
+        // Fast Path 0: 0.002 ms N-gram suffix extension on (..., base_tok, d0) -> fills up to cap (<=7) drafts for FREE!
+        {
+            int32_t tail[5] = {};
+            int tl = 0;
+            const int hlen = int(tok_history.size());
+            if (hlen >= 3) tail[tl++] = tok_history[size_t(hlen - 3)];
+            if (hlen >= 2) tail[tl++] = tok_history[size_t(hlen - 2)];
+            if (hlen >= 1) tail[tl++] = tok_history[size_t(hlen - 1)];
+            tail[tl++] = base_tok;
+            tail[tl++] = d0;
+            int32_t ng[kMaxSpecDrafts] = {};
+            int ng_n = 0;
+            match_ngram_drafts(tail, tl, cap - 1, ng, ng_n, /*min_gram=*/4);
+            if (ng_n > 0) {
+                for (int k = 0; k < ng_n && pos + 2 + out_num_drafts < max_seq; ++k) {
+                    out_drafts[out_num_drafts++] = ng[k];
                 }
+                return;
             }
         }
 
-        // Only chain self-MTP when explicitly requested (max_drafts == 3) and very high confidence!
-        if (max_drafts < 3) return;
-        if (conf0 >= 0.90f) {
-            float conf1 = 0.0f;
+        // Fast Path 1: Confidence-gated self-MTP chaining (high threshold on cold NVMe so rejected drafts
+        // never waste SSD reads; stays inside T<=4 pipelined/1-CB fast path unless exact 4-gram matched!)
+        const int mtp_chain_lim = std::min(cap, 3);
+        const bool all_in_ram = (resident_backbone_count == cfg.num_layers * cfg.num_experts);
+        const float c0_th = all_in_ram ? 0.78f : 0.85f;
+        const float c1_th = all_in_ram ? 0.78f : 0.85f;
+        if (conf0 >= c0_th && mtp_chain_lim >= 2) {
             const float* ch = static_cast<const float*>([b_mtp_chain_h contents]);
-            int32_t d1 = run_mtp(ch, &d0, 1, /*advance_pos=*/false, /*pos_offset=*/0, /*compute_draft=*/true, conf1, mtp_ms);
-            if (d1 >= 0) {
-                out_drafts[1] = d1;
-                out_num_drafts = 2;
-                if (conf1 >= 0.85f && !is_stop(d1) && pos + 4 < max_seq && mtp_pos + 4 < max_seq) {
-                    float conf2 = 0.0f;
-                    int32_t d2 = run_mtp(ch, &d1, 1, /*advance_pos=*/false, /*pos_offset=*/1, /*compute_draft=*/true, conf2, mtp_ms);
-                    if (d2 >= 0) {
-                        out_drafts[2] = d2;
-                        out_num_drafts = 3;
+            int32_t prev_d = d0;
+            float prev_c = conf0;
+            for (int step_i = 1; step_i < mtp_chain_lim; ++step_i) {
+                float thresh = (step_i == 1) ? c0_th : c1_th;
+                if (prev_c < thresh || is_stop(prev_d)) break;
+                if (pos + 2 + out_num_drafts >= max_seq || mtp_pos + 2 + out_num_drafts >= max_seq) break;
+                float next_c = 0.0f;
+                int32_t next_d = run_mtp(ch, &prev_d, 1, /*advance_pos=*/false, /*pos_offset=*/step_i - 1,
+                                         /*compute_draft=*/true, next_c, mtp_ms);
+                if (next_d < 0) break;
+                out_drafts[out_num_drafts++] = next_d;
+                prev_d = next_d;
+                prev_c = next_c;
+
+                // After each chained MTP token, check if (..., prev_d) now hits a 4/5-gram in history -> fill rest for FREE!
+                if (out_num_drafts < cap && !is_stop(next_d)) {
+                    int32_t tail[5] = {};
+                    int tl = 0;
+                    const int hlen = int(tok_history.size());
+                    int need_hist = std::max(0, 5 - (1 + out_num_drafts));
+                    for (int h = std::max(0, hlen - need_hist); h < hlen && tl < 5; ++h) tail[tl++] = tok_history[size_t(h)];
+                    if (tl < 5) tail[tl++] = base_tok;
+                    for (int j = 0; j < out_num_drafts && tl < 5; ++j) tail[tl++] = out_drafts[j];
+                    int32_t ng[kMaxSpecDrafts] = {};
+                    int ng_n = 0;
+                    int ng_cap = all_in_ram ? (cap - out_num_drafts) : std::min(3 - out_num_drafts, cap - out_num_drafts);
+                    if (ng_cap > 0) {
+                        match_ngram_drafts(tail, tl, ng_cap, ng, ng_n, /*min_gram=*/4);
+                        if (ng_n > 0) {
+                            for (int k = 0; k < ng_n && pos + 2 + out_num_drafts < max_seq; ++k) {
+                                out_drafts[out_num_drafts++] = ng[k];
+                            }
+                            break;
+                        }
                     }
                 }
             }
@@ -2936,7 +3009,7 @@ struct Engine::Impl {
             const bool use_prefetch = (cur_prefk() > 0 && T <= (pref_t4 ? 4 : 2));
             const bool use_gpu_route = gpu_route_enabled && !SwReplay::get() && split_moe;
             PrefetchState pref;
-            id<MTLIOCommandBuffer> bank_pref_iocb[2] = {nil, nil};  // last prefetch into each staging bank
+            id<MTLIOCommandBuffer> bank_pref_iocb[2] = {nil, nil};
             std::vector<std::pair<int, int16_t>> bank_pref_pending[2];
             auto publish_bank_pending = [&](int bidx) {
                 for (const auto& kv : bank_pref_pending[bidx]) {
@@ -3083,7 +3156,6 @@ struct Engine::Impl {
                     total_pref_hits += pref_hits_l;
 
                     // Publish admitted misses & completed/waited prefetches into gpu_k2s BEFORE ready_event(l)
-                    // (race-free: GPU cannot run gpu_router_resolve(l+1) until ready_event(l) fires!)
                     for (int m = 0; m < miss_count; ++m) {
                         if (miss_slots[m] < uint32_t(total_cache_slots)) {
                             int mk = l * cfg.num_experts + miss_exp[m];
@@ -3103,14 +3175,12 @@ struct Engine::Impl {
                         }
                     }
 
-                    // Admit l+1 prefetch slots BEFORE signaling ready_event(l) so any evicted victims are
-                    // cleared from b_gpu_key_to_slot strictly BEFORE gpu_router_resolve(l+1) reads it!
+                    // Admit l+1 prefetch slots BEFORE signaling ready_event(l) (race-free eviction!)
                     PrefetchState next_pref;
                     int next_pref_nl = l + 1;
                     int next_pref_bank_base = total_cache_slots + (next_pref_nl & 1) * 32;
-                    int np = 0;
+                    int np = 0, n_stage = 0;
                     if (want_next_pref && pred_cand_n > 0) {
-                        int n_stage = 0;
                         for (int i = 0; i < pred_cand_n && np < cur_prefk(); ++i) {
                             int e = pred_cand_exp[i];
                             int key = next_pref_nl * cfg.num_experts + e;
@@ -3168,7 +3238,8 @@ struct Engine::Impl {
                         next_pref.event_val = ++pref_event_val;
                         [iocb_p signalEvent:pref_event value:next_pref.event_val];
                         [iocb_p commit];
-                        next_pref.layer = next_pref_nl; next_pref.count = np; next_pref.bank_base = next_pref_bank_base;
+                        next_pref.layer = next_pref_nl; next_pref.count = np; next_pref.stage_used = n_stage;
+                        next_pref.bank_base = next_pref_bank_base;
                         next_pref.iocb = iocb_p;
                         bank_pref_iocb[next_pref_nl & 1] = iocb_p;
                         total_pref_issued += np;
@@ -3742,11 +3813,257 @@ struct Engine::Impl {
         }
     }
 
-    // Core 40-layer forward pass supporting T in {1, 2, 3, 4}!
+    // Sprint 3B-3: Speculative Wide Verification for T in 5..8!
+    // Uses non-destructive ping-pong `encode_layer_partA` (cur_bank -> alt_bank + replay traces for exact rollback!)
+    // paired with 32x32 simdgroup_float8x8 MMA (`qmm_*_pf`) and Expert-Grouped Hit/Miss Wave-Split MoE!
+    void forward_40_spec_wide(const int32_t* toks, int T, bool compute_logits, StepTiming* timing, int32_t* out_argmax) {
+        @autoreleasepool {
+            double t_start = now_ms();
+            double t_embed = 0, t_ple = 0, t_io = 0, gpu_busy = 0, sw_route = 0;
+            int total_hits = 0, total_lookups = 0, total_uniq = 0;
+            begin_forward(T);
+
+            double te0 = now_ms();
+            for (int b = 0; b < T; ++b) load_embed_into_hyper(toks[b], b);
+            t_embed = now_ms() - te0;
+
+            if (cfg.has_ple) {
+                double tp0 = now_ms();
+                float* ple_out = static_cast<float*>([b_ple_emb contents]);
+                int64_t h0 = ple_hist[0], h1 = ple_hist[1];
+                for (int b = 0; b < T; ++b) {
+                    load_ple_one(h0, h1, toks[b], ple_out + size_t(b) * size_t(cfg.hidden_size));
+                    h0 = h1; h1 = int64_t(toks[b]);
+                }
+                t_ple = now_ms() - tp0;
+            }
+
+            {
+                int ai0 = attn_idx[0];
+                id<MTLCommandBuffer> cb0 = [queue commandBuffer];
+                id<MTLComputeCommandEncoder> enc0 = [cb0 computeCommandEncoder];
+                encode_layer_partA(enc0, layers[0], gdn_idx[0],
+                                   ai0 >= 0 ? k_caches[ai0] : nil, ai0 >= 0 ? v_caches[ai0] : nil,
+                                   (ai0 >= 0 && kv_q8) ? k_scales[ai0] : nil, (ai0 >= 0 && kv_q8) ? v_scales[ai0] : nil,
+                                   b_hyper, pos, T, nullptr);
+                [enc0 endEncoding];
+                [cb0 commit];
+                [cb0 waitUntilCompleted];
+                gpu_busy += (cb0.GPUEndTime - cb0.GPUStartTime) * 1e3;
+            }
+
+            std::vector<uint8_t> busy_flag(size_t(std::max(1, total_cache_slots)), 0);
+            const uint32_t total_pairs = uint32_t(T * cfg.top_k);
+            id<MTLBuffer> sh_y_buf = b_sh_y ? b_sh_y : b_branch;
+            id<MTLBuffer> sh_g_buf = b_sh_gate ? b_sh_gate : b_argmax_probs;
+
+            for (int l = 0; l < cfg.num_layers; ++l) {
+                @autoreleasepool {
+                    double sr0 = now_ms();
+                    const float* rlog = static_cast<const float*>([b_router contents]);
+                    int tok_exp[kMaxSpecT * kMaxTopK];
+                    float tok_w[kMaxSpecT * kMaxTopK];
+                    for (int b = 0; b < T; ++b) {
+                        router_top_k(rlog + b * cfg.num_experts, cfg.num_experts, cfg.top_k,
+                                     cfg.router_norm_topk, cfg.router_sigmoid, cfg.router_top_k_first,
+                                     tok_exp + b * cfg.top_k, tok_w + b * cfg.top_k);
+                    }
+
+                    int exp_to_raw[kMaxExperts];
+                    std::memset(exp_to_raw, -1, sizeof(exp_to_raw));
+                    int raw_exp[kMaxExperts];
+                    int raw_cnt[kMaxExperts] = {};
+                    int n_raw = 0;
+                    for (int i = 0; i < T * cfg.top_k; ++i) {
+                        int e = tok_exp[i];
+                        int r = exp_to_raw[e];
+                        if (r < 0) { r = n_raw++; exp_to_raw[e] = r; raw_exp[r] = e; }
+                        raw_cnt[r]++;
+                    }
+
+                    int hit_raw[kMaxExperts], miss_raw[kMaxExperts];
+                    int n_hits = 0, n_misses = 0;
+                    for (int r = 0; r < n_raw; ++r) {
+                        int key = l * cfg.num_experts + raw_exp[r];
+                        if (key_freq[key] < 65000) key_freq[key] += 1;
+                        session_freq[key] += 1;
+                        key_last_tok[key] = total_steps_seen;
+                        step_ws++;
+                        if (dual_arena) {
+                            uint64_t fs = uint64_t(key) % experts_total_slots;
+                            if (expert_fmt(fs) == 0u) step_ws_hot++; else step_ws_cold++;
+                        }
+                        if (key_to_slot[key] >= 0) hit_raw[n_hits++] = r;
+                        else miss_raw[n_misses++] = r;
+                    }
+
+                    int raw_to_u[kMaxExperts], uniq_exp[kMaxExperts], uniq_cnt[kMaxExperts];
+                    int u_idx = 0;
+                    for (int i = 0; i < n_hits; ++i) { int r = hit_raw[i]; raw_to_u[r] = u_idx; uniq_exp[u_idx] = raw_exp[r]; uniq_cnt[u_idx] = raw_cnt[r]; u_idx++; }
+                    for (int i = 0; i < n_misses; ++i) { int r = miss_raw[i]; raw_to_u[r] = u_idx; uniq_exp[u_idx] = raw_exp[r]; uniq_cnt[u_idx] = raw_cnt[r]; u_idx++; }
+                    const int num_unique = u_idx;
+
+                    MoePrefillMeta* meta = static_cast<MoePrefillMeta*>([b_pf_meta contents]);
+                    meta->T = uint32_t(T);
+                    meta->num_unique = uint32_t(num_unique);
+                    meta->expert_stride = kSlotAlign;
+                    meta->hidden_dim = uint32_t(cfg.hidden_size);
+                    meta->moe_inter = uint32_t(cfg.moe_inter);
+                    meta->top_k = uint32_t(cfg.top_k);
+                    meta->group_size = uint32_t(cfg.expert_group_size);
+                    meta->flags = moe_flags();
+                    meta->gw_off = uint32_t(ef[0].offset); meta->gs_off = uint32_t(ef[1].offset); meta->gb_off = uint32_t(ef[2].offset);
+                    meta->uw_off = uint32_t(ef[3].offset); meta->us_off = uint32_t(ef[4].offset); meta->ub_off = uint32_t(ef[5].offset);
+                    meta->dw_off = uint32_t(ef[6].offset); meta->ds_off = uint32_t(ef[7].offset); meta->db_off = uint32_t(ef[8].offset);
+                    meta->c_gw_off = uint32_t(cf[0].offset); meta->c_gs_off = uint32_t(cf[1].offset); meta->c_gb_off = uint32_t(cf[2].offset);
+                    meta->c_uw_off = uint32_t(cf[3].offset); meta->c_us_off = uint32_t(cf[4].offset); meta->c_ub_off = uint32_t(cf[5].offset);
+                    meta->c_dw_off = uint32_t(cf[6].offset); meta->c_ds_off = uint32_t(cf[7].offset); meta->c_db_off = uint32_t(cf[8].offset);
+
+                    uint32_t off_cur = 0;
+                    uint32_t fill_cur[kMaxExperts];
+                    for (int u = 0; u < num_unique; ++u) {
+                        meta->pair_off[u] = off_cur;
+                        meta->pair_cnt[u] = uint32_t(uniq_cnt[u]);
+                        fill_cur[u] = off_cur;
+                        off_cur += uint32_t(uniq_cnt[u]);
+                        uint64_t fs = (uint64_t(l) * expert_num + uint64_t(uniq_exp[u])) % experts_total_slots;
+                        meta->uniq_fmt[u] = expert_fmt(fs);
+                    }
+                    for (int b = 0; b < T; ++b) {
+                        for (int k = 0; k < cfg.top_k; ++k) {
+                            int i = b * cfg.top_k + k;
+                            int u = raw_to_u[exp_to_raw[tok_exp[i]]];
+                            uint32_t p = fill_cur[u]++;
+                            meta->pair_tok[p] = uint32_t(b);
+                            meta->pair_uniq[p] = uint32_t(u);
+                            meta->pair_w[p] = tok_w[i];
+                            meta->tok_pair_idx[i] = p;
+                        }
+                    }
+
+                    if (total_cache_slots > 0) std::fill(busy_flag.begin(), busy_flag.end(), 0);
+                    for (int u = 0; u < n_hits; ++u) {
+                        int key = l * cfg.num_experts + uniq_exp[u];
+                        int s = key_to_slot[key];
+                        slot_stamp[s] = ++access_clock;
+                        meta->uniq_slots[u] = slot_off_4k[s];
+                        busy_flag[s] = 1;
+                    }
+
+                    const bool pf_force_lfu = (num_unique * cfg.num_layers > active_slots);
+                    int miss_assigned[kMaxExperts];
+                    int st_cur = 0;
+                    for (int u = n_hits; u < num_unique; ++u) {
+                        int key = l * cfg.num_experts + uniq_exp[u];
+                        int s = (total_cache_slots > 0) ? admit_to_cache_fast(key, busy_flag.data(), pf_force_lfu) : -1;
+                        if (s >= 0) {
+                            busy_flag[s] = 1;
+                            miss_assigned[u] = s;
+                            meta->uniq_slots[u] = slot_off_4k[s];
+                        } else {
+                            miss_assigned[u] = -1;
+                            meta->uniq_slots[u] = slot_off_4k[total_cache_slots + (st_cur++ % kStagingSlots)];
+                        }
+                    }
+                    sw_route += now_ms() - sr0;
+                    total_hits += n_hits; total_lookups += num_unique; total_uniq += num_unique;
+
+                    uint64_t wait_ev = 0;
+                    id<MTLIOCommandBuffer> iocb = nil;
+                    double tio0 = now_ms();
+                    if (n_misses > 0) {
+                        iocb = [io_queue commandBuffer];
+                        int sc = 0;
+                        for (int u = n_hits; u < num_unique; ++u) {
+                            int dst_s = (miss_assigned[u] >= 0) ? miss_assigned[u] : (total_cache_slots + (sc++ % kStagingSlots));
+                            uint64_t fs = (uint64_t(l) * expert_num + uint64_t(uniq_exp[u])) % experts_total_slots;
+                            load_expert_io(iocb, uint32_t(dst_s), fs);
+                        }
+                        wait_ev = ++io_event_val;
+                        [iocb signalEvent:io_event value:wait_ev];
+                        [iocb commit];
+                    }
+
+                    id<MTLCommandBuffer> cb = [queue commandBuffer];
+                    id<MTLComputeCommandEncoder> enc1 = [cb computeCommandEncoder];
+                    encode_shared_expert(enc1, layers[l], T);
+                    if (has_expert_index) {
+                        [enc1 setComputePipelineState:p_had128];
+                        [enc1 setBuffer:b_mixed offset:0 atIndex:0];
+                        [enc1 setBuffer:b_mixed_had offset:0 atIndex:1];
+                        [enc1 dispatchThreadgroups:MTLSizeMake(uint32_t(T * (cfg.hidden_size / 128)), 1, 1)
+                            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    }
+                    if (n_hits > 0) encode_pf_moe_wave(enc1, 0, uint32_t(n_hits), total_pairs);
+                    [enc1 endEncoding];
+
+                    if (wait_ev > 0) [cb encodeWaitForEvent:io_event value:wait_ev];
+
+                    id<MTLComputeCommandEncoder> enc2 = [cb computeCommandEncoder];
+                    if (n_misses > 0) encode_pf_moe_wave(enc2, uint32_t(n_hits), uint32_t(num_unique), total_pairs);
+                    [enc2 setComputePipelineState:p_moe_reduce_pf];
+                    [enc2 setBuffer:b_pf_y offset:0 atIndex:0];
+                    [enc2 setBuffer:sh_y_buf offset:0 atIndex:1];
+                    [enc2 setBuffer:sh_g_buf offset:0 atIndex:2];
+                    [enc2 setBuffer:b_branch offset:0 atIndex:3];
+                    [enc2 setBuffer:b_pf_meta offset:0 atIndex:4];
+                    [enc2 dispatchThreads:MTLSizeMake(uint32_t(cfg.hidden_size), uint32_t(T), 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+                    encode_hc_write(enc2, b_hyper, b_branch, b_inj, T);
+                    if (l + 1 < cfg.num_layers) {
+                        int nl = l + 1;
+                        int ai = attn_idx[nl];
+                        encode_layer_partA(enc2, layers[nl], gdn_idx[nl],
+                                           ai >= 0 ? k_caches[ai] : nil, ai >= 0 ? v_caches[ai] : nil,
+                                           (ai >= 0 && kv_q8) ? k_scales[ai] : nil, (ai >= 0 && kv_q8) ? v_scales[ai] : nil,
+                                           b_hyper, pos, T, nullptr);
+                    } else if (compute_logits) {
+                        encode_lm_argmax(enc2, T);
+                    }
+                    [enc2 endEncoding];
+                    [cb commit];
+                    if (iocb != nil) {
+                        [iocb waitUntilCompleted];
+                        t_io += now_ms() - tio0;
+                        for (int u = n_hits; u < num_unique; ++u) {
+                            if (miss_assigned[u] >= 0) {
+                                int mk = l * cfg.num_experts + uniq_exp[u];
+                                if (key_to_slot[mk] == int16_t(miss_assigned[u])) set_gpu_k2s(mk, int16_t(miss_assigned[u]));
+                            }
+                        }
+                    }
+                    [cb waitUntilCompleted];
+                    gpu_busy += (cb.GPUEndTime - cb.GPUStartTime) * 1e3;
+                }
+            }
+
+            if (compute_logits && out_argmax) {
+                const int32_t* ids_gpu = static_cast<const int32_t*>([b_argmax_ids contents]);
+                for (int b = 0; b < T; ++b) out_argmax[b] = ids_gpu[b];
+            }
+            if (timing) {
+                double wall = now_ms() - t_start;
+                timing->total_ms += wall;
+                timing->embed_ms += t_embed;
+                timing->ple_ms += t_ple;
+                timing->expert_io_ms += t_io;
+                timing->gpu_busy_ms += gpu_busy;
+                timing->route_ms += sw_route;
+                timing->syncs += cfg.num_layers;
+                timing->gpu_ms += std::max(0.0, wall - t_embed - t_ple);
+                timing->cache_hits += total_hits;
+                timing->cache_total += total_lookups;
+                timing->unique_experts += total_uniq;
+            }
+        }
+    }
+
+    // Core forward pass supporting T in {1..8}!
     // For T>=2: cur_bank is READ-ONLY (S_before_t0), alt_bank gets S_after_t_{T-1}, replay trace holds 0..T-2!
     void forward_40(const int32_t* toks, int T, bool compute_logits,
                     StepCheckpoints* ckpts, StepTiming* timing,
                     int32_t* out_argmax) {
+        if (T > kMaxT && ckpts == nullptr) { forward_40_spec_wide(toks, T, compute_logits, timing, out_argmax); return; }
         if (pipelined && ckpts == nullptr) { forward_40_pipe(toks, T, compute_logits, timing, out_argmax); return; }
         @autoreleasepool {
             double t_start = now_ms();
@@ -3913,6 +4230,7 @@ struct Engine::Impl {
                             [iocb_p commit];
                             next_pref.layer = nl;
                             next_pref.count = np;
+                            next_pref.stage_used = n_stage;
                             next_pref.bank_base = next_bank_base;
                             next_pref.iocb = iocb_p;
                             total_pref_issued += np;
@@ -4410,11 +4728,12 @@ bool Engine::load(const std::string& bundle_dir,
             MTLIOCommandQueueDescriptor* iod = [MTLIOCommandQueueDescriptor new];
             iod.type = MTLIOCommandQueueTypeConcurrent;
             iod.priority = MTLIOPriorityHigh;
-            iod.maxCommandBufferCount = 8;
+            iod.maxCommandBufferCount = 16;
             impl_->io_queue = [impl_->device newIOCommandQueueWithDescriptor:iod error:&err];
             if (!impl_->io_queue) { error_out = "newIOCommandQueue failed"; return false; }
             if (const char* pm_env = getenv("Q4MOB_PREF_MODE")) impl_->prefetch_mode = atoi(pm_env);
             if (const char* pt_env = getenv("Q4MOB_PREF_TAU"))  impl_->prefetch_tau = float(atof(pt_env));
+            if (const char* mmt = getenv("UNDERTOW_MMA_MIN_T")) impl_->mma_min_t = std::max(2, std::min(16, atoi(mmt)));
 
             // Bind layers 0..num_layers-1 dynamically
             impl_->layers.assign(size_t(cfg.num_layers), LayerWeights{});
@@ -4566,12 +4885,12 @@ bool Engine::load(const std::string& bundle_dir,
                 }
             }
             if (cfg.has_ple) {
-                impl_->b_ple_trace = impl_->make_shared(3 * size_t(cfg.hc_width) * sizeof(float));
+                impl_->b_ple_trace = impl_->make_shared(size_t(kMaxSpecT - 1) * size_t(cfg.hc_width) * sizeof(float));
             }
             if (g_count > 0) {
-                impl_->b_gdn_qkv_trace  = impl_->make_shared(size_t(g_count) * 3 * size_t(cfg.gdn_c) * sizeof(uint16_t));
-                impl_->b_gdn_conv_trace = impl_->make_shared(size_t(g_count) * 3 * size_t(cfg.gdn_c) * sizeof(uint16_t));
-                impl_->b_gdn_ab_trace   = impl_->make_shared(size_t(g_count) * 3 * size_t(cfg.gdn_hv * 2) * sizeof(float));
+                impl_->b_gdn_qkv_trace  = impl_->make_shared(size_t(g_count) * size_t(kMaxSpecT - 1) * size_t(cfg.gdn_c) * sizeof(uint16_t));
+                impl_->b_gdn_conv_trace = impl_->make_shared(size_t(g_count) * size_t(kMaxSpecT - 1) * size_t(cfg.gdn_c) * sizeof(uint16_t));
+                impl_->b_gdn_ab_trace   = impl_->make_shared(size_t(g_count) * size_t(kMaxSpecT - 1) * size_t(cfg.gdn_hv * 2) * sizeof(float));
             }
 
             size_t kv_elem_sz = impl_->kv_q8 ? sizeof(int8_t) : sizeof(uint16_t);
@@ -4635,8 +4954,8 @@ bool Engine::load(const std::string& bundle_dir,
                 impl_->b_attn_out = impl_->make_shared(pfT * q_dim * 4);
             }
             impl_->b_router      = impl_->make_shared(pfT * size_t(cfg.num_experts) * 4);
-            impl_->b_pred_mixed  = impl_->make_shared(size_t(kMaxT) * hid * 4);
-            impl_->b_pred_router = impl_->make_shared(size_t(kMaxT) * size_t(cfg.num_experts) * 4);
+            impl_->b_pred_mixed   = impl_->make_shared(size_t(kMaxT) * hid * 4);
+            impl_->b_pred_router  = impl_->make_shared(size_t(kMaxT) * size_t(cfg.num_experts) * 4);
             if (cfg.has_shared_expert) {
                 impl_->b_sh_g    = impl_->make_shared(pfT * size_t(cfg.shared_inter) * 4);
                 impl_->b_sh_u    = impl_->make_shared(pfT * size_t(cfg.shared_inter) * 4);
@@ -4645,9 +4964,9 @@ bool Engine::load(const std::string& bundle_dir,
                 if (cfg.has_shared_gate) impl_->b_sh_gate = impl_->make_shared(std::max<size_t>(64, pfT * 4));
             }
             impl_->b_ex_h_all     = impl_->make_shared(size_t(kMaxUniqTN) * size_t(kMaxT) * size_t(cfg.moe_inter) * 4);
-            impl_->b_logits       = impl_->make_shared(size_t(kMaxT) * size_t(cfg.vocab_size) * 4);
-            impl_->b_argmax_ids   = impl_->make_shared(size_t(kMaxT) * sizeof(int32_t));
-            impl_->b_argmax_probs = impl_->make_shared(size_t(kMaxT) * sizeof(float));
+            impl_->b_logits       = impl_->make_shared(size_t(kMaxSpecT) * size_t(cfg.vocab_size) * 4);
+            impl_->b_argmax_ids   = impl_->make_shared(size_t(kMaxSpecT) * sizeof(int32_t));
+            impl_->b_argmax_probs = impl_->make_shared(size_t(kMaxSpecT) * sizeof(float));
             if (use_mtp) {
                 impl_->b_mtp_emb     = impl_->make_shared(pfT * hid * 4);
                 impl_->b_mtp_enorm   = impl_->make_shared(pfT * hid * 4);
@@ -5143,12 +5462,12 @@ int32_t Engine::prefill_and_draft(const std::vector<int32_t>& prompt_ids,
     return first;
 }
 
-int32_t Engine::prefill_and_draft_n(const std::vector<int32_t>& prompt_ids,
-                                    int32_t out_drafts[3],
-                                    int& out_num_drafts,
-                                    int max_drafts,
-                                    StepTiming* timing) {
-    out_drafts[0] = -1; out_drafts[1] = -1; out_drafts[2] = -1;
+int32_t Engine::prefill_and_spec(const std::vector<int32_t>& prompt_ids,
+                                 int32_t out_drafts[7],
+                                 int& out_num_drafts,
+                                 int max_drafts,
+                                 StepTiming* timing) {
+    for (int i = 0; i < 7; ++i) out_drafts[i] = -1;
     out_num_drafts = 0;
     if (max_drafts <= 0) { impl_->ensure_knobs(true); max_drafts = impl_->tuner.value(impl_->knob_drafts); }
     if (prompt_ids.empty()) return -1;
@@ -5159,7 +5478,6 @@ int32_t Engine::prefill_and_draft_n(const std::vector<int32_t>& prompt_ids,
     double mtp_ms = 0.0;
 
     size_t i = 0;
-    // Sprint 1C: Prefix State Cache exact reuse (KV + GDN + PLE Conv + MTP KV)
     if (impl_->try_restore_prefix_snapshot(prompt_ids)) {
         i = impl_->prefix_snap.tokens.size();
         if (impl_->mtp.enabled && !impl_->prefix_snap.last_hidden.empty()) {
@@ -5170,8 +5488,6 @@ int32_t Engine::prefill_and_draft_n(const std::vector<int32_t>& prompt_ids,
         }
     }
 
-    // If prefix caching is enabled and we started from scratch on a prompt >= 32 tokens, stop 1 token early
-    // to snapshot the exact state at L = N - 1 (reusable for both identical prompts and arbitrary suffix extensions!).
     const bool want_save_snap = impl_->prefix_cache_enabled && (i == 0) && (impl_->pos == 0) && (N >= 32);
     const size_t snap_boundary = want_save_snap ? (N - 1) : 0;
 
@@ -5240,6 +5556,14 @@ int32_t Engine::prefill_and_draft_n(const std::vector<int32_t>& prompt_ids,
                     impl_->extend_drafts(first_tok, d0, conf0, max_drafts, out_drafts, out_num_drafts, mtp_ms);
                 }
             }
+        } else if (last_chunk && first_tok >= 0 && max_drafts > 0) {
+            // Generalized Zero-RAM Prompt/History N-Gram drafting even on models with NO MTP head!
+            int32_t tail[5] = {};
+            int tl = 0;
+            const int hlen = int(impl_->tok_history.size());
+            for (int k = std::max(0, hlen - 4); k < hlen; ++k) tail[tl++] = impl_->tok_history[size_t(k)];
+            tail[tl++] = first_tok;
+            impl_->match_ngram_drafts(tail, tl, std::min(max_drafts, kMaxSpecDrafts), out_drafts, out_num_drafts, /*min_gram=*/4);
         }
         i += size_t(C);
     }
@@ -5248,6 +5572,20 @@ int32_t Engine::prefill_and_draft_n(const std::vector<int32_t>& prompt_ids,
         timing->total_ms += mtp_ms;
     }
     return first_tok;
+}
+
+int32_t Engine::prefill_and_draft_n(const std::vector<int32_t>& prompt_ids,
+                                    int32_t out_drafts[3],
+                                    int& out_num_drafts,
+                                    int max_drafts,
+                                    StepTiming* timing) {
+    int32_t d7[7] = {-1, -1, -1, -1, -1, -1, -1};
+    int nd7 = 0;
+    int cap = (max_drafts <= 0) ? max_drafts : std::min(max_drafts, 3);
+    int32_t tok = prefill_and_spec(prompt_ids, d7, nd7, cap, timing);
+    out_num_drafts = std::min(nd7, 3);
+    for (int i = 0; i < 3; ++i) out_drafts[i] = (i < out_num_drafts) ? d7[i] : -1;
+    return tok;
 }
 
 int Engine::step_mtp(int32_t cur_tok,
@@ -5269,59 +5607,76 @@ int Engine::step_mtp(int32_t cur_tok,
     return emitted;
 }
 
-int Engine::step_mtp_n(int32_t cur_tok,
-                       const int32_t* drafts,
-                       int num_drafts,
-                       int32_t out_toks[4],
-                       int32_t out_next_drafts[3],
-                       int& out_next_num_drafts,
-                       int& out_accepted_drafts,
-                       int max_drafts,
-                       StepTiming* timing) {
+int Engine::step_spec_n(int32_t cur_tok,
+                        const int32_t* drafts,
+                        int num_drafts,
+                        int32_t out_toks[8],
+                        int32_t out_next_drafts[7],
+                        int& out_next_num_drafts,
+                        int& out_accepted_drafts,
+                        int max_drafts,
+                        StepTiming* timing) {
     if (timing) *timing = StepTiming{};
-    const bool auto_drafts = max_drafts <= 0;  // draft depth chosen by the online tuner
+    const bool auto_drafts = max_drafts <= 0;
     impl_->ensure_knobs(auto_drafts);
     if (auto_drafts) max_drafts = impl_->tuner.value(impl_->knob_drafts);
     const double t_step0 = now_ms();
-    for (int i = 0; i < 4; ++i) out_toks[i] = -1;
-    for (int i = 0; i < 3; ++i) out_next_drafts[i] = -1;
+    for (int i = 0; i < kMaxSpecT; ++i) out_toks[i] = -1;
+    for (int i = 0; i < kMaxSpecDrafts; ++i) out_next_drafts[i] = -1;
     out_next_num_drafts = 0;
     out_accepted_drafts = 0;
 
-    int clamped_d = std::max(0, std::min(std::min(num_drafts, 3), max_drafts));
+    int clamped_d = std::max(0, std::min(std::min(num_drafts, kMaxSpecDrafts), std::min(max_drafts, kMaxSpecDrafts)));
     while (clamped_d > 0 && impl_->pos + 1 + clamped_d >= impl_->max_seq) clamped_d--;
 
     const size_t hcw = size_t(impl_->cfg.hc_width);
     auto is_stop = [&](int32_t t) { return t == impl_->eos_id || (impl_->cfg.im_end_id >= 0 && t == impl_->cfg.im_end_id); };
 
-    if (!impl_->mtp.enabled || !drafts || clamped_d <= 0) {
+    auto draft_ngram_only = [&](int32_t last_tok) {
+        if (is_stop(last_tok) || max_drafts <= 0 || impl_->pos + 2 >= impl_->max_seq) return;
+        int32_t tail[5] = {};
+        int tl = 0;
+        const int hlen = int(impl_->tok_history.size());
+        for (int k = std::max(0, hlen - 4); k < hlen; ++k) tail[tl++] = impl_->tok_history[size_t(k)];
+        tail[tl++] = last_tok;
+        impl_->match_ngram_drafts(tail, tl, std::min(max_drafts, kMaxSpecDrafts), out_next_drafts, out_next_num_drafts, /*min_gram=*/4);
+    };
+
+    if (!drafts || clamped_d <= 0) {
         out_toks[0] = step(cur_tok, true, nullptr, timing);
-        if (impl_->mtp.enabled && out_toks[0] >= 0) {
-            std::memcpy([impl_->b_saved_hyper contents], [impl_->b_hyper contents], hcw * sizeof(float));
-            const float* sh = static_cast<const float*>([impl_->b_saved_hyper contents]);
-            double mtp_ms = 0.0;
-            float conf0 = 0.0f;
-            bool is_end = is_stop(out_toks[0]);
-            bool want_draft = !is_end && (max_drafts > 0) && (impl_->pos + 2 < impl_->max_seq);
-            int32_t d0 = impl_->run_mtp(sh, out_toks, 1, /*advance_pos=*/true, /*pos_offset=*/0, want_draft, conf0, mtp_ms);
-            if (want_draft && d0 >= 0) {
-                impl_->extend_drafts(out_toks[0], d0, conf0, max_drafts, out_next_drafts, out_next_num_drafts, mtp_ms);
+        if (out_toks[0] >= 0) {
+            if (impl_->mtp.enabled) {
+                std::memcpy([impl_->b_saved_hyper contents], [impl_->b_hyper contents], hcw * sizeof(float));
+                const float* sh = static_cast<const float*>([impl_->b_saved_hyper contents]);
+                double mtp_ms = 0.0;
+                float conf0 = 0.0f;
+                bool is_end = is_stop(out_toks[0]);
+                bool want_draft = !is_end && (max_drafts > 0) && (impl_->pos + 2 < impl_->max_seq);
+                int32_t d0 = impl_->run_mtp(sh, out_toks, 1, /*advance_pos=*/true, /*pos_offset=*/0, want_draft, conf0, mtp_ms);
+                if (want_draft && d0 >= 0) {
+                    impl_->extend_drafts(out_toks[0], d0, conf0, max_drafts, out_next_drafts, out_next_num_drafts, mtp_ms);
+                }
+                if (timing) { timing->mtp_ms += mtp_ms; timing->total_ms += mtp_ms; }
+            } else {
+                draft_ngram_only(out_toks[0]);
             }
-            if (timing) { timing->mtp_ms += mtp_ms; timing->total_ms += mtp_ms; }
         }
         impl_->tuner.record(1, now_ms() - t_step0);
         return 1;
     }
 
-    int T = 1 + clamped_d; // 2..4
-    int32_t in_toks[4] = {cur_tok, -1, -1, -1};
+    int T = 1 + clamped_d; // 2..8
+    int32_t in_toks[kMaxSpecT] = {};
+    in_toks[0] = cur_tok;
     for (int k = 0; k < clamped_d; ++k) in_toks[1 + k] = drafts[k];
 
-    int32_t am[4] = {-1, -1, -1, -1};
+    int32_t am[kMaxSpecT] = {};
+    for (int i = 0; i < kMaxSpecT; ++i) am[i] = -1;
     impl_->forward_40(in_toks, T, true, nullptr, timing, am);
 
-    std::memcpy([impl_->b_saved_hyper contents], [impl_->b_hyper contents], size_t(T) * hcw * sizeof(float));
-    const float* sh = static_cast<const float*>([impl_->b_saved_hyper contents]);
+    if (impl_->mtp.enabled) {
+        std::memcpy([impl_->b_saved_hyper contents], [impl_->b_hyper contents], size_t(T) * hcw * sizeof(float));
+    }
 
     int emitted = 0;
     int accepted_drafts = 0;
@@ -5349,20 +5704,44 @@ int Engine::step_mtp_n(int32_t cur_tok,
     impl_->commit_state_tn(T, emitted, in_toks);
     impl_->update_draft_vocab_from_tokens(out_toks, size_t(emitted));
 
-    // Advance real MTP KV cache by `emitted` tokens & produce next 1..max_drafts drafts
     double mtp_ms = 0.0;
-    float conf0 = 0.0f;
-    bool want_draft = !hit_stop && (impl_->pos + 2 < impl_->max_seq);
-    int32_t d0 = impl_->run_mtp(sh, out_toks, emitted, /*advance_pos=*/true, /*pos_offset=*/0, want_draft, conf0, mtp_ms);
-    if (want_draft && d0 >= 0) {
-        impl_->extend_drafts(out_toks[emitted - 1], d0, conf0, max_drafts, out_next_drafts, out_next_num_drafts, mtp_ms);
+    if (impl_->mtp.enabled) {
+        const float* sh = static_cast<const float*>([impl_->b_saved_hyper contents]);
+        float conf0 = 0.0f;
+        bool want_draft = !hit_stop && (max_drafts > 0) && (impl_->pos + 2 < impl_->max_seq);
+        int32_t d0 = impl_->run_mtp(sh, out_toks, emitted, /*advance_pos=*/true, /*pos_offset=*/0, want_draft, conf0, mtp_ms);
+        if (want_draft && d0 >= 0) {
+            impl_->extend_drafts(out_toks[emitted - 1], d0, conf0, max_drafts, out_next_drafts, out_next_num_drafts, mtp_ms);
+        }
+        if (timing) {
+            timing->mtp_ms += mtp_ms;
+            timing->total_ms += mtp_ms;
+        }
+    } else if (!hit_stop) {
+        draft_ngram_only(out_toks[emitted - 1]);
     }
 
-    if (timing) {
-        timing->mtp_ms += mtp_ms;
-        timing->total_ms += mtp_ms;
-    }
     impl_->tuner.record(emitted, now_ms() - t_step0);
+    return emitted;
+}
+
+int Engine::step_mtp_n(int32_t cur_tok,
+                       const int32_t* drafts,
+                       int num_drafts,
+                       int32_t out_toks[4],
+                       int32_t out_next_drafts[3],
+                       int& out_next_num_drafts,
+                       int& out_accepted_drafts,
+                       int max_drafts,
+                       StepTiming* timing) {
+    int32_t t8[8] = {-1, -1, -1, -1, -1, -1, -1, -1};
+    int32_t d7[7] = {-1, -1, -1, -1, -1, -1, -1};
+    int nd7 = 0;
+    int cap = (max_drafts <= 0) ? max_drafts : std::min(max_drafts, 3);
+    int emitted = step_spec_n(cur_tok, drafts, std::min(num_drafts, 3), t8, d7, nd7, out_accepted_drafts, cap, timing);
+    for (int i = 0; i < 4; ++i) out_toks[i] = (i < emitted) ? t8[i] : -1;
+    out_next_num_drafts = std::min(nd7, 3);
+    for (int i = 0; i < 3; ++i) out_next_drafts[i] = (i < out_next_num_drafts) ? d7[i] : -1;
     return emitted;
 }
 

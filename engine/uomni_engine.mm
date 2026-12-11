@@ -15,6 +15,7 @@
 #include <unistd.h>
 #include <mach/mach.h>
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -2201,7 +2202,13 @@ const char* kVoiceSystemPrompt =
 struct Engine::Impl {
     Options opt;
     uint64_t requests = 0;  // per-request Thinker sampling stream
-    std::vector<int32_t> prefix_ids;  // system-turn tokens whose KV is still valid in the Thinker cache
+    // Rows whose KV is valid in the Thinker cache at positions 0..kv_ids.size(): token ids, input embeddings (audio
+    // rows are compared by value, so a new prompt reuses exactly the rows it shares) and accept-layer hidden (the
+    // Talker reads the user turns of the whole dialogue). With Options::conversation they are also the dialogue.
+    std::vector<int32_t> kv_ids;
+    std::vector<float> kv_embeds, kv_hidden;
+    bool dialogue = false;  // the next call continues kv_ids as a conversation
+    std::atomic<bool> cancel{false};
     Ctx ctx;
     NSDictionary* config = nil;
     Slab aut_slab, c2w_slab;
@@ -2360,13 +2367,8 @@ std::vector<float> Engine::encode_audio(const std::vector<float>& mel, uint32_t 
     return out;
 }
 
-std::vector<int32_t> Engine::build_prompt(uint32_t n_audio) const {
-    // Qwen3-Omni chat template, system text + one user turn holding one audio clip, generation prompt open.
-    const q4mob::Tokenizer& t = impl_->tok;
-    std::string pad;
-    for (uint32_t i = 0; i < n_audio; ++i) pad += "<|audio_pad|>";
-    std::string text = "<|im_start|>system\n" + impl_->opt.system_prompt + "<|im_end|>\n<|im_start|>user\n" +
-                       "<|audio_start|>" + pad + "<|audio_end|><|im_end|>\n<|im_start|>assistant\n";
+// Chat-template text to ids: special tokens by exact text, plain spans through BPE.
+static std::vector<int32_t> template_ids(const q4mob::Tokenizer& t, const std::string& text) {
     std::vector<int32_t> ids;
     size_t i = 0;
     while (i < text.size()) {  // special tokens by exact text, plain spans through BPE
@@ -2382,6 +2384,17 @@ std::vector<int32_t> Engine::build_prompt(uint32_t n_audio) const {
     }
     return ids;
 }
+static std::string system_turn(const std::string& prompt) { return "<|im_start|>system\n" + prompt + "<|im_end|>\n"; }
+static std::string user_audio_turn(uint32_t n_audio) {  // one user turn holding one audio clip, generation prompt open
+    std::string pad;
+    for (uint32_t i = 0; i < n_audio; ++i) pad += "<|audio_pad|>";
+    return "<|im_start|>user\n<|audio_start|>" + pad + "<|audio_end|><|im_end|>\n<|im_start|>assistant\n";
+}
+
+std::vector<int32_t> Engine::build_prompt(uint32_t n_audio) const {
+    // Qwen3-Omni chat template, system text + one user turn holding one audio clip, generation prompt open.
+    return template_ids(impl_->tok, system_turn(impl_->opt.system_prompt) + user_audio_turn(n_audio));
+}
 
 std::vector<float> Engine::thinker_embed(int32_t id) {
     Impl& m = *impl_;
@@ -2394,7 +2407,24 @@ std::vector<float> Engine::thinker_embed(int32_t id) {
     return out;
 }
 
-void Engine::thinker_reset() { impl_->thinker.reset(); impl_->prefix_ids.clear(); }
+void Engine::thinker_reset() {
+    impl_->thinker.reset();
+    impl_->kv_ids.clear();
+    impl_->kv_embeds.clear();
+    impl_->kv_hidden.clear();
+    impl_->dialogue = false;
+}
+void Engine::reset_conversation() { impl_->dialogue = false; }
+void Engine::cancel(bool on) { impl_->cancel = on; }
+double Engine::warm() {
+    if (!impl_->aut_loaded) return 0;
+    double t = now_ms();
+    std::vector<float> silence(8000, 0.f);
+    uint32_t T = 0, n = 0;
+    auto mel = this->mel(silence, T);
+    encode_audio(mel, T, n);
+    return now_ms() - t;
+}
 void Engine::thinker_step(const float* emb, float* logits, float* accept_hidden) {
     impl_->thinker.step(emb, logits, nullptr, accept_hidden ? (int)impl_->accept_layer : -1, accept_hidden);
 }
@@ -2566,13 +2596,74 @@ bool Engine::speech_to_speech(const std::vector<float>& wav16k, const std::strin
     auto audio = encode_audio(mel, T_mel, n_audio);
     out = Reply{};
     m.st.at_audio_ms = now_ms() - t_start;
-    out.ids = build_prompt(n_audio);
+
+    // Prompt = head + the new user turn. The head is the system turn, or with conversation memory the dialogue so far
+    // (its rows are still in the Thinker KV). Oldest turns are dropped while the next answer would not fit in max_seq:
+    // the Thinker needs prompt + max_tokens rows, the Talker reads every user turn of the dialogue (HF
+    // _get_talker_user_parts) plus room for talker_reserve frames.
+    const int32_t im_start = m.cfg_int(m.config, "im_start_token_id"), user_tok = m.cfg_int(m.config, "user_token_id");
+    const uint32_t cap = m.opt.max_seq;
+    std::vector<int32_t> head;
+    std::vector<float> head_emb, head_hid;
+    std::vector<int32_t> tail;
+    if (m.opt.conversation && m.dialogue && !m.kv_ids.empty()) {
+        head = m.kv_ids;
+        head_emb = m.kv_embeds;
+        head_hid = m.kv_hidden;
+        tail = template_ids(m.tok, std::string(head.back() == eos ? "" : "<|im_end|>") + "\n" + user_audio_turn(n_audio));
+        auto user_rows = [&](const std::vector<int32_t>& ids) {  // rows inside user turns
+            uint32_t n = 0;
+            bool in_user = false;
+            for (size_t p = 0; p < ids.size(); ++p) {
+                if (ids[p] == im_start) in_user = p + 1 < ids.size() && ids[p + 1] == user_tok;
+                n += in_user;
+            }
+            return n;
+        };
+        const uint32_t new_user = user_rows(template_ids(m.tok, user_audio_turn(n_audio)));
+        const uint32_t frames_room = std::min(max_frames, m.opt.talker_reserve);
+        for (;;) {
+            bool fits = head.size() + tail.size() + max_tokens <= cap && user_rows(head) + new_user + 9 + frames_room <= cap;
+            std::vector<uint32_t> turns;  // im_start of each user turn
+            for (size_t p = 0; p + 1 < head.size(); ++p) if (head[p] == im_start && head[p + 1] == user_tok) turns.push_back((uint32_t)p);
+            m.st.turns = (uint32_t)turns.size();
+            if (fits || turns.empty()) break;
+            uint32_t a0 = turns[0], a1 = turns.size() > 1 ? turns[1] : (uint32_t)head.size();
+            if (a1 == head.size()) {  // dropping the last turn: the head becomes the system turn, closed as usual
+                head.resize(a0);
+                head_emb.resize((size_t)a0 * Dt);
+                head_hid.resize((size_t)a0 * Dt);
+                tail = template_ids(m.tok, user_audio_turn(n_audio));
+            } else {
+                head.erase(head.begin() + a0, head.begin() + a1);
+                head_emb.erase(head_emb.begin() + (size_t)a0 * Dt, head_emb.begin() + (size_t)a1 * Dt);
+                head_hid.erase(head_hid.begin() + (size_t)a0 * Dt, head_hid.begin() + (size_t)a1 * Dt);
+            }
+            m.st.dropped_turns++;
+        }
+    } else {
+        head = template_ids(m.tok, system_turn(m.opt.system_prompt));
+        head_emb.resize((size_t)head.size() * Dt);
+        head_hid.assign((size_t)head.size() * Dt, 0.f);
+        for (size_t p = 0; p < head.size(); ++p) {
+            auto e = thinker_embed(head[p]);
+            memcpy(&head_emb[p * Dt], e.data(), Dt * 4);
+        }
+        tail = template_ids(m.tok, user_audio_turn(n_audio));
+    }
+    const uint32_t H = (uint32_t)head.size();
+    out.ids = head;
+    out.ids.insert(out.ids.end(), tail.begin(), tail.end());
     out.prompt_len = (uint32_t)out.ids.size();
     const uint32_t P = out.prompt_len;
+    if (P + 1 >= cap) { err = "question too long for max_seq"; return false; }
+    max_tokens = std::min(max_tokens, cap - P);
     uint32_t ai = 0;
-    out.thinker_embeds.assign((size_t)P * Dt, 0.f);
-    out.thinker_hidden.assign((size_t)P * Dt, 0.f);
-    for (uint32_t p = 0; p < P; ++p) {
+    out.thinker_embeds = std::move(head_emb);
+    out.thinker_hidden = std::move(head_hid);
+    out.thinker_embeds.resize((size_t)P * Dt, 0.f);
+    out.thinker_hidden.resize((size_t)P * Dt, 0.f);
+    for (uint32_t p = H; p < P; ++p) {
         float* dst = &out.thinker_embeds[(size_t)p * Dt];
         if (out.ids[p] == audio_id) {
             if (ai >= n_audio) { err = "more audio_pad tokens than AuT rows"; return false; }
@@ -2583,27 +2674,25 @@ bool Engine::speech_to_speech(const std::vector<float>& wav16k, const std::strin
         }
     }
 
-    // Thinker prefill. The system turn is the same for every question (the voice prompt is ~250 tokens, +0.25-0.4 s
-    // of first audio when recomputed), so its KV stays in the cache and only the rows after it are prefilled. Rows
-    // below S are never written by a later request that shares the prefix, so the reuse is exact.
+    // Thinker prefill of the rows not already in the KV: the head's rows that match the cache (ids, and audio rows by
+    // value) keep their KV, so the system turn (~300 tokens, +0.25-0.4 s of first audio when recomputed) and the
+    // dialogue so far are not recomputed. A dropped turn shifts the rows after it, which are then prefilled again
+    // from their stored input embeddings. Rows below the reuse point are never written by this request: exact.
     std::vector<float> logits(V);
     double t0 = now_ms();
-    uint32_t S = 0;
-    {
-        const int32_t im_start = m.cfg_int(m.config, "im_start_token_id");
-        for (uint32_t p = 1, seen = 0; p < P; ++p)
-            if (out.ids[p] == im_start && ++seen == 1) { S = p; break; }
-    }
-    const bool reuse = S > 0 && m.prefix_ids.size() == S && std::equal(m.prefix_ids.begin(), m.prefix_ids.end(), out.ids.begin());
+    uint32_t R = 0;
+    while (R < H && R < m.kv_ids.size() && head[R] == m.kv_ids[R] &&
+           (head[R] != audio_id || !memcmp(&out.thinker_embeds[(size_t)R * Dt], &m.kv_embeds[(size_t)R * Dt], Dt * 4)))
+        ++R;
+    for (uint32_t p = 0; p < R; ++p)  // hidden of reused rows (the Talker reads earlier user turns)
+        memcpy(&out.thinker_hidden[(size_t)p * Dt], &m.kv_hidden[(size_t)p * Dt], Dt * 4);
     m.thinker.reset();
-    if (reuse) {
-        m.thinker.pos = S;
-        thinker_prefill(&out.thinker_embeds[(size_t)S * Dt], P - S, logits.data(), &out.thinker_hidden[(size_t)S * Dt]);
-    } else {
-        thinker_prefill(out.thinker_embeds.data(), P, logits.data(), out.thinker_hidden.data());
-        m.prefix_ids.assign(out.ids.begin(), out.ids.begin() + S);
-    }
-    m.st.prefix_reused = reuse ? S : 0;
+    m.thinker.pos = R;
+    thinker_prefill(&out.thinker_embeds[(size_t)R * Dt], P - R, logits.data(), &out.thinker_hidden[(size_t)R * Dt]);
+    m.st.prefix_reused = R;
+    m.kv_ids.resize(R);  // rows from R on now hold this request's KV; set in full once it finishes
+    m.kv_embeds.resize((size_t)R * Dt);
+    m.kv_hidden.resize((size_t)R * Dt);
     m.st.at_prefill_ms = now_ms() - t_start;
     m.st.thinker_prefill_ms = now_ms() - t0;
     m.st.prompt_tokens = P;
@@ -2638,6 +2727,7 @@ bool Engine::speech_to_speech(const std::vector<float>& wav16k, const std::strin
     t0 = now_ms();
     if (!talker_prefix(out.ids, P, out.thinker_hidden, out.thinker_embeds, speaker, out.talker_in, a, err)) return false;
     const uint32_t L = (uint32_t)(out.talker_in.size() / Dk);
+    max_frames = std::min(max_frames, cap > L + 2 ? cap - L - 2 : 0u);  // + the frame computed after codec EOS
     std::vector<float> clog(KV);
     m.talker.reset();
     m.talker.prefill(out.talker_in.data(), L, clog.data(), nullptr, -1, nullptr);
@@ -2773,6 +2863,7 @@ bool Engine::speech_to_speech(const std::vector<float>& wav16k, const std::strin
         return true;
     };
     for (uint32_t f = 0; f < max_frames; ++f) {
+        if (m.cancel) { m.st.cancelled = true; break; }
         while (!think_done && out.ids.size() - P < f + 2) think_one();  // frame f reads answer token f + 1
         fill_trailing();
         id<MTLCommandBuffer> cb;
@@ -2786,8 +2877,10 @@ bool Engine::speech_to_speech(const std::vector<float>& wav16k, const std::strin
         if (!more) { [cb waitUntilCompleted]; prev = nil; m.st.talker_eos = true; break; }
     }
     if (prev && !finish((uint32_t)(out.codes.size() / 16), prev)) m.st.talker_eos = true;
-    while (!think_done) think_one();
-    emit((uint32_t)(out.codes.size() / 16));
+    if (!m.st.cancelled) {
+        while (!think_done) think_one();
+        emit((uint32_t)(out.codes.size() / 16));
+    }
     if (m.talker.prof && !out.codes.empty()) {
         double F = (double)(out.codes.size() / 16);
         fprintf(stderr, "[prof] frame GPU: picks+CodePredictor %.2f ms, Talker %.2f ms\n", m.prof_cp / F, m.prof_tk / F);
@@ -2805,6 +2898,11 @@ bool Engine::speech_to_speech(const std::vector<float>& wav16k, const std::strin
     m.st.talker_misses = m.talker.misses;
     out.text = decode_text(std::vector<int32_t>(out.ids.begin() + P, out.ids.end()));
     if (m.opt.verbose) fprintf(stderr, "[uomni] thinker: %s\n", out.text.c_str());
+    // every row of out.ids went through the Thinker (generated tokens included), so they are the KV now
+    m.kv_ids = out.ids;
+    m.kv_embeds = out.thinker_embeds;
+    m.kv_hidden = out.thinker_hidden;
+    m.dialogue = m.opt.conversation;
     m.mark();
     return true;
 }

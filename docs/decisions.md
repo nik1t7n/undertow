@@ -823,3 +823,54 @@ a cheap tail guard driven by the Talker itself (stop when the codec EOS probabil
 moving the live node to `bundle_t8.uomni` and the new binary. Not deployed: the Studio voice node still runs the old
 binary with `bundle.uomni`; only the shared kernel source there was updated, and the old binary was checked to give a
 bit-identical answer with it.
+
+## D23. Undertow-Omni voice P1: conversation memory, warm-up when the mic opens, barge-in, a voice screen that explains itself
+
+Goal (Nikita, 2026-12-11, through the main architect): test the new Russian voice as a real conversation, GPT-4o
+Voice style. Three gaps: every question was a fresh dialogue; the first answer after ~10 s of quiet started 0.35-0.45 s
+later (D19); the screen was a button with captions and per-turn timings.
+
+Memory, in the engine. HF builds the Talker input from every user turn of the dialogue and only the last assistant
+turn (`_get_talker_user_parts` over the whole sequence), so a multi-turn prompt needs no new protocol, only the
+dialogue's rows. The engine now remembers which rows are in the Thinker KV (ids, input embeddings, accept-layer hidden)
+and every prompt is "head + new user turn": the head is the system turn, or with `Options::conversation` (serve mode)
+the dialogue so far. The rows of the head that match the cache are not prefilled: ids compared, audio rows compared by
+value, so the reuse is exact by construction and the old system-turn reuse (D19) is the same rule's simplest case. When
+the next answer would not fit in `max_seq` (Thinker: prompt + max_tokens; Talker: all user rows + 9 + 750 frames of
+room) the oldest whole turns are dropped and the rows after them are prefilled again from their stored embeddings. An
+answer cut by a cancel stays in the dialogue and is closed with `<|im_end|>` before the next question. Alternatives
+rejected: re-sending the dialogue's audio from the app (re-encodes every past question, upload grows with the
+dialogue); a KV cache per session (one user, one dialogue at a time; New Chat starts a new id and the old one is
+never resumed).
+
+Serve mode reads stdin on its own thread, so `{"t":"cancel"}` reaches the engine during an answer (checked before
+every audio frame), `{"t":"warm"}` runs the audio encoder on 0.5 s of silence (skipped within 3 s of other GPU work),
+and the question carries `session`: the same id continues, another id starts fresh. undertowd: `session_id` in
+`/v1/voice/chat`, `POST /v1/voice/warm` (answers at once, starts the engine if it is not running, skipped while an
+answer runs), `POST /v1/voice/cancel`, and a listener that disconnects cancels its answer.
+
+Spot test on the Studio (serve engine and undertowd on a test port, `say` Russian questions, bundle_t8):
+
+| check | result |
+|---|---|
+| "Меня зовут Никита" ... 3 turns later "Как меня зовут?" | "Тебя зовут Никита." |
+| the same question in a new session | "Я не знаю, как тебя зовут..." |
+| "Три самые высокие горы" -> "А подробнее про первую" | answers about Everest |
+| first audio, turns 2-4 (only the new turn prefilled) | 0.28-0.40 s (turn 1 after load 0.87 s) |
+| after 12 s idle, no warm / warm when the mic opens | 0.60 s / 0.33 s (warm 451 ms, while the user talks) |
+| barge-in after the first chunk, then a follow-up | answer stopped, follow-up answered in context |
+| max_seq 1000 (forces drops) | oldest turns dropped, +50-70 ms re-prefill, the dropped fact is forgotten |
+
+App (VoiceChat.swift). A living orb in the middle is the whole control: it breathes at rest, follows the mic level while
+listening, turns while the model thinks and follows the loudness of the played answer (a tap on the output mixer)
+while speaking; colour and motion carry the state, no captions. Click or Space: listen, send, or cut the answer and
+listen at once (barge-in); Esc stops everything. The mic stops by itself 0.9 s after speech ends (noise floor learned in
+the first 0.3 s, speech is 10 dB above it, so a quiet room and a noisy one both work), gives up after 12 s without
+speech, cuts at 60 s. Pressing the mic sends the warm-up. The answers stay as plain text above the orb, older ones
+faded. Telemetry (first audio, realtime, Thinker tok/s, turns and cached tokens) sits behind a top-bar pill, New Chat
+(the pen, Cmd-N) starts a new session id.
+
+Not done on purpose: voice barge-in while the answer plays (needs echo cancellation, or the mic hears the answer);
+truncating the remembered answer to what was actually heard; a push-to-talk hotkey outside the app.
+Deploy: the live node (:7842) still runs the D19 engine; `/Users/Shared/uomni/switch_live.sh` switches it (and
+`--rollback` restores it), run only on Nikita's word.

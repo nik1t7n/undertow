@@ -106,6 +106,8 @@ struct ContentView: View {
         .onReceive(NotificationCenter.default.publisher(for: .utowNewItem)) { _ in
             if workspaceMode == .image {
                 imgVM.newCanvas()
+            } else if workspaceMode == .voice {
+                voiceVM.newConversation()
             } else {
                 vm.newChat()
                 composerFocused = true
@@ -422,8 +424,12 @@ struct ContentView: View {
 
             HStack(spacing: 8) {
                 Spacer().frame(width: 70)  // Voice has no sidebar: always clear the window buttons
+                MacIconButton(systemName: "square.and.pencil", tooltip: "New Chat (⌘N)") {
+                    voiceVM.newConversation()
+                }
                 workspaceModeSwitcher
                 Spacer()
+                VoiceTelemetryPill(voiceVM: voiceVM)
                 MacIconButton(systemName: vm.settings.theme.icon, tooltip: "Theme: \(vm.settings.theme.rawValue.capitalized) (⌘⇧L)") {
                     vm.settings.theme = vm.settings.theme.next
                     vm.saveSettings()

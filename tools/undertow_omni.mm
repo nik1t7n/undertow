@@ -11,6 +11,10 @@
 #import <Foundation/Foundation.h>
 #include "uomni_engine.h"
 #include <cmath>
+#include <condition_variable>
+#include <deque>
+#include <mutex>
+#include <thread>
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -223,34 +227,106 @@ static void parity(Engine& eng, const std::string& ref, const std::vector<float>
     line("Code2Wav chunk 50/25", compare(w_chunk.data(), rwav.data(), std::min(w_chunk.size(), rwav.size())));
 }
 
-// ---- Serve mode (D19): the model stays loaded; one JSON request per stdin line, events as stdout lines ----
-// in:  {"id": "...", "wav": "/path/question.wav", "max_tokens": 400, "max_frames": 1500, "speaker": "ethan"}
-// out: @@UOMNI {"t":"ready"} once, then per request {"t":"text"}, {"t":"audio","pcm":base64 int16 LE 24 kHz} chunks,
-//      and {"t":"done", stats} or {"t":"error"}. undertowd turns these into the /v1/voice/chat SSE stream.
+// ---- Serve mode (D19, D23): the model stays loaded; one JSON request per stdin line, events as stdout lines ----
+// in:  {"id": "...", "wav": "/path/question.wav", "session": "...", "max_tokens": 400, "max_frames": 1500,
+//       "speaker": "ethan"}            a question; the same "session" as the previous question continues that dialogue
+//      {"t": "cancel", "id": "..."}    stop that question's answer now (barge-in); the part already said stays
+//      {"t": "warm"}                   a small GPU job, sent when the user starts talking (first GPU job after quiet)
+//      {"t": "reset"}                  forget the dialogue
+// out: @@UOMNI {"t":"ready"} once, then per question {"t":"text"}, {"t":"audio","pcm":base64 int16 LE 24 kHz} chunks,
+//      and {"t":"done", stats} or {"t":"error"}; {"t":"warm","ms"} per warm. undertowd turns these into SSE streams.
+// A reader thread takes stdin, so a cancel reaches the engine while an answer runs.
+static std::mutex g_out_mu;
 static void emit_event(NSDictionary* d) {
     NSData* j = [NSJSONSerialization dataWithJSONObject:d options:0 error:nil];
+    std::lock_guard<std::mutex> g(g_out_mu);
     printf("@@UOMNI %.*s\n", (int)j.length, (const char*)j.bytes);
     fflush(stdout);
 }
 
 static int serve(Engine& eng, const std::string& default_speaker, uint32_t def_tokens, uint32_t def_frames) {
+    std::mutex mu;
+    std::condition_variable cv;
+    std::deque<NSDictionary*> queue;
+    std::string running;  // id of the question being answered
+    bool eof = false;
+    std::thread reader([&]() {
+        char buf[1 << 16];
+        while (fgets(buf, sizeof buf, stdin)) {
+            @autoreleasepool {
+                NSData* raw = [NSData dataWithBytes:buf length:strlen(buf)];
+                NSDictionary* req = [NSJSONSerialization JSONObjectWithData:raw options:0 error:nil];
+                if (![req isKindOfClass:[NSDictionary class]]) continue;
+                std::lock_guard<std::mutex> g(mu);
+                if ([req[@"t"] isEqual:@"cancel"]) {  // a cancel for a question still queued drops it there
+                    std::string id = [req[@"id"] ?: @"" UTF8String];
+                    if (!running.empty() && (id.empty() || id == running)) eng.cancel();
+                    for (auto it = queue.begin(); it != queue.end();)
+                        it = (!id.empty() && id == [(*it)[@"id"] ?: @"" UTF8String]) ? queue.erase(it) : it + 1;
+                    continue;
+                }
+                queue.push_back(req);
+            }
+            cv.notify_one();
+        }
+        std::lock_guard<std::mutex> g(mu);
+        eof = true;
+        cv.notify_one();
+    });
+    reader.detach();
+
     emit_event(@{@"t": @"ready"});
-    std::string line;
-    char buf[1 << 16];
-    while (fgets(buf, sizeof buf, stdin)) {
+    std::string session;
+    double last_gpu = 0;  // end of the last GPU job: a warm right after one is skipped
+    for (;;) {
+        NSDictionary* req = nil;
+        {
+            std::unique_lock<std::mutex> g(mu);
+            cv.wait(g, [&] { return eof || !queue.empty(); });
+            if (queue.empty()) break;
+            req = queue.front();
+            queue.pop_front();
+            if (!req[@"t"] || [req[@"t"] isEqual:@"ask"]) {
+                running = [req[@"id"] ?: @"" UTF8String];
+                eng.cancel(false);
+            }
+        }
         @autoreleasepool {
-            line = buf;
-            NSData* raw = [NSData dataWithBytes:line.data() length:line.size()];
-            NSDictionary* req = [NSJSONSerialization JSONObjectWithData:raw options:0 error:nil];
-            if (![req isKindOfClass:[NSDictionary class]]) continue;
             NSString* rid = req[@"id"] ?: @"";
+            NSString* t = req[@"t"] ?: @"ask";
+            if ([t isEqual:@"warm"]) {
+                bool fresh = now_ms() - last_gpu < 3000;
+                double ms = fresh ? 0 : eng.warm();
+                if (!fresh) last_gpu = now_ms();
+                emit_event(@{@"t": @"warm", @"id": rid, @"ms": @(ms), @"skipped": @(fresh)});
+                continue;
+            }
+            if ([t isEqual:@"reset"]) {
+                eng.reset_conversation();
+                session.clear();
+                emit_event(@{@"t": @"reset", @"id": rid});
+                continue;
+            }
+            std::string sess = req[@"session"] ? [req[@"session"] UTF8String] : "";
+            if (sess.empty() || sess != session) eng.reset_conversation();  // a new dialogue
+            session = sess;
             std::string path = [req[@"wav"] ?: @"" UTF8String];
             std::string speaker = req[@"speaker"] ? [req[@"speaker"] UTF8String] : default_speaker;
             uint32_t mt = req[@"max_tokens"] ? [req[@"max_tokens"] unsignedIntValue] : def_tokens;
             uint32_t mf = req[@"max_frames"] ? [req[@"max_frames"] unsignedIntValue] : def_frames;
             std::string err;
             std::vector<float> wav;
-            if (!read_audio_16k(path, wav, err)) { emit_event(@{@"t": @"error", @"id": rid, @"message": @(err.c_str())}); continue; }
+            auto finish = [&]() {
+                std::lock_guard<std::mutex> g(mu);
+                running.clear();
+                eng.cancel(false);
+                last_gpu = now_ms();
+            };
+            if (!read_audio_16k(path, wav, err)) {
+                emit_event(@{@"t": @"error", @"id": rid, @"message": @(err.c_str())});
+                finish();
+                continue;
+            }
             double t0 = now_ms();
             Reply r;
             auto audio = [&](const float* pcm, size_t n) {
@@ -261,7 +337,9 @@ static int serve(Engine& eng, const std::string& default_speaker, uint32_t def_t
                              @"at_ms": @((int)(now_ms() - t0))});
             };
             auto text = [&](const std::string& s) { emit_event(@{@"t": @"text", @"id": rid, @"text": @(s.c_str())}); };
-            if (!eng.speech_to_speech(wav, speaker, mt, mf, r, err, audio, text)) {
+            bool ok = eng.speech_to_speech(wav, speaker, mt, mf, r, err, audio, text);
+            finish();
+            if (!ok) {
                 emit_event(@{@"t": @"error", @"id": rid, @"message": @(err.c_str())});
                 continue;
             }
@@ -269,7 +347,7 @@ static int serve(Engine& eng, const std::string& default_speaker, uint32_t def_t
             double wall = now_ms() - t0, audio_s = r.wav.size() / 24000.0;
             emit_event(@{@"t": @"done", @"id": rid, @"text": @(r.text.c_str()), @"question_s": @(wav.size() / 16000.0),
                          @"audio_s": @(audio_s), @"wall_ms": @(wall), @"first_audio_ms": @(s.first_audio_ms),
-                         @"prefill_ms_per_tok": @(s.thinker_prefill_ms / std::max(1u, s.prompt_tokens)),
+                         @"prefill_ms_per_tok": @(s.thinker_prefill_ms / std::max(1u, s.prompt_tokens - s.prefix_reused)),
                          @"decode_tok_s": @(1000.0 * s.gen_tokens / std::max(1.0, s.thinker_decode_ms)),
                          @"frame_ms": @(s.frame_ms / std::max(1u, s.frames)), @"realtime_x": @(audio_s * 1000.0 / std::max(1.0, wall)),
                          @"peak_fp_gib": @(s.peak_footprint_mib / 1024.0), @"prompt_tokens": @(s.prompt_tokens),
@@ -277,7 +355,8 @@ static int serve(Engine& eng, const std::string& default_speaker, uint32_t def_t
                          @"at_prefill_ms": @(s.at_prefill_ms), @"at_talker_ms": @(s.at_talker_ms),
                          @"at_frames_ms": @(s.at_frames_ms), @"first_c2w_ms": @(s.first_c2w_ms),
                          @"gen_tokens": @(s.gen_tokens), @"frames": @(s.frames), @"thinker_eos": @(s.thinker_eos),
-                         @"talker_eos": @(s.talker_eos)});
+                         @"talker_eos": @(s.talker_eos), @"turns": @(s.turns), @"dropped_turns": @(s.dropped_turns),
+                         @"cancelled": @(s.cancelled)});
         }
     }
     return 0;
@@ -324,6 +403,7 @@ int main(int argc, char** argv) {
         std::vector<float> wav;
         if (serve_mode) {
             opt.verbose = false;
+            opt.conversation = true;
             if (!custom_system) opt.system_prompt = kVoiceSystemPrompt;  // live voice chat: the model card's prompt
             Engine eng;
             if (!eng.load(bundle, opt, err)) { emit_event(@{@"t": @"error", @"message": @(err.c_str())}); return 1; }

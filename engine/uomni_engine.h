@@ -44,6 +44,11 @@ struct Options {
     bool map_cold = true;  // audio encoder and Talker/CodePredictor slab as file-backed mmap, not private copies (D19)
     bool cp_q8 = true;  // CodePredictor weights as Q8 (packed at load from BF16); false keeps BF16 (D19)
     bool verbose = true;
+    // Conversation memory (serve mode): every speech_to_speech call continues the dialogue, its question and answer
+    // stay in the Thinker KV and the next question is prefilled after them; the oldest turns are dropped when the
+    // next one would not fit in max_seq. Off: each call is a fresh single-turn dialogue (CLI, parity, benchmarks).
+    bool conversation = false;
+    uint32_t talker_reserve = 750;  // frames (60 s of speech) kept free in the Talker KV when dropping old turns
 };
 
 // The model card's system prompt for spoken interaction (Qwen3-Omni-30B-A3B-Instruct README, audio-visual chat):
@@ -55,7 +60,9 @@ struct Stats {
     double mel_ms = 0, aut_ms = 0;
     double thinker_prefill_ms = 0, thinker_decode_ms = 0;
     uint32_t prompt_tokens = 0, gen_tokens = 0;
-    uint32_t prefix_reused = 0;  // system-prompt rows whose KV was reused instead of prefilled
+    uint32_t prefix_reused = 0;  // rows (system turn, earlier dialogue) whose KV was reused instead of prefilled
+    uint32_t turns = 0, dropped_turns = 0;  // earlier dialogue turns in this prompt, and turns dropped to fit max_seq
+    bool cancelled = false;
     double talker_prefill_ms = 0, frame_ms = 0;  // frame_ms: Talker + CodePredictor, one GPU command buffer per frame
     double first_audio_ms = 0;                    // call start (question received) -> first audio chunk ready
     // milestones on the way to the first audio, ms from call start: audio encoded, Thinker prefill done, Talker
@@ -129,6 +136,15 @@ public:
     void codes_embed_sum(const int32_t codes[16], float* sum_emb);
     // Codes [frames, 16] -> 24 kHz samples. chunk = new frames per decode call, left_context frames re-decoded.
     std::vector<float> code2wav(const std::vector<int32_t>& codes, uint32_t chunk, uint32_t left_context);
+
+    // Conversation memory (Options::conversation): forget the dialogue; the system turn's KV stays reusable.
+    void reset_conversation();
+    // Thread-safe: stops the running speech_to_speech at the next token or frame. The answer so far stays in the
+    // dialogue (the user heard part of it), closed with im_end by the next question.
+    void cancel(bool on = true);  // false clears a pending cancel (the front end does it between requests)
+    // A small GPU job (the audio encoder on 0.5 s of silence): the first GPU job after ~10 s of quiet costs 350-500 ms
+    // more (D19), so a front end runs this while the user is still talking. Returns its wall time in ms.
+    double warm();
 
     std::string decode_text(const std::vector<int32_t>& ids) const;
     const Stats& stats() const;

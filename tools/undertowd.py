@@ -15,10 +15,14 @@ Usage:
     --shader ./engine/udit_kernels.metal \
     --omni-bin ./undertow_omni --omni-bundle /path/bundle.uomni   # optional: voice chat (Qwen3-Omni)
 
-Voice: POST /v1/voice/chat {"wav_b64": question audio (WAV, m4a/AAC, CAF, AIFF, FLAC or MP3), "speaker"?, "max_tokens"?}
-streams SSE events: job, status, text (answer text, as soon as the model has written it), audio (base64 int16 LE
-PCM, 24 kHz mono, played as it arrives), done (timings) or error. The Omni engine runs as one warm `--serve`
-process started on the first voice request and stopped after --omni-idle-sec without requests.
+Voice: POST /v1/voice/chat {"wav_b64": question audio (WAV, m4a/AAC, CAF, AIFF, FLAC or MP3), "session_id"?,
+"speaker"?, "max_tokens"?} streams SSE events: job, status, text (answer text, as soon as the model has written it),
+audio (base64 int16 LE PCM, 24 kHz mono, played as it arrives), done (timings) or error. Questions with the same
+session_id as the previous one continue that dialogue (the engine keeps it in its KV cache); another id starts a new one.
+POST /v1/voice/warm {} answers at once and runs a small GPU job (or starts the engine) while the user is still talking.
+POST /v1/voice/cancel {} stops the answer being spoken (barge-in); the part already said stays in the dialogue.
+The Omni engine runs as one warm `--serve` process started on the first voice request and stopped after
+--omni-idle-sec without requests.
 """
 from __future__ import annotations
 
@@ -179,6 +183,8 @@ class OmniWorker:
     def __init__(self, bin_path: Path, bundle: Path, extra: list[str], idle_sec: float):
         self.bin_path, self.bundle, self.extra, self.idle_sec = bin_path, bundle, extra, idle_sec
         self.lock = threading.Lock()  # one answer at a time: the engine streams one conversation turn
+        self.stdin_lock = threading.Lock()  # cancel lines are written while an answer streams
+        self.current = ""  # id of the question being answered
         self.proc: subprocess.Popen | None = None
         self.last_used = time.time()
         threading.Thread(target=self._reaper, daemon=True).start()
@@ -218,6 +224,48 @@ class OmniWorker:
                 except Exception:
                     continue
 
+    def _send(self, line: dict):
+        assert self.proc and self.proc.stdin
+        with self.stdin_lock:
+            self.proc.stdin.write(json.dumps(line) + "\n")
+            self.proc.stdin.flush()
+
+    def cancel(self) -> bool:
+        """Stops the answer being spoken now (the engine checks between tokens and audio frames)."""
+        rid = self.current
+        if not rid or not self.proc or self.proc.poll() is not None:
+            return False
+        try:
+            self._send({"t": "cancel", "id": rid})
+        except (BrokenPipeError, OSError):
+            return False
+        return True
+
+    def warm(self) -> str:
+        """Called when the user starts talking: starts the engine, or runs a small GPU job (the first GPU job after
+        ~10 s of quiet costs 350-500 ms more, D19). Returns at once; skipped while an answer is running."""
+        if not self.lock.acquire(blocking=False):
+            return "busy"
+        state = "warming" if self.proc and self.proc.poll() is None else "loading"
+
+        def run():
+            try:
+                if not self.proc or self.proc.poll() is not None:
+                    self._start()
+                    return
+                self._send({"t": "warm", "id": "warm"})
+                for ev in self._events():
+                    if ev.get("t") in ("warm", "error"):
+                        break
+                self.last_used = time.time()
+            except Exception:
+                pass
+            finally:
+                self.lock.release()
+
+        threading.Thread(target=run, daemon=True).start()
+        return state
+
     def ask(self, wav_path: Path, req: dict, on_status):
         """Yields engine events for one question (caller holds no lock; this method takes it)."""
         with self.lock:
@@ -228,13 +276,12 @@ class OmniWorker:
                     yield {"t": "error", "message": err}
                     return
             rid = uuid.uuid4().hex[:12]
-            line = {"id": rid, "wav": str(wav_path)}
+            line = {"id": rid, "wav": str(wav_path), "session": str(req.get("session_id", ""))}
             for k in ("speaker", "max_tokens", "max_frames"):
                 if k in req:
                     line[k] = req[k]
-            assert self.proc and self.proc.stdin
-            self.proc.stdin.write(json.dumps(line) + "\n")
-            self.proc.stdin.flush()
+            self.current = rid
+            self._send(line)
             for ev in self._events():
                 if ev.get("id") not in (None, rid):
                     continue
@@ -244,6 +291,7 @@ class OmniWorker:
             else:
                 yield {"t": "error", "message": "engine stopped"}
                 self.proc = None
+            self.current = ""
             self.last_used = time.time()
 
 
@@ -383,6 +431,18 @@ class UndertowHandler(http.server.BaseHTTPRequestHandler):
             self._handle_voice_chat()
             return
 
+        if path in ("/v1/voice/warm", "/v1/voice/cancel"):
+            omni = self.state.omni
+            if not omni or not omni.available:
+                self._send_json(404, {"error": "Voice is not configured on this node"})
+                return
+            self._read_json()
+            if path.endswith("warm"):
+                self._send_json(200, {"state": omni.warm()})
+            else:
+                self._send_json(200, {"cancelled": omni.cancel()})
+            return
+
         self._send_json(404, {"error": "Not found"})
 
     def _handle_voice_chat(self):
@@ -405,7 +465,7 @@ class UndertowHandler(http.server.BaseHTTPRequestHandler):
             shutil.rmtree(job_dir, ignore_errors=True)
             self._send_json(400, {"error": "Invalid base64 wav_b64"})
             return
-        opts = {k: req[k] for k in ("speaker", "max_tokens", "max_frames") if k in req}
+        opts = {k: req[k] for k in ("speaker", "max_tokens", "max_frames", "session_id") if k in req}
 
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream; charset=utf-8")
@@ -422,7 +482,8 @@ class UndertowHandler(http.server.BaseHTTPRequestHandler):
             try:
                 self._write_sse(event, data)
             except (BrokenPipeError, ConnectionResetError):
-                client_gone = True  # the engine finishes the answer; its events are dropped
+                client_gone = True  # the listener left (barge-in or closed app): stop the answer
+                omni.cancel()
 
         try:
             send("job", {"job_id": job_id, "node_name": self.state.node_name, "model_name": "Qwen3-Omni 30B-A3B"})

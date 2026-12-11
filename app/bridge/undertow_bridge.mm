@@ -82,6 +82,10 @@ void utow_reset(UtowEngineHandle* h) {
     if (h) h->engine.reset_state();
 }
 
+void utow_set_kv_q8(UtowEngineHandle* h, int enable) {
+    if (h) h->engine.set_kv_q8(enable != 0);
+}
+
 void utow_set_prefetch_k(UtowEngineHandle* h, int k) {
     if (h) h->engine.set_prefetch_k(k);
 }
@@ -92,6 +96,16 @@ void utow_set_tail_skip_rank(UtowEngineHandle* h, int rank) {
 
 void utow_save_expert_profile(UtowEngineHandle* h) {
     if (h) h->engine.save_expert_profile();
+}
+
+int utow_load_lora(UtowEngineHandle* h, const char* lora_path, float scale_override, char* err_buf, int err_cap) {
+    if (!h || !lora_path) return -1;
+    std::string err;
+    int merged = h->engine.load_lora(lora_path, err, scale_override);
+    if (merged < 0 && err_buf && err_cap > 0) {
+        std::snprintf(err_buf, size_t(err_cap), "%s", err.c_str());
+    }
+    return merged;
 }
 
 int32_t utow_step(UtowEngineHandle* h,
@@ -162,9 +176,18 @@ void utow_get_state(UtowEngineHandle* h, UtowEngineState* out) {
     if (!h) return;
     out->resident_gib   = h->engine.resident_gib();
     out->footprint_gib  = h->engine.footprint_gib();
+    out->kv_res_gib     = h->engine.kv_res_gib();
+    out->pool_res_gib   = h->engine.pool_res_gib();
     out->working_set    = h->engine.cache_working_set();
     out->active_slots   = h->engine.cache_active_slots();
     out->cap_slots      = h->cap_slots;
+    out->dual_arena     = h->engine.dual_arena_enabled() ? 1 : 0;
+    out->hot_slots      = h->engine.cache_hot_slots();
+    out->cold_slots     = h->engine.cache_cold_slots();
+    out->kv_q8          = h->engine.kv_q8() ? 1 : 0;
+    out->draft_vocab_size = h->engine.draft_vocab_size();
+    out->prefix_cache_hits  = h->engine.prefix_cache_hits();
+    out->prefix_cache_saved = h->engine.prefix_cache_saved_tokens();
     out->gov_shrinks    = h->engine.governor_shrinks();
     out->gov_grows      = h->engine.governor_grows();
     out->cache_lru      = h->engine.cache_lru() ? 1 : 0;

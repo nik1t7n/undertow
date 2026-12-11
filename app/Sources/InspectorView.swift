@@ -172,14 +172,18 @@ struct InspectorView: View {
                     Spacer()
                     HStack(spacing: 5) {
                         Circle().fill(pal.green).frame(width: 6.5, height: 6.5)
-                        Text("\(vm.activeSlots) / \(vm.capSlots) slots")
+                        if vm.dualArena {
+                            Text("\(vm.activeSlots) (\(vm.hotSlots)H+\(vm.coldSlots)C)")
+                        } else {
+                            Text("\(vm.activeSlots) / \(vm.capSlots) slots")
+                        }
                     }
                 }
                 .font(.system(size: 11.5).monospacedDigit())
                 .foregroundStyle(pal.textSecondary)
 
                 HStack {
-                    Text(String(format: "Footprint %.2f GiB", vm.footprintGiB))
+                    Text(String(format: "Footprint %.2f GiB · KV %.0f MiB", vm.footprintGiB, vm.kvResGiB * 1024.0))
                     Spacer()
                     Text("↑\(vm.govGrows)  ↓\(vm.govShrinks)")
                 }
@@ -256,6 +260,20 @@ struct InspectorView: View {
                     valueColor: vm.thermalState == 0 ? pal.green : pal.amber,
                     tipTitle: "Cache Policy and Thermal State",
                     tipBody: "LFU keeps the most frequent experts when RAM is tighter than one step's working set; LRU keeps the most recent when the cache is large. Thermal shows macOS sensor state."
+                )
+                miniStatCard(
+                    label: "Prefill · Prefix",
+                    value: vm.prefillTokS > 0 ? String(format: "%.0f/s · %d", vm.prefillTokS, vm.prefixCacheHits) : "-",
+                    valueColor: pal.textPrimary,
+                    tipTitle: "Wide Batched Prefill and Prefix Cache",
+                    tipBody: "Prompt reading speed using 32x32 MMA GEMM and expert-grouped MoE (up to 128 tokens per pass), plus count of instant prefix state cache hits."
+                )
+                miniStatCard(
+                    label: "FlashHead · KV",
+                    value: "\(vm.draftVocabSize > 0 ? "\(vm.draftVocabSize / 1000)K" : "Full") · \(vm.kvQ8Active ? "Q8" : "BF16")",
+                    valueColor: pal.textPrimary,
+                    tipTitle: "Dynamic FlashHead and KV Precision",
+                    tipBody: "Active script-aware vocabulary rows scanned by the MTP draft head (0 extra RAM, lossless verification on full vocab), and attention KV cache precision (Q8 halves KV RAM)."
                 )
             }
 
@@ -537,6 +555,65 @@ struct InspectorView: View {
                     .pickerStyle(.segmented)
                     .labelsHidden()
                     .frame(width: 126)
+                }
+
+                Rectangle().fill(pal.hairline).frame(height: 0.5)
+
+                HStack {
+                    HStack(spacing: 5) {
+                        Text("KV Cache")
+                            .font(.system(size: 12.5, weight: .medium))
+                            .foregroundStyle(pal.textPrimary)
+                        InfoTip(
+                            title: "Attention KV Cache Precision",
+                            explanation: "Q8 stores attention K/V in per-position INT8 using zero-barrier 8-simdgroup Split-KV FlashAttention, halving KV RAM and accelerating long contexts. Switch to BF16 for exact 16-bit KV."
+                        )
+                    }
+                    Spacer()
+                    Picker("", selection: Binding(
+                        get: { vm.settings.kvQ8 },
+                        set: { vm.settings.kvQ8 = $0; vm.saveSettings() }
+                    )) {
+                        Text("Q8").tag(true)
+                        Text("BF16").tag(false)
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .frame(width: 112)
+                }
+
+                Rectangle().fill(pal.hairline).frame(height: 0.5)
+
+                HStack {
+                    HStack(spacing: 5) {
+                        Text("LoRA Adapter")
+                            .font(.system(size: 12.5, weight: .medium))
+                            .foregroundStyle(pal.textPrimary)
+                        InfoTip(
+                            title: "Load-Time LoRA Merge",
+                            explanation: "Merges any MLX or HuggingFace PEFT LoRA adapter directly into quantized resident weights at model load time with zero extra RAM and zero runtime slowdown."
+                        )
+                    }
+                    Spacer()
+                    if vm.settings.loraPath.isEmpty {
+                        Button("Select...") {
+                            vm.pickLoraAdapter()
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    } else {
+                        HStack(spacing: 4) {
+                            Text(URL(fileURLWithPath: vm.settings.loraPath).lastPathComponent)
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundStyle(pal.accent)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                                .frame(maxWidth: 110, alignment: .trailing)
+                            MacIconButton(systemName: "xmark", size: 20, iconSize: 9, tooltip: "Remove LoRA adapter") {
+                                vm.clearLoraAdapter()
+                            }
+                        }
+                    }
                 }
 
                 Rectangle().fill(pal.hairline).frame(height: 0.5)

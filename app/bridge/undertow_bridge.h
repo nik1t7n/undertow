@@ -26,9 +26,18 @@ typedef struct UtowStepStats {
 typedef struct UtowEngineState {
     double resident_gib;
     double footprint_gib;
+    double kv_res_gib;
+    double pool_res_gib;
     double working_set;
     int32_t active_slots;
     int32_t cap_slots;
+    int32_t dual_arena;
+    int32_t hot_slots;
+    int32_t cold_slots;
+    int32_t kv_q8;
+    int32_t draft_vocab_size;
+    int32_t prefix_cache_hits;
+    int32_t prefix_cache_saved;
     int32_t gov_shrinks;
     int32_t gov_grows;
     int32_t cache_lru;
@@ -56,9 +65,11 @@ int utow_load(UtowEngineHandle* h,
               int err_cap);
 
 void utow_reset(UtowEngineHandle* h);
+void utow_set_kv_q8(UtowEngineHandle* h, int enable);
 void utow_set_prefetch_k(UtowEngineHandle* h, int k);
 void utow_set_tail_skip_rank(UtowEngineHandle* h, int rank);
 void utow_save_expert_profile(UtowEngineHandle* h);
+int utow_load_lora(UtowEngineHandle* h, const char* lora_path, float scale_override, char* err_buf, int err_cap);
 
 int32_t utow_step(UtowEngineHandle* h,
                   int32_t token_id,

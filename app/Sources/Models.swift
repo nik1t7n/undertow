@@ -102,6 +102,8 @@ struct EngineSettings: Codable, Equatable {
     var governorEnabled: Bool = true   // UNDERTOW_RAM_GOVERNOR=1
     var cacheCapSlots: Int = 768       // ~2.8 GiB total on Lite/Turbo resident bundle
     var maxSeq: Int = 4096             // KV context limit
+    var kvQ8: Bool = true              // Q8 per-(pos,head) KV + 8-SG Split-KV FlashAttention
+    var loraPath: String = ""          // Optional MLX/PEFT LoRA adapter dir or .safetensors
     var maxNewTokens: Int = 1024
     var memoryEnabled: Bool = true
     var reasoningEnabled: Bool = false
@@ -121,6 +123,8 @@ struct EngineSettings: Codable, Equatable {
         governorEnabled = try c.decodeIfPresent(Bool.self, forKey: .governorEnabled) ?? true
         cacheCapSlots = try c.decodeIfPresent(Int.self, forKey: .cacheCapSlots) ?? 768
         maxSeq = try c.decodeIfPresent(Int.self, forKey: .maxSeq) ?? 4096
+        kvQ8 = try c.decodeIfPresent(Bool.self, forKey: .kvQ8) ?? true
+        loraPath = try c.decodeIfPresent(String.self, forKey: .loraPath) ?? ""
         maxNewTokens = try c.decodeIfPresent(Int.self, forKey: .maxNewTokens) ?? 1024
         memoryEnabled = try c.decodeIfPresent(Bool.self, forKey: .memoryEnabled) ?? true
         reasoningEnabled = try c.decodeIfPresent(Bool.self, forKey: .reasoningEnabled) ?? false

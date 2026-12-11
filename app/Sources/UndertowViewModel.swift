@@ -81,6 +81,8 @@ struct LoadedConfigSignature: Equatable {
     var governorEnabled: Bool
     var cacheCapSlots: Int
     var maxSeq: Int
+    var kvQ8: Bool
+    var loraPath: String
 }
 
 @MainActor
@@ -126,8 +128,18 @@ final class UndertowViewModel: ObservableObject {
 
     @Published var residentGiB: Double = 0.0
     @Published var footprintGiB: Double = 0.0
+    @Published var kvResGiB: Double = 0.0
+    @Published var poolResGiB: Double = 0.0
     @Published var activeSlots: Int = 0
     @Published var capSlots: Int = 2048
+    @Published var dualArena: Bool = false
+    @Published var hotSlots: Int = 0
+    @Published var coldSlots: Int = 0
+    @Published var kvQ8Active: Bool = true
+    @Published var draftVocabSize: Int = 0
+    @Published var prefixCacheHits: Int = 0
+    @Published var prefixCacheSaved: Int = 0
+    @Published var loraMergedCount: Int = 0
     @Published var govShrinks: Int = 0
     @Published var govGrows: Int = 0
     @Published var cacheIsLRU: Bool = false
@@ -173,7 +185,9 @@ final class UndertowViewModel: ObservableObject {
             mtpEnabled: settings.mtpEnabled,
             governorEnabled: settings.governorEnabled,
             cacheCapSlots: settings.cacheCapSlots,
-            maxSeq: settings.maxSeq
+            maxSeq: settings.maxSeq,
+            kvQ8: settings.kvQ8,
+            loraPath: settings.loraPath
         )
     }
 
@@ -275,9 +289,18 @@ final class UndertowViewModel: ObservableObject {
     private func applyEngineState(_ st: UtowEngineState) {
         residentGiB = st.resident_gib
         footprintGiB = st.footprint_gib
+        kvResGiB = st.kv_res_gib
+        poolResGiB = st.pool_res_gib
         workingSet = st.working_set
         activeSlots = Int(st.active_slots)
         capSlots = Int(st.cap_slots)
+        dualArena = st.dual_arena != 0
+        hotSlots = Int(st.hot_slots)
+        coldSlots = Int(st.cold_slots)
+        kvQ8Active = st.kv_q8 != 0
+        draftVocabSize = Int(st.draft_vocab_size)
+        prefixCacheHits = Int(st.prefix_cache_hits)
+        prefixCacheSaved = Int(st.prefix_cache_saved)
         govShrinks = Int(st.gov_shrinks)
         govGrows = Int(st.gov_grows)
         cacheIsLRU = st.cache_lru != 0
@@ -287,6 +310,24 @@ final class UndertowViewModel: ObservableObject {
         contextUsed = Int(st.pos)
         contextLimit = Int(st.max_seq)
         thermalState = Int(st.thermal_state)
+    }
+
+    func pickLoraAdapter() {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = true
+        panel.allowsMultipleSelection = false
+        panel.message = "Select an MLX or HuggingFace PEFT LoRA folder (or .safetensors file)"
+        if panel.runModal() == .OK, let url = panel.url {
+            settings.loraPath = url.standardizedFileURL.path
+            saveSettings()
+        }
+    }
+
+    func clearLoraAdapter() {
+        settings.loraPath = ""
+        loraMergedCount = 0
+        saveSettings()
     }
 
     func applyLiveTuningKnobs() {
@@ -331,13 +372,16 @@ final class UndertowViewModel: ObservableObject {
             mtpEnabled: settings.mtpEnabled && model.hasMtp,
             governorEnabled: settings.governorEnabled,
             cacheCapSlots: settings.cacheCapSlots,
-            maxSeq: settings.maxSeq
+            maxSeq: settings.maxSeq,
+            kvQ8: settings.kvQ8,
+            loraPath: settings.loraPath
         )
         let prefK: Int32 = settings.autoTune ? -1 : Int32(settings.manualPrefetchK)
         let tailSkipRank: Int32 = settings.turboTailSkip ? 6 : 8
 
         isLoadingModel = true
         loadError = nil
+        loraMergedCount = 0
         // Release previous engine FIRST so RAM never doubles
         engineBox = nil
         tokBox = nil
@@ -363,6 +407,7 @@ final class UndertowViewModel: ObservableObject {
                 return
             }
 
+            utow_set_kv_q8(eb.ptr, targetSig.kvQ8 ? 1 : 0)
             let ok = utow_load(
                 eb.ptr,
                 targetSig.modelPath,
@@ -384,17 +429,34 @@ final class UndertowViewModel: ObservableObject {
                 return
             }
 
+            var mergedLora: Int32 = 0
+            if !targetSig.loraPath.isEmpty {
+                var lerr = [CChar](repeating: 0, count: 512)
+                mergedLora = utow_load_lora(eb.ptr, targetSig.loraPath, 0.0, &lerr, Int32(lerr.count))
+                if mergedLora < 0 {
+                    let utf8 = lerr.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }
+                    let msg = String(decoding: utf8, as: UTF8.self)
+                    await MainActor.run {
+                        self.isLoadingModel = false
+                        self.loadError = "LoRA merge error: \(msg)"
+                    }
+                    return
+                }
+            }
+
             utow_set_prefetch_k(eb.ptr, prefK)
             utow_set_tail_skip_rank(eb.ptr, tailSkipRank)
             var st = UtowEngineState()
             utow_get_state(eb.ptr, &st)
             let dt = CFAbsoluteTimeGetCurrent() - t0
+            let mergedLoraFinal = Int(mergedLora)
 
             await MainActor.run {
                 self.engineBox = eb
                 self.tokBox = tb
                 self.loadedKind = "moe"
                 self.loadedSig = targetSig
+                self.loraMergedCount = mergedLoraFinal
                 self.engineLoaded = true
                 self.isLoadingModel = false
                 self.applyEngineState(st)
@@ -417,7 +479,8 @@ final class UndertowViewModel: ObservableObject {
         }
         let sig = LoadedConfigSignature(modelPath: model.path, mtpEnabled: false,
                                         governorEnabled: settings.governorEnabled,
-                                        cacheCapSlots: settings.cacheCapSlots, maxSeq: settings.maxSeq)
+                                        cacheCapSlots: settings.cacheCapSlots, maxSeq: settings.maxSeq,
+                                        kvQ8: true, loraPath: "")
         isLoadingModel = true
         loadError = nil
         engineBox = nil
@@ -578,12 +641,15 @@ final class UndertowViewModel: ObservableObject {
         let mName = activeModel?.name ?? "None"
         let mode = settings.autoTune ? "Auto (T=\(mtpDraftsNow + 1), K=\(prefetchKNow))" : "Manual (T=\(settings.manualDrafts + 1), K=\(settings.manualPrefetchK))"
         let policy = cacheIsLRU ? "LRU" : "LFU"
+        let slotDesc = dualArena ? "\(activeSlots) (\(hotSlots)H+\(coldSlots)C)/\(capSlots)" : "\(activeSlots)/\(capSlots)"
+        let kvDesc = "\(kvQ8Active ? "Q8" : "BF16") \(String(format: "%.0f MiB", kvResGiB * 1024.0))"
+        let fhDesc = draftVocabSize > 0 ? "\(draftVocabSize)" : "full"
         let text = """
         Undertow macOS (\(mName))
-        Decode: \(String(format: "%.2f", decodeTokS)) tok/s | \(String(format: "%.2f", tokPerStep)) tok/step | accept=\(String(format: "%.1f%%", mtpAcceptPct)) | cache=\(String(format: "%.1f%%", cacheHitPct)) (\(policy))
+        Prefill: \(String(format: "%.1f", prefillTokS)) tok/s | Decode: \(String(format: "%.2f", decodeTokS)) tok/s | \(String(format: "%.2f", tokPerStep)) tok/step | accept=\(String(format: "%.1f%%", mtpAcceptPct)) | cache=\(String(format: "%.1f%%", cacheHitPct)) (\(policy))
         Per-tok ms: io=\(String(format: "%.1f", ioMsPerTok)) | gpu=\(String(format: "%.1f", gpuMsPerTok)) | mtp=\(String(format: "%.1f", mtpMsPerTok))
-        RAM: resident=\(String(format: "%.2f", residentGiB)) GiB | footprint=\(String(format: "%.2f", footprintGiB)) GiB | slots=\(activeSlots)/\(capSlots) (gov shrinks=\(govShrinks) grows=\(govGrows))
-        Tuning: \(mode) | Context: \(contextUsed)/\(contextLimit) | Thermal: \(thermalLabel)
+        RAM: resident=\(String(format: "%.2f", residentGiB)) GiB | footprint=\(String(format: "%.2f", footprintGiB)) GiB | kv=\(kvDesc) | slots=\(slotDesc) (gov shrinks=\(govShrinks) grows=\(govGrows))
+        Tuning: \(mode) | FlashHead=\(fhDesc) | PrefixHits=\(prefixCacheHits) | Context: \(contextUsed)/\(contextLimit) | Thermal: \(thermalLabel)
         """
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(text, forType: .string)
@@ -751,26 +817,21 @@ final class UndertowViewModel: ObservableObject {
                 }
             }
 
-            // 1. Prefill
+            // 1. Wide Batched Prefill (T<=128 + Prefix State Cache, works with MTP ON or OFF!)
             var drafts: [Int32] = [-1, -1, -1]
             var numDrafts: Int32 = 0
             var prefStats = UtowStepStats()
-            var curTok: Int32 = -1
-
-            if useMtp {
-                curTok = promptIds.withUnsafeBufferPointer { ptr in
-                    utow_prefill_and_draft_n(eb.ptr, ptr.baseAddress, Int32(ptr.count), maxDrafts, &drafts, &numDrafts, &prefStats)
-                }
-            } else {
-                for (i, pid) in promptIds.enumerated() {
-                    if Task.isCancelled { break }
-                    let isLast = (i == promptIds.count - 1)
-                    curTok = utow_step(eb.ptr, pid, isLast ? 1 : 0, &prefStats)
-                }
+            let prefStart = CFAbsoluteTimeGetCurrent()
+            let prefDrafts: Int32 = useMtp ? maxDrafts : 0
+            var curTok: Int32 = promptIds.withUnsafeBufferPointer { ptr in
+                utow_prefill_and_draft_n(eb.ptr, ptr.baseAddress, Int32(ptr.count), prefDrafts, &drafts, &numDrafts, &prefStats)
             }
+            let prefElapsed = max(0.001, CFAbsoluteTimeGetCurrent() - prefStart)
+            let measuredPrefTokS = Double(promptIds.count) / prefElapsed
 
             if Task.isCancelled || isStop(curTok) {
                 await MainActor.run {
+                    self.prefillTokS = measuredPrefTokS
                     self.isGenerating = false
                     self.activeEngineThreadId = threadId
                     self.pendingFollowupTok = isStop(curTok) ? 248046 : curTok
@@ -781,7 +842,11 @@ final class UndertowViewModel: ObservableObject {
 
             genIds.append(curTok)
             let (firstAns, firstTh) = decodeAll(genIds)
+            var stAfterPref = UtowEngineState()
+            utow_get_state(eb.ptr, &stAfterPref)
             await MainActor.run {
+                self.prefillTokS = measuredPrefTokS
+                self.applyEngineState(stAfterPref)
                 self.updateAssistantMessage(threadId: threadId, msgId: assistantId, text: firstAns, thinking: firstTh, stats: nil)
             }
 

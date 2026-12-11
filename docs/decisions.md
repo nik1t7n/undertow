@@ -874,3 +874,107 @@ Not done on purpose: voice barge-in while the answer plays (needs echo cancellat
 truncating the remembered answer to what was actually heard; a push-to-talk hotkey outside the app.
 Deploy: the live node (:7842) still runs the D19 engine; `/Users/Shared/uomni/switch_live.sh` switches it (and
 `--rollback` restores it), run only on Nikita's word.
+
+## D24. Undertow 2.0 Sprint 1: Golden NVMe-MoE Core (Dual-Size Hot/Cold Arena, Zero-Barrier Split-KV Q8 Attention, T<=4 Prefetch, Dynamic Script-Aware FlashHead, Prefix State Cache)
+
+Goal: push the generalized `q4mob` NVMe-MoE core forward without model-specific hardcoding, per-machine constants, or
+extra RAM footprint. Every optimization is measured in isolated and paired A/B on Mac Studio (`qwen4-turbo.q4mob`,
+1.415 GiB Lite resident + 13.24 GiB Hot Q4 / Cold Hadamard-128 Q2/Q3 experts, `UNDERTOW_NO_PROFILE_SAVE=1` so every
+arm uses the exact same warm-start profile) and gated behind env toggles for reproducibility.
+
+### 1. Dual-Size Hot/Cold Expert Arena (`slot_off_4k`, `UNDERTOW_FLAT_POOL=1` to disable)
+
+Problem: in a Hot/Cold bundle, hot Q4 experts weigh 1.6875 MiB (`1,769,472 = 432 * 4096`) and cold Hadamard-128 Q2/Q3
+experts weigh 1.0625 MiB (`1,114,112 = 272 * 4096`). Both are exact multiples of 16 KiB (Apple Silicon page size) and
+4096 bytes. Previously every cache slot was sized to `expert_bytes`, wasting 0.625 MiB of empty padding on every cached
+cold expert (roughly 45-50% of the top-1024 experts in `expert_profile.bin` are cold).
+
+Design: partition the caller's RAM budget (`cache_slots * hot_slot_bytes`) into two contiguous regions inside the same
+zero-copy `mmap` Metal buffer: Hot Q4 slots `[0..hot_slots)` and Cold Q2/Q3 slots `[hot_slots..hot_slots+cold_slots)`,
+followed by 64 transient staging slots (2 banks x 32). All 6 MoE shaders already address experts as
+`exp_pool + ulong(slot) * ulong(p.expert_stride)`, so passing `expert_stride = 4096u` and `slot_off_4k[slot]` enables
+dual-size packing with zero changes to the MoE shaders. The hot/cold split ratio is derived automatically from
+frequency-weighted access mass in `expert_profile.bin` (falling back to the bundle's hot/cold ratio when no profile
+exists). Result: at the exact same `pool_res` RAM, `--cache 512` holds **611 slots** (`343H + 268C`, +19.3%) and
+`--cache 768` holds **927 slots** (`497H + 430C`, +20.7%), and cold misses can never evict hot Q4 experts.
+
+Rejected first attempt (per-step global LRU policy): choosing one global `lru_mode = active_slots >= ws_ema` caused
+Belady thrashing at `--cache 512` (`hit` dropped from 34.2% to 26.4%) because 611 > 562 turned on LRU while the
+individual 343H and 268C sub-arenas dipped below their working sets during `T=3..4` suffix spikes. Fix: track
+`ws_hot_ema` and `ws_cold_ema` independently per arena with a 1.15/1.25 LFU safety margin. On `512 p_ru`, hit rate
+jumped from 34.2% (BASE) to **46.1%** (+11.9 percentage points) and decode rose from 27.67 to **31.23 tok/s** (+12.9%).
+
+Also fixed a latent bug in `run_mtp`: the MTP MoE path previously omitted `mp.fmt`, `cf` offsets, and Hadamard-128
+rotations (`p_had128` / `p_had128_h_t1`), which now work cleanly for any cold expert in layer 40 as well.
+
+### 2. Zero-Barrier 8-SG Split-KV FlashAttention + Q8 Per-(Pos,Head) KV (`--kv-quant q8|bf16`, default `q8`)
+
+Problem: `attn_sdpa_gate` looped serially over `t = 0..seq_len-1` with two `threadgroup_barrier`s per KV token
+(6,928 barriers per layer at 3,464 tokens). On `p_long` (3,464 tokens), decode GPU time jumped from 28 ms/tok to
+46.6 ms/tok and MTP jumped from 2.0 to 3.5 ms/tok.
+
+Design: replaced with 8-simdgroup split-KV FlashAttention (`attn_sdpa_gate_split` for BF16, `attn_sdpa_gate_split_q8`
+for INT8), where each simdgroup processes `t = sg; t < seq_len; t += 8` with 8 head-dim elements in registers per lane,
+0 inner threadgroup barriers, and 1 final cross-simdgroup online-softmax merge. With `kv_q8` (default ON, toggleable via
+`--kv-quant bf16` or `UNDERTOW_KV_QUANT=bf16`, legacy kernel via `UNDERTOW_OLD_SDPA=1`), `attn_prep_kv_store_q8` stores
+symmetric absmax INT8 K/V + per-(pos,head) FP32 scales, cutting `mincore`-measured `kv_res` in half (`0.075 -> 0.038 GiB`
+at 3,464 tokens) and cutting long-context decode GPU time from 46.6 to **30.8 ms/tok** (-33.9%).
+
+Parity (T=1 greedy, 64 tokens, 768 cache, `p_en` and `p_ru`):
+- `p_en`: BF16 Split+Dual vs Legacy matched 48/64 (first diff token 47, FP reduction-order near-tie); Q8 Split+Dual
+  matched 28/64 (first diff token 25).
+- `p_ru`: BF16 Split+Dual vs Legacy matched 57/64 (first diff token 57); Q8 Split+Dual matched **64/64 exact**.
+- `p_long` (3,464-token logistics ledger needle-in-a-haystack): both BASE BF16 and Sprint 1 Q8 produced the exact same
+  answer extracting pin `849271`.
+
+### 3. Cross-Layer `L -> L+1` Prefetch Unlocked for `T <= 4` (`UNDERTOW_PREF_T2_ONLY=1` to disable)
+
+Removed the `T <= 2` gate on `use_prefetch` in `forward_40_pipe` and `forward_40`, and expanded transient staging from
+`32` (2x16) to `64` (2x32) slots (`MAP_ANON` pages only fault when used, 0 extra resident RAM for `T<=2`). This unlocks
+cross-layer prefetch during `T=4` prefill chunks and `T=3..4` suffix verification, lifting cold `p_long` prefill from
+33.90 to **41.21 tok/s** (+21.6%).
+
+### 4. Zero-Extra-RAM Dynamic Script-Aware `FlashHead` for MTP (`UNDERTOW_NO_FLASHHEAD=1` to disable)
+
+Problem: MTP `lm_head` scanned all 248,320 rows every draft step even though a prompt only uses its active script(s).
+Because the main model always verifies on the full 248,320-row `lm_head`, restricting MTP's draft candidate rows is
+100% lossless on output tokens and uses zero extra weight RAM.
+
+Design: at `load()`, scan `tiktoken.model` (~6 ms) to classify token IDs into script buckets (base `< 32K`, Cyrillic,
+CJK/Kana/Hangul, other non-ASCII, and extended ASCII/code `32K..98K`). Build `b_draft_vocab_ids` (`uint32_t`, ~370 KiB)
+for each prompt and dispatch indexed kernels (`qmv_q4_indexed`, `qmv_q6_indexed`, `qmv_q8_indexed`,
+`argmax_conf_indexed`). If the main model ever emits a token from a new script during generation, `step_mtp_n` expands
+`b_draft_vocab_ids` on the fly.
+
+Rejected first attempts:
+- Naive `0..32K` ASCII cap dropped `p_en` draft acceptance from 90.4% to 83.3% because common Python/Markdown tokens
+  (e.g. triple backticks `71093`, `asyncio` `43424`) live in `32K..98K`. Adding the extended ASCII bucket (`94K` rows,
+  37% of vocab) recovered 99.0% English/code coverage while keeping MTP 25-35% faster.
+- Classifying partial UTF-8 BPE byte fragments as `other_nonascii` dragged 35K unrelated tokens into Russian runs
+  (`86.7K -> 51.5K` rows once fixed).
+
+### 5. Exact Prefix State Cache (`--prefix-cache`, `--repeat-prefix`, auto-enabled in `undertow_bridge.mm`)
+
+Snapshots the complete recurrent + attention state (`pos`, `mtp_pos = L-1`, `ple_hist`, `ple_conv_state`,
+`gdn_conv_states`, `gdn_states`, compact `[0..L)` KV + Q8 scales, `mtp_k/v`, plus the 32 KiB `last_hidden` of token
+`L-1` so MTP bridges cleanly to ANY suffix token `prompt[L]`, whether identical or a new follow-up question). On
+`p_long` (3,464 tokens), repeat TTFT dropped from **84,061.6 ms to 40.1 ms** (**2,095x faster**) with exact
+`first_tok=760 (match=1)`.
+
+### Paired A/B Results on Mac Studio (`qwen4-turbo.q4mob`, `--mtp --max-drafts 2`, 96 tokens)
+
+| Benchmark | BASE decode | S1 decode | Delta | BASE -> S1 prefill | BASE -> S1 mtp | BASE -> S1 hit% | BASE -> S1 pool/kv RAM |
+|---|---:|---:|---:|---:|---:|---:|---|
+| 512 `p_en` | 29.47 tok/s | **31.26 tok/s** | +6.1% | 37.14 -> 37.72 | 2.2 -> 1.6 ms | 34.2% -> 34.5% | 0.949 / 0.004 -> 0.002 GiB |
+| 512 `p_ru` | 27.67 tok/s | **31.23 tok/s** | **+12.9%** | 38.88 -> 39.29 | 2.5 -> 1.6 ms | 34.2% -> **46.1%** | 0.949 / 0.004 -> 0.002 GiB |
+| 768 `p_en` | 31.09 tok/s | **33.16 tok/s** | +6.7% | 36.79 -> 38.68 | 2.1 -> 1.5 ms | 43.2% -> 47.6% | 1.371 / 0.004 -> 0.002 GiB |
+| 768 `p_ru` | 31.19 tok/s | **33.01 tok/s** | +5.8% | 39.08 -> **43.19** | 2.0 -> 1.4 ms | 51.2% -> 53.1% | 1.371 / 0.004 -> 0.002 GiB |
+| 768 `p_long` (3464 tok) | 19.09 tok/s | **28.68 tok/s** | **+50.2%** | 33.90 -> **41.21** | 3.5 -> **1.5 ms** | 32.1% -> **39.8%** | 1.371 / 0.075 -> **0.038 GiB** |
+| 768 `p_long` repeat TTFT | 84,062 ms | **40.1 ms** | **2,095x** | - | - | - | exact `first_tok` match |
+
+RAM governor smoke check (`UNDERTOW_RAM_GOVERNOR=1` + Dual-Size Arena, 768 cap -> 927 active `497H+430C`): passed
+cleanly (31.11 tok/s, 0 swapouts).
+
+Left for Sprint 2: wide batched prefill (`T_pf = 16/32` with expert-grouped GEMM for cold prefill >100 tok/s),
+load-time `--lora` merge into `resident.bin`, adaptive middle-loop depth, and a second non-Qwen4 MoE bundle to prove
+multi-model generalization.

@@ -17,10 +17,83 @@
 #include "memory_governor.h"
 #include <unistd.h>
 #include <unordered_map>
+#include <fstream>
 
 namespace q4mob {
 
 namespace {
+
+inline size_t mincore_resident_bytes(id<MTLBuffer> buf) {
+    if (!buf) return 0;
+    void* ptr = [buf contents];
+    size_t len = [buf length];
+    if (!ptr || len == 0) return 0;
+    size_t pg = size_t(getpagesize());
+    uintptr_t start = reinterpret_cast<uintptr_t>(ptr) & ~(pg - 1);
+    uintptr_t end = (reinterpret_cast<uintptr_t>(ptr) + len + pg - 1) & ~(pg - 1);
+    size_t npages = (end - start) / pg;
+    std::vector<char> vec(npages, 0);
+    if (mincore(reinterpret_cast<void*>(start), npages * pg, vec.data()) != 0) return 0;
+    size_t res = 0;
+    for (char c : vec) if (c & 1) res++;
+    return res * pg;
+}
+
+inline int b64_val_fh(unsigned char c) {
+    if (c >= 'A' && c <= 'Z') return c - 'A';
+    if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+    if (c >= '0' && c <= '9') return c - '0' + 52;
+    if (c == '+') return 62;
+    if (c == '/') return 63;
+    return -1;
+}
+
+inline size_t decode_b64_fh(const char* src, size_t len, uint8_t* dst, size_t cap) {
+    size_t out = 0;
+    uint32_t buf = 0;
+    int bits = 0;
+    for (size_t i = 0; i < len && out < cap; ++i) {
+        unsigned char c = static_cast<unsigned char>(src[i]);
+        if (c == '=') break;
+        int v = b64_val_fh(c);
+        if (v < 0) continue;
+        buf = (buf << 6) | uint32_t(v);
+        bits += 6;
+        if (bits >= 8) {
+            bits -= 8;
+            dst[out++] = uint8_t((buf >> bits) & 0xFFu);
+        }
+    }
+    return out;
+}
+
+inline uint8_t classify_utf8_scripts(const uint8_t* p, size_t n) {
+    uint8_t mask = 0;
+    for (size_t i = 0; i < n; ) {
+        uint8_t c = p[i];
+        if (c < 0x80u) {
+            i += 1;
+        } else if ((c & 0xE0u) == 0xC0u && i + 1 < n && (p[i + 1] & 0xC0u) == 0x80u) {
+            // 2-byte UTF-8: Cyrillic U+0400..U+052F starts with 0xD0..0xD4
+            if (c >= 0xD0u && c <= 0xD4u) mask |= 1u;
+            else mask |= 4u;
+            i += 2;
+        } else if ((c & 0xF0u) == 0xE0u && i + 2 < n && (p[i + 1] & 0xC0u) == 0x80u && (p[i + 2] & 0xC0u) == 0x80u) {
+            // 3-byte UTF-8: CJK / Kana / Hangul live in lead bytes 0xE3..0xED; ignore common punctuation 0xE2 (em-dash/quotes)
+            if (c >= 0xE3u && c <= 0xEDu) mask |= 2u;
+            else if (c != 0xE2u) mask |= 4u;
+            i += 3;
+        } else if ((c & 0xF8u) == 0xF0u && i + 3 < n) {
+            mask |= 4u;
+            i += 4;
+        } else {
+            // Partial UTF-8 BPE byte fragment (e.g. lone lead/continuation byte): do not trigger full other_nonascii bucket
+            if (c >= 0xD0u && c <= 0xD4u) mask |= 1u;
+            i += 1;
+        }
+    }
+    return mask;
+}
 
 constexpr int kLayers = 40;
 constexpr int kMtpLayerSlot = 40;
@@ -335,7 +408,8 @@ int32_t argmax_logits(const float* lg, std::vector<std::pair<int32_t, float>>* t
 }  // namespace
 
 struct Engine::Impl {
-    static constexpr int kStagingSlots = 32;  // two staging banks of 16 for L/L+1 prefetches
+    static constexpr int kStagingSlots = 64;  // two staging banks of 32 for T<=4 L/L+1 prefetches
+    static constexpr uint32_t kSlotAlign = 4096u;
     id<MTLDevice> device = nil;
     id<MTLCommandQueue> queue = nil;
     id<MTLIOCommandQueue> io_queue = nil;
@@ -356,6 +430,9 @@ struct Engine::Impl {
     id<MTLBuffer> b_route_indirect = nil;         // (kLayers + 1) * 2 x 16 B threadgroup counts for gate/up dispatch
     bool pipelined = true;                        // UNDERTOW_SYNC=1 selects the synchronous per-layer path
     bool split_moe = true;                        // UNDERTOW_NO_SPLIT_MOE=1 disables Phase 0/1 Hit+Miss overlap
+    bool pref_t4 = true;                          // UNDERTOW_PREF_T2_ONLY=1 restricts L->L+1 prefetch to T<=2
+    bool kv_q8 = true;                            // Q8 per-(pos,head) KV cache + 8-SG Split-KV FlashAttention
+    bool use_split_sdpa = true;                   // UNDERTOW_OLD_SDPA=1 uses legacy barrier SDPA for A/B
     int tail_skip_rank = kTopK;                   // 8 = off (exact); 6 or 7 = Turbo skip missed tail experts (renorm=0)
     bool allow_draft_zero = true;                 // UNDERTOW_NO_SPEC_GOV=1 locks drafts >= 1
     std::atomic<uint64_t> io_lat_us{0};           // miss-IO latency (issue -> completion), overlaps GPU work
@@ -401,9 +478,16 @@ struct Engine::Impl {
     id<MTLComputePipelineState> p_gdn_norm = nil;
     id<MTLComputePipelineState> p_attn_q = nil;
     id<MTLComputePipelineState> p_attn_kv = nil;
+    id<MTLComputePipelineState> p_attn_kv_q8 = nil;
     id<MTLComputePipelineState> p_attn_sdpa = nil;
+    id<MTLComputePipelineState> p_attn_sdpa_split = nil;
+    id<MTLComputePipelineState> p_attn_sdpa_split_q8 = nil;
     id<MTLComputePipelineState> p_swiglu = nil;
     id<MTLComputePipelineState> p_argmax_conf = nil;
+    id<MTLComputePipelineState> p_qmv_q4_idx = nil;
+    id<MTLComputePipelineState> p_qmv_q6_idx = nil;
+    id<MTLComputePipelineState> p_qmv_q8_idx = nil;
+    id<MTLComputePipelineState> p_argmax_idx = nil;
 
     // Resident buffer
     id<MTLBuffer> resident_buf = nil;
@@ -414,12 +498,24 @@ struct Engine::Impl {
     int ple_fd = -1;
     uint64_t embed_row_bytes = 0, embed_w_bytes = 0, embed_s_bytes = 0, embed_num_rows = 1;
     uint64_t ple_row_bytes = 0, ple_w_bytes = 0, ple_s_bytes = 0, ple_num_rows = 1;
-    uint64_t expert_bytes = 0, experts_total_slots = 1;
+    uint64_t expert_bytes = 0, cold_expert_bytes = 0, experts_total_slots = 1;
+    uint64_t hot_slot_bytes = 0, cold_slot_bytes = 0;
     int expert_num = kExperts;
     ExpertField ef[9];
     ExpertField cf[9]; // Cold Hadamard-128 Q2/Q3 layout offsets (fmt==1)
     bool has_expert_index = false;
     std::vector<ExpertIndexEntry> expert_index;
+
+    // Dual-Size Hot/Cold Expert Arena: packs Hot Q4 (1.69 MiB) and Cold H128 Q2/Q3 (1.06 MiB)
+    // in the same RAM budget using 4096-byte slot stride (0 shader changes, +20% more slots!).
+    bool dual_arena = false;
+    int hot_slots = 0;
+    int cold_slots = 0;
+    int total_cache_slots = 0;
+    int active_hot_slots = 0;
+    int active_cold_slots = 0;
+    std::vector<uint64_t> slot_byte_off;
+    std::vector<uint32_t> slot_off_4k;
 
     uint32_t expert_fmt(uint64_t file_slot) const {
         if (has_expert_index && file_slot < expert_index.size()) return expert_index[file_slot].fmt;
@@ -434,21 +530,21 @@ struct Engine::Impl {
             len = expert_index[file_slot].nbytes;
         }
         [iocb loadBuffer:b_exp_pool
-                  offset:size_t(dst_slot) * expert_bytes
+                  offset:size_t(slot_byte_off[dst_slot])
                     size:len
             sourceHandle:experts_handle
       sourceHandleOffset:src_off];
     }
 
     // Scan-Resistant Frequency-Admitted Zero-Copy Expert Cache
-    // Slots [0 .. cache_slots-1]: persistent hot cache
-    // Slots [cache_slots .. cache_slots+31]: 32 transient staging slots (double-buffered 2x16 for L->L+1 prefetch!)
+    // Slots [0 .. total_cache_slots-1]: persistent cache (hot [0..hot_slots), cold [hot_slots..total_cache_slots))
+    // Slots [total_cache_slots .. total_cache_slots+63]: 64 transient staging slots (double-buffered 2x32 for T<=4 L->L+1 prefetch!)
     int cache_slots = 0;
     // L->L+1 prefetch depth K (candidates from the predicted router; up to K uncached ones are loaded).
     // prefetch_k < 0 (default): K is a knob of the online tuner (online_tuner.h), measured by ms per token;
     // 0 = off; > 0 = fixed K. MTP draft depth is the tuner's other knob when the caller asks for auto (<= 0).
     int prefetch_k = -1;
-    static constexpr int kPrefMax = kStagingSlots / 2;  // a staging bank
+    static constexpr int kPrefMax = 16;  // max prefetched candidates per layer (fits easily in 32-slot staging bank)
     undertow::OnlineTuner tuner;
     int knob_prefk = -1, knob_drafts = -1;
     int cur_prefk() const { return prefetch_k >= 0 ? std::min(prefetch_k, int(kPrefMax)) : tuner.value(knob_prefk); }
@@ -473,31 +569,78 @@ struct Engine::Impl {
     // with always-admit. The working set is measured per step (EMA) rather than assumed, because MTP, batch size
     // and the model change it; measured on the M5 at 512 slots with MTP: LRU 0% hits 9.8 tok/s, LFU 36.5% 13.2 tok/s.
     bool lru_mode = false;
+    bool lru_hot = false;
+    bool lru_cold = false;
     double ws_ema = kLayers * kTopK + kTopK;  // distinct experts per decode step, smoothed
+    double ws_hot_ema = (kLayers * kTopK + kTopK) * 0.6;
+    double ws_cold_ema = (kLayers * kTopK + kTopK) * 0.4;
     int step_ws = 0;                          // distinct experts resolved since the last step started
+    int step_ws_hot = 0;
+    int step_ws_cold = 0;
     int active_slots = 0;                 // slots [0, active_slots) are usable; the rest are returned to the OS
     std::unique_ptr<undertow::MemoryGovernor> governor;
     uint8_t* pool_mem = nullptr;          // anonymous VM behind b_exp_pool, so slot pages can be given back
 
     void choose_policy() {
         const char* pol = getenv("UNDERTOW_CACHE_POLICY");
-        if (pol) { lru_mode = strcmp(pol, "lru") == 0; return; }
-        lru_mode = lru_mode ? active_slots >= ws_ema * 0.95 : active_slots >= ws_ema * 1.05;  // hysteresis
+        if (pol) {
+            bool is_lru = strcmp(pol, "lru") == 0;
+            lru_mode = lru_hot = lru_cold = is_lru;
+            return;
+        }
+        if (dual_arena) {
+            // Partitioned arenas see higher relative variance on T=3..4 spikes; keep a wider LFU safety margin
+            // so neither sub-arena thrashes cyclically (Belady) near its working set.
+            lru_hot  = lru_hot  ? (active_hot_slots  >= ws_hot_ema  * 1.15) : (active_hot_slots  >= ws_hot_ema  * 1.25);
+            lru_cold = lru_cold ? (active_cold_slots >= ws_cold_ema * 1.15) : (active_cold_slots >= ws_cold_ema * 1.25);
+            lru_mode = lru_hot && lru_cold;
+        } else {
+            lru_mode = lru_mode ? active_slots >= ws_ema * 0.95 : active_slots >= ws_ema * 1.05;  // hysteresis
+            lru_hot = lru_cold = lru_mode;
+        }
     }
 
     // Apply the governor's target between tokens: nothing reads or DMAs into the pool at this point.
     void apply_budget() {
         if (!governor) return;
         int t = std::min(governor->target(), cache_slots);
+        if (dual_arena) {
+            double ratio = (cache_slots > 0) ? (double(t) / double(cache_slots)) : 1.0;
+            int nh = std::max(1, std::min(hot_slots, int(std::round(hot_slots * ratio))));
+            int nc = std::max(1, std::min(cold_slots, int(std::round(cold_slots * ratio))));
+            if (nh == active_hot_slots && nc == active_cold_slots) return;
+            if (nh < active_hot_slots) {
+                for (int s = nh; s < active_hot_slots; ++s) {
+                    if (slot_key[s] >= 0) { key_to_slot[slot_key[s]] = -1; slot_key[s] = -1; }
+                }
+                madvise(pool_mem + slot_byte_off[nh], size_t(active_hot_slots - nh) * hot_slot_bytes, MADV_FREE_REUSABLE);
+            } else if (nh > active_hot_slots) {
+                madvise(pool_mem + slot_byte_off[active_hot_slots], size_t(nh - active_hot_slots) * hot_slot_bytes, MADV_FREE_REUSE);
+            }
+            if (nc < active_cold_slots) {
+                for (int s = hot_slots + nc; s < hot_slots + active_cold_slots; ++s) {
+                    if (slot_key[s] >= 0) { key_to_slot[slot_key[s]] = -1; slot_key[s] = -1; }
+                }
+                madvise(pool_mem + slot_byte_off[hot_slots + nc], size_t(active_cold_slots - nc) * cold_slot_bytes, MADV_FREE_REUSABLE);
+            } else if (nc > active_cold_slots) {
+                madvise(pool_mem + slot_byte_off[hot_slots + active_cold_slots], size_t(nc - active_cold_slots) * cold_slot_bytes, MADV_FREE_REUSE);
+            }
+            active_hot_slots = nh;
+            active_cold_slots = nc;
+            active_slots = nh + nc;
+            choose_policy();
+            return;
+        }
         if (t == active_slots) return;
         if (t < active_slots) {
             for (int s = t; s < active_slots; ++s) {
                 if (slot_key[s] >= 0) { key_to_slot[slot_key[s]] = -1; slot_key[s] = -1; }
             }
-            madvise(pool_mem + size_t(t) * expert_bytes, size_t(active_slots - t) * expert_bytes, MADV_FREE_REUSABLE);
+            madvise(pool_mem + slot_byte_off[t], size_t(active_slots - t) * hot_slot_bytes, MADV_FREE_REUSABLE);
         } else {
-            madvise(pool_mem + size_t(active_slots) * expert_bytes, size_t(t - active_slots) * expert_bytes, MADV_FREE_REUSE);
+            madvise(pool_mem + slot_byte_off[active_slots], size_t(t - active_slots) * hot_slot_bytes, MADV_FREE_REUSE);
         }
+        active_hot_slots = t;
         active_slots = t;
         choose_policy();
     }
@@ -505,21 +648,38 @@ struct Engine::Impl {
     uint64_t access_clock = 0;
 
     // Cache slot for `key` (layer*kExperts+expert), evicting per policy, or -1 if the policy refuses admission.
-    // `busy`/`n_busy`: slots the GPU may still read in this step (only consulted in LFU mode; in LRU mode those
-    // slots were stamped most recently and can never be the victim while the pool exceeds one layer's working set).
+    // In dual_arena mode, hot (fmt==0) experts live in [0..active_hot_slots) and cold (fmt==1) experts live in
+    // [hot_slots..hot_slots+active_cold_slots), so cold misses can NEVER evict hot Q4 experts.
     int admit_to_cache(int key, const uint32_t* busy, int n_busy) {
-        if (active_slots <= 0) return -1;
+        int s_begin = 0, s_end = active_slots;
+        bool use_lru = lru_mode;
+        if (dual_arena) {
+            uint32_t fmt = expert_fmt(uint64_t(key) % experts_total_slots);
+            if (fmt == 0u) {
+                s_begin = 0;
+                s_end = active_hot_slots;
+                use_lru = lru_hot;
+            } else {
+                s_begin = hot_slots;
+                s_end = hot_slots + active_cold_slots;
+                use_lru = lru_cold;
+            }
+        }
+        if (s_end <= s_begin) return -1;
         int victim = -1;
-        if (lru_mode) {
+        if (use_lru) {
             uint64_t best = UINT64_MAX;
-            for (int s = 0; s < active_slots; ++s) {
+            for (int s = s_begin; s < s_end; ++s) {
+                bool is_busy = false;
+                for (int j = 0; j < n_busy; ++j) if (busy[j] == uint32_t(s)) { is_busy = true; break; }
+                if (is_busy) continue;
                 if (slot_key[s] < 0) { victim = s; break; }
                 if (slot_stamp[s] < best) { best = slot_stamp[s]; victim = s; }
             }
         } else {
             uint16_t best_freq = 65535;
             uint32_t best_last = 0xFFFFFFFFu;
-            for (int s = 0; s < active_slots; ++s) {
+            for (int s = s_begin; s < s_end; ++s) {
                 bool is_busy = false;
                 for (int j = 0; j < n_busy; ++j) if (busy[j] == uint32_t(s)) { is_busy = true; break; }
                 if (is_busy) continue;
@@ -562,12 +722,47 @@ struct Engine::Impl {
     id<MTLBuffer> b_gdn_qkv_trace = nil;           // [30, 3, 8192] FP16 (1.44 MiB)
     id<MTLBuffer> b_gdn_conv_trace = nil;          // [30, 3, 8192] FP16 (1.44 MiB)
     id<MTLBuffer> b_gdn_ab_trace = nil;            // [30, 3, 64] FP32 (23 KiB)
-    std::vector<id<MTLBuffer>> k_caches;           // 10 x [2, max_seq, 256] BF16
+    std::vector<id<MTLBuffer>> k_caches;           // 10 x [2, max_seq, 256] (INT8 if kv_q8 else BF16)
     std::vector<id<MTLBuffer>> v_caches;
-    id<MTLBuffer> mtp_k_cache = nil;               // 1 x [2, max_seq, 256] BF16
+    std::vector<id<MTLBuffer>> k_scales;           // 10 x [2, max_seq] FP32 (when kv_q8)
+    std::vector<id<MTLBuffer>> v_scales;
+    id<MTLBuffer> mtp_k_cache = nil;               // 1 x [2, max_seq, 256] (INT8 if kv_q8 else BF16)
     id<MTLBuffer> mtp_v_cache = nil;
+    id<MTLBuffer> mtp_k_scale = nil;               // 1 x [2, max_seq] FP32 (when kv_q8)
+    id<MTLBuffer> mtp_v_scale = nil;
     int gdn_idx[kLayers];
     int attn_idx[kLayers];
+
+    // Sprint 1C: Zero-Extra-RAM FlashHead dynamic script-aware draft vocab for MTP
+    bool flash_head_ready = false;
+    uint8_t active_script_mask = 0;
+    std::vector<uint8_t> tok_script;               // [kVocab] bit0=Cyrillic, bit1=CJK, bit2=other non-ASCII, bit3=ASCII-ext (>=32K)
+    std::vector<uint32_t> script_buckets[4];       // token IDs >= 32768 per script bucket
+    std::vector<uint32_t> draft_vocab_ids;
+    std::vector<uint8_t> draft_vocab_bits;         // bitset [kVocab]
+    int draft_vocab_count = 0;
+    id<MTLBuffer> b_draft_vocab_ids = nil;         // [kVocab] uint32
+
+    // Sprint 1C: Prefix State Cache (KV + GDN + PLE Conv + MTP KV exact reuse)
+    struct PrefixSnapshot {
+        std::vector<int32_t> tokens;
+        int pos = 0;
+        int mtp_pos = 0;
+        int64_t ple_hist[2] = {};
+        std::vector<uint8_t> ple_conv;
+        std::vector<std::vector<uint8_t>> gdn_conv;
+        std::vector<std::vector<uint8_t>> gdn_state;
+        std::vector<float> last_hidden;
+        std::vector<std::vector<uint8_t>> k_data;
+        std::vector<std::vector<uint8_t>> v_data;
+        std::vector<std::vector<float>> k_sc;
+        std::vector<std::vector<float>> v_sc;
+        std::vector<uint8_t> mtp_k_data, mtp_v_data;
+        std::vector<float> mtp_k_sc, mtp_v_sc;
+    };
+    bool prefix_cache_enabled = false;
+    PrefixSnapshot prefix_snap;
+    int prefix_cache_hits_count = 0;
 
     // Fixed scratch buffers (sized for kMaxT=4!)
     id<MTLBuffer> b_hyper = nil;      // [4, 8192]
@@ -665,6 +860,237 @@ struct Engine::Impl {
         session_freq.fill(0);
     }
 
+    void load_flash_head_index(const std::string& bundle_dir) {
+        flash_head_ready = false;
+        draft_vocab_count = 0;
+        active_script_mask = 0;
+        if (getenv("UNDERTOW_NO_FLASHHEAD")) return;
+        std::string tpath = bundle_dir + "/tiktoken.model";
+        std::ifstream f(tpath);
+        if (!f.is_open()) return;
+        tok_script.assign(kVocab, 0);
+        for (int s = 0; s < 4; ++s) script_buckets[s].clear();
+        std::string line;
+        uint8_t raw[1024];
+        int parsed = 0;
+        while (std::getline(f, line)) {
+            if (line.empty()) continue;
+            size_t sp = line.find(' ');
+            if (sp == std::string::npos || sp == 0) continue;
+            long rank = strtol(line.c_str() + sp + 1, nullptr, 10);
+            if (rank < 0 || rank >= kVocab) continue;
+            size_t n = decode_b64_fh(line.data(), sp, raw, sizeof(raw));
+            uint8_t sm = classify_utf8_scripts(raw, n);
+            if (sm == 0u && rank >= 32768 && rank < 98304) sm = 8u; // extended ASCII/code words (32K..98K)
+            tok_script[rank] = sm;
+            if (rank >= 32768) {
+                for (int s = 0; s < 4; ++s) {
+                    if (sm & (1u << s)) script_buckets[s].push_back(uint32_t(rank));
+                }
+            }
+            parsed++;
+        }
+        if (parsed > 32768) {
+            flash_head_ready = true;
+            draft_vocab_bits.assign((kVocab + 7) / 8, 0);
+        }
+    }
+
+    void reset_draft_vocab() {
+        active_script_mask = 0;
+        draft_vocab_ids.clear();
+        draft_vocab_count = 0;
+        if (!draft_vocab_bits.empty()) std::fill(draft_vocab_bits.begin(), draft_vocab_bits.end(), 0);
+    }
+
+    void update_draft_vocab_from_tokens(const int32_t* toks, size_t n_toks) {
+        if (!flash_head_ready || !b_draft_vocab_ids) return;
+        uint8_t new_scripts = 0;
+        bool need_extra = false;
+        for (size_t i = 0; i < n_toks; ++i) {
+            int32_t t = toks[i];
+            if (t < 0 || t >= kVocab) continue;
+            new_scripts |= tok_script[t];
+            if (draft_vocab_count > 0 && !(draft_vocab_bits[t >> 3] & (1u << (t & 7)))) need_extra = true;
+        }
+        bool need_init = (draft_vocab_count == 0);
+        uint8_t added_scripts = new_scripts & ~active_script_mask;
+        if (!need_init && added_scripts == 0 && !need_extra) return;
+
+        auto mark_add = [&](uint32_t id) {
+            if (id >= uint32_t(kVocab)) return;
+            uint8_t bit = uint8_t(1u << (id & 7u));
+            if (!(draft_vocab_bits[id >> 3] & bit)) {
+                draft_vocab_bits[id >> 3] |= bit;
+                draft_vocab_ids.push_back(id);
+            }
+        };
+
+        if (need_init) {
+            draft_vocab_ids.clear();
+            draft_vocab_ids.reserve(98304);
+            std::fill(draft_vocab_bits.begin(), draft_vocab_bits.end(), 0);
+            const uint32_t base_n = std::min<uint32_t>(32768u, uint32_t(kVocab));
+            for (uint32_t id = 0; id < base_n; ++id) mark_add(id);
+            uint32_t sp_start = uint32_t(std::max<int32_t>(0, std::min<int32_t>(eos_id, 248044)));
+            for (uint32_t id = sp_start; id < uint32_t(kVocab); ++id) mark_add(id);
+            // If prompt is pure ASCII (no Cyrillic/CJK/other non-ASCII), include extended ASCII/code merges (32K..98K)
+            // so English/code draft recall stays ~99% while cutting lm_head by ~2.7x.
+            if ((new_scripts & 7u) == 0u) new_scripts |= 8u;
+            added_scripts = new_scripts;
+        }
+        for (int s = 0; s < 4; ++s) {
+            if (added_scripts & (1u << s)) {
+                for (uint32_t id : script_buckets[s]) mark_add(id);
+            }
+        }
+        active_script_mask |= added_scripts;
+        for (size_t i = 0; i < n_toks; ++i) {
+            if (toks[i] >= 0 && toks[i] < kVocab) mark_add(uint32_t(toks[i]));
+        }
+        std::sort(draft_vocab_ids.begin(), draft_vocab_ids.end());
+        draft_vocab_count = int(draft_vocab_ids.size());
+        std::memcpy([b_draft_vocab_ids contents], draft_vocab_ids.data(), size_t(draft_vocab_count) * sizeof(uint32_t));
+    }
+
+    void save_prefix_snapshot(const std::vector<int32_t>& prefix_toks, const float* last_h) {
+        if (!prefix_cache_enabled || prefix_toks.empty()) return;
+        PrefixSnapshot s;
+        s.tokens = prefix_toks;
+        s.pos = pos;
+        s.mtp_pos = mtp_pos;
+        s.ple_hist[0] = ple_hist[0];
+        s.ple_hist[1] = ple_hist[1];
+        {
+            size_t n = [ple_conv_state[cur_bank] length];
+            s.ple_conv.resize(n);
+            std::memcpy(s.ple_conv.data(), [ple_conv_state[cur_bank] contents], n);
+        }
+        const size_t ng = gdn_conv_states[cur_bank].size();
+        s.gdn_conv.resize(ng);
+        s.gdn_state.resize(ng);
+        for (size_t i = 0; i < ng; ++i) {
+            size_t nc = [gdn_conv_states[cur_bank][i] length];
+            s.gdn_conv[i].resize(nc);
+            std::memcpy(s.gdn_conv[i].data(), [gdn_conv_states[cur_bank][i] contents], nc);
+            size_t ns = [gdn_states[cur_bank][i] length];
+            s.gdn_state[i].resize(ns);
+            std::memcpy(s.gdn_state[i].data(), [gdn_states[cur_bank][i] contents], ns);
+        }
+        s.last_hidden.assign(last_h, last_h + kHCWidth);
+        const size_t elem_sz = kv_q8 ? sizeof(int8_t) : sizeof(uint16_t);
+        const size_t row_bytes = size_t(kAttnHeadDim) * elem_sz;
+        const size_t na = k_caches.size();
+        s.k_data.resize(na);
+        s.v_data.resize(na);
+        if (kv_q8) { s.k_sc.resize(na); s.v_sc.resize(na); }
+        for (size_t i = 0; i < na; ++i) {
+            s.k_data[i].resize(size_t(kAttnKVHeads) * pos * row_bytes);
+            s.v_data[i].resize(size_t(kAttnKVHeads) * pos * row_bytes);
+            const uint8_t* kc = static_cast<const uint8_t*>([k_caches[i] contents]);
+            const uint8_t* vc = static_cast<const uint8_t*>([v_caches[i] contents]);
+            for (int h = 0; h < kAttnKVHeads; ++h) {
+                std::memcpy(s.k_data[i].data() + size_t(h) * pos * row_bytes,
+                            kc + size_t(h) * max_seq * row_bytes, size_t(pos) * row_bytes);
+                std::memcpy(s.v_data[i].data() + size_t(h) * pos * row_bytes,
+                            vc + size_t(h) * max_seq * row_bytes, size_t(pos) * row_bytes);
+            }
+            if (kv_q8) {
+                s.k_sc[i].resize(size_t(kAttnKVHeads) * pos);
+                s.v_sc[i].resize(size_t(kAttnKVHeads) * pos);
+                const float* ks = static_cast<const float*>([k_scales[i] contents]);
+                const float* vs = static_cast<const float*>([v_scales[i] contents]);
+                for (int h = 0; h < kAttnKVHeads; ++h) {
+                    std::memcpy(s.k_sc[i].data() + size_t(h) * pos, ks + size_t(h) * max_seq, size_t(pos) * sizeof(float));
+                    std::memcpy(s.v_sc[i].data() + size_t(h) * pos, vs + size_t(h) * max_seq, size_t(pos) * sizeof(float));
+                }
+            }
+        }
+        if (mtp.enabled && mtp_pos > 0) {
+            s.mtp_k_data.resize(size_t(kAttnKVHeads) * mtp_pos * row_bytes);
+            s.mtp_v_data.resize(size_t(kAttnKVHeads) * mtp_pos * row_bytes);
+            const uint8_t* mk = static_cast<const uint8_t*>([mtp_k_cache contents]);
+            const uint8_t* mv = static_cast<const uint8_t*>([mtp_v_cache contents]);
+            for (int h = 0; h < kAttnKVHeads; ++h) {
+                std::memcpy(s.mtp_k_data.data() + size_t(h) * mtp_pos * row_bytes,
+                            mk + size_t(h) * max_seq * row_bytes, size_t(mtp_pos) * row_bytes);
+                std::memcpy(s.mtp_v_data.data() + size_t(h) * mtp_pos * row_bytes,
+                            mv + size_t(h) * max_seq * row_bytes, size_t(mtp_pos) * row_bytes);
+            }
+            if (kv_q8) {
+                s.mtp_k_sc.resize(size_t(kAttnKVHeads) * mtp_pos);
+                s.mtp_v_sc.resize(size_t(kAttnKVHeads) * mtp_pos);
+                const float* mks = static_cast<const float*>([mtp_k_scale contents]);
+                const float* mvs = static_cast<const float*>([mtp_v_scale contents]);
+                for (int h = 0; h < kAttnKVHeads; ++h) {
+                    std::memcpy(s.mtp_k_sc.data() + size_t(h) * mtp_pos, mks + size_t(h) * max_seq, size_t(mtp_pos) * sizeof(float));
+                    std::memcpy(s.mtp_v_sc.data() + size_t(h) * mtp_pos, mvs + size_t(h) * max_seq, size_t(mtp_pos) * sizeof(float));
+                }
+            }
+        }
+        prefix_snap = std::move(s);
+    }
+
+    bool try_restore_prefix_snapshot(const std::vector<int32_t>& prompt_ids) {
+        if (!prefix_cache_enabled || pos != 0 || prefix_snap.pos <= 0) return false;
+        const size_t L = prefix_snap.tokens.size();
+        if (L == 0 || L >= prompt_ids.size() || int(L) >= max_seq) return false;
+        if (!std::equal(prefix_snap.tokens.begin(), prefix_snap.tokens.end(), prompt_ids.begin())) return false;
+
+        cur_bank = 0;
+        pos = prefix_snap.pos;
+        mtp_pos = prefix_snap.mtp_pos;
+        ple_hist[0] = prefix_snap.ple_hist[0];
+        ple_hist[1] = prefix_snap.ple_hist[1];
+        tok_history = prefix_snap.tokens;
+
+        std::memcpy([ple_conv_state[0] contents], prefix_snap.ple_conv.data(), prefix_snap.ple_conv.size());
+        for (size_t i = 0; i < prefix_snap.gdn_conv.size(); ++i) {
+            std::memcpy([gdn_conv_states[0][i] contents], prefix_snap.gdn_conv[i].data(), prefix_snap.gdn_conv[i].size());
+            std::memcpy([gdn_states[0][i] contents], prefix_snap.gdn_state[i].data(), prefix_snap.gdn_state[i].size());
+        }
+        const size_t elem_sz = kv_q8 ? sizeof(int8_t) : sizeof(uint16_t);
+        const size_t row_bytes = size_t(kAttnHeadDim) * elem_sz;
+        for (size_t i = 0; i < prefix_snap.k_data.size(); ++i) {
+            uint8_t* kc = static_cast<uint8_t*>([k_caches[i] contents]);
+            uint8_t* vc = static_cast<uint8_t*>([v_caches[i] contents]);
+            for (int h = 0; h < kAttnKVHeads; ++h) {
+                std::memcpy(kc + size_t(h) * max_seq * row_bytes,
+                            prefix_snap.k_data[i].data() + size_t(h) * pos * row_bytes, size_t(pos) * row_bytes);
+                std::memcpy(vc + size_t(h) * max_seq * row_bytes,
+                            prefix_snap.v_data[i].data() + size_t(h) * pos * row_bytes, size_t(pos) * row_bytes);
+            }
+            if (kv_q8) {
+                float* ks = static_cast<float*>([k_scales[i] contents]);
+                float* vs = static_cast<float*>([v_scales[i] contents]);
+                for (int h = 0; h < kAttnKVHeads; ++h) {
+                    std::memcpy(ks + size_t(h) * max_seq, prefix_snap.k_sc[i].data() + size_t(h) * pos, size_t(pos) * sizeof(float));
+                    std::memcpy(vs + size_t(h) * max_seq, prefix_snap.v_sc[i].data() + size_t(h) * pos, size_t(pos) * sizeof(float));
+                }
+            }
+        }
+        if (mtp.enabled && mtp_pos > 0) {
+            uint8_t* mk = static_cast<uint8_t*>([mtp_k_cache contents]);
+            uint8_t* mv = static_cast<uint8_t*>([mtp_v_cache contents]);
+            for (int h = 0; h < kAttnKVHeads; ++h) {
+                std::memcpy(mk + size_t(h) * max_seq * row_bytes,
+                            prefix_snap.mtp_k_data.data() + size_t(h) * mtp_pos * row_bytes, size_t(mtp_pos) * row_bytes);
+                std::memcpy(mv + size_t(h) * max_seq * row_bytes,
+                            prefix_snap.mtp_v_data.data() + size_t(h) * mtp_pos * row_bytes, size_t(mtp_pos) * row_bytes);
+            }
+            if (kv_q8) {
+                float* mks = static_cast<float*>([mtp_k_scale contents]);
+                float* mvs = static_cast<float*>([mtp_v_scale contents]);
+                for (int h = 0; h < kAttnKVHeads; ++h) {
+                    std::memcpy(mks + size_t(h) * max_seq, prefix_snap.mtp_k_sc.data() + size_t(h) * mtp_pos, size_t(mtp_pos) * sizeof(float));
+                    std::memcpy(mvs + size_t(h) * max_seq, prefix_snap.mtp_v_sc.data() + size_t(h) * mtp_pos, size_t(mtp_pos) * sizeof(float));
+                }
+            }
+        }
+        prefix_cache_hits_count++;
+        return true;
+    }
+
     void warm_start_from_profile() {
         warm_loaded_slots = 0;
         warm_load_ms = 0.0;
@@ -679,28 +1105,52 @@ struct Engine::Impl {
         fclose(fp);
         if (!ok) return;
 
-        std::vector<std::pair<float, int32_t>> ranked;
-        ranked.reserve(kNumKeys);
+        // Build (dst_slot, key, score) load list respecting dual_arena hot/cold separation
+        struct WarmItem { int slot; int32_t key; float score; };
+        std::vector<WarmItem> items;
         uint64_t limit = std::min<uint64_t>(kNumKeys, experts_total_slots);
-        for (uint64_t k = 0; k < limit; ++k) {
-            if (scores[k] > 0.0f) ranked.emplace_back(scores[k], int32_t(k));
+        if (dual_arena) {
+            std::vector<std::pair<float, int32_t>> hot_r, cold_r;
+            hot_r.reserve(limit / 2);
+            cold_r.reserve(limit / 2);
+            for (uint64_t k = 0; k < limit; ++k) {
+                if (scores[k] <= 0.0f) continue;
+                if (expert_fmt(k) == 0u) hot_r.emplace_back(scores[k], int32_t(k));
+                else cold_r.emplace_back(scores[k], int32_t(k));
+            }
+            int nh = std::min<int>(active_hot_slots, int(hot_r.size()));
+            int nc = std::min<int>(active_cold_slots, int(cold_r.size()));
+            if (nh > 0) std::partial_sort(hot_r.begin(), hot_r.begin() + nh, hot_r.end(),
+                                          [](const auto& a, const auto& b) { return a.first > b.first; });
+            if (nc > 0) std::partial_sort(cold_r.begin(), cold_r.begin() + nc, cold_r.end(),
+                                          [](const auto& a, const auto& b) { return a.first > b.first; });
+            items.reserve(size_t(nh + nc));
+            for (int i = 0; i < nh; ++i) items.push_back({i, hot_r[i].second, hot_r[i].first});
+            for (int i = 0; i < nc; ++i) items.push_back({hot_slots + i, cold_r[i].second, cold_r[i].first});
+        } else {
+            std::vector<std::pair<float, int32_t>> ranked;
+            ranked.reserve(kNumKeys);
+            for (uint64_t k = 0; k < limit; ++k) {
+                if (scores[k] > 0.0f) ranked.emplace_back(scores[k], int32_t(k));
+            }
+            int n = std::min<int>(active_slots, int(ranked.size()));
+            if (n > 0) std::partial_sort(ranked.begin(), ranked.begin() + n, ranked.end(),
+                                         [](const auto& a, const auto& b) { return a.first > b.first; });
+            items.reserve(size_t(n));
+            for (int i = 0; i < n; ++i) items.push_back({i, ranked[i].second, ranked[i].first});
         }
-        if (ranked.empty()) return;
-        int n = std::min<int>(active_slots, int(ranked.size()));
-        std::partial_sort(ranked.begin(), ranked.begin() + n, ranked.end(),
-                          [](const auto& a, const auto& b) { return a.first > b.first; });
+        if (items.empty()) return;
 
         double t0 = now_ms();
-        // Batch async NVMe reads via MTLIOCommandQueue in 64-expert chunks
         constexpr int kChunk = 64;
+        const int n = int(items.size());
         std::vector<id<MTLIOCommandBuffer>> pending;
         pending.reserve((n + kChunk - 1) / kChunk);
         for (int start = 0; start < n; start += kChunk) {
             int end = std::min(n, start + kChunk);
             id<MTLIOCommandBuffer> iocb = [io_queue commandBuffer];
-            for (int s = start; s < end; ++s) {
-                uint64_t key = uint64_t(ranked[s].second);
-                load_expert_io(iocb, uint32_t(s), key);
+            for (int i = start; i < end; ++i) {
+                load_expert_io(iocb, uint32_t(items[i].slot), uint64_t(items[i].key));
             }
             [iocb commit];
             pending.push_back(iocb);
@@ -709,15 +1159,16 @@ struct Engine::Impl {
             [iocb waitUntilCompleted];
         }
 
-        // Populate metadata: hottest experts get highest LRU stamp and gentle LFU prior [1..8]
-        float max_s = ranked[0].first;
-        for (int s = n - 1; s >= 0; --s) {
-            int32_t key = ranked[s].second;
-            slot_key[s] = key;
-            key_to_slot[key] = int16_t(s);
-            slot_stamp[s] = ++access_clock;
-            float norm = (max_s > 0.0f) ? (ranked[s].first / max_s) : 0.0f;
-            key_freq[key] = uint16_t(1 + int(norm * 7.0f));
+        float max_s = 0.0f;
+        for (const auto& it : items) max_s = std::max(max_s, it.score);
+        // Sort ascending by score so hottest experts get the newest LRU stamp
+        std::sort(items.begin(), items.end(), [](const WarmItem& a, const WarmItem& b) { return a.score < b.score; });
+        for (const auto& it : items) {
+            slot_key[it.slot] = it.key;
+            key_to_slot[it.key] = int16_t(it.slot);
+            slot_stamp[it.slot] = ++access_clock;
+            float norm = (max_s > 0.0f) ? (it.score / max_s) : 0.0f;
+            key_freq[it.key] = uint16_t(1 + int(norm * 7.0f));
         }
         warm_loaded_slots = n;
         warm_load_ms = now_ms() - t0;
@@ -855,6 +1306,7 @@ struct Engine::Impl {
     // Optional pred_next_lw computes cross-layer speculative router logits for layer L+1 into b_pred_router!
     void encode_layer_partA(id<MTLComputeCommandEncoder> enc, const LayerWeights& lw,
                             int gdn_i, id<MTLBuffer> kc, id<MTLBuffer> vc,
+                            id<MTLBuffer> ks, id<MTLBuffer> vs,
                             id<MTLBuffer> hyper_buf, int cur_pos, int T,
                             const LayerWeights* pred_next_lw = nullptr) {
         int alt_bank = 1 - cur_bank;
@@ -980,23 +1432,47 @@ struct Engine::Impl {
             [enc setBytes:&ap length:sizeof(ap) atIndex:4];
             [enc dispatchThreadgroups:MTLSizeMake(kAttnQHeads, uint32_t(T), 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
-            [enc setComputePipelineState:p_attn_kv];
-            [enc setBuffer:b_k offset:0 atIndex:0];
-            [enc setBuffer:b_v offset:0 atIndex:1];
-            [enc setBuffer:resident_buf offset:lw.attn.k_norm.offset atIndex:2];
-            [enc setBuffer:kc offset:0 atIndex:3];
-            [enc setBuffer:vc offset:0 atIndex:4];
-            [enc setBytes:&ap length:sizeof(ap) atIndex:5];
-            [enc dispatchThreadgroups:MTLSizeMake(kAttnKVHeads, uint32_t(T), 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            if (kv_q8) {
+                [enc setComputePipelineState:p_attn_kv_q8];
+                [enc setBuffer:b_k offset:0 atIndex:0];
+                [enc setBuffer:b_v offset:0 atIndex:1];
+                [enc setBuffer:resident_buf offset:lw.attn.k_norm.offset atIndex:2];
+                [enc setBuffer:kc offset:0 atIndex:3];
+                [enc setBuffer:vc offset:0 atIndex:4];
+                [enc setBuffer:ks offset:0 atIndex:5];
+                [enc setBuffer:vs offset:0 atIndex:6];
+                [enc setBytes:&ap length:sizeof(ap) atIndex:7];
+                [enc dispatchThreadgroups:MTLSizeMake(kAttnKVHeads, uint32_t(T), 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
-            [enc setComputePipelineState:p_attn_sdpa];
-            [enc setBuffer:b_q offset:0 atIndex:0];
-            [enc setBuffer:b_gate offset:0 atIndex:1];
-            [enc setBuffer:kc offset:0 atIndex:2];
-            [enc setBuffer:vc offset:0 atIndex:3];
-            [enc setBuffer:b_attn_out offset:0 atIndex:4];
-            [enc setBytes:&ap length:sizeof(ap) atIndex:5];
-            [enc dispatchThreadgroups:MTLSizeMake(kAttnQHeads, uint32_t(T), 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                [enc setComputePipelineState:p_attn_sdpa_split_q8];
+                [enc setBuffer:b_q offset:0 atIndex:0];
+                [enc setBuffer:b_gate offset:0 atIndex:1];
+                [enc setBuffer:kc offset:0 atIndex:2];
+                [enc setBuffer:vc offset:0 atIndex:3];
+                [enc setBuffer:ks offset:0 atIndex:4];
+                [enc setBuffer:vs offset:0 atIndex:5];
+                [enc setBuffer:b_attn_out offset:0 atIndex:6];
+                [enc setBytes:&ap length:sizeof(ap) atIndex:7];
+                [enc dispatchThreadgroups:MTLSizeMake(kAttnQHeads, uint32_t(T), 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            } else {
+                [enc setComputePipelineState:p_attn_kv];
+                [enc setBuffer:b_k offset:0 atIndex:0];
+                [enc setBuffer:b_v offset:0 atIndex:1];
+                [enc setBuffer:resident_buf offset:lw.attn.k_norm.offset atIndex:2];
+                [enc setBuffer:kc offset:0 atIndex:3];
+                [enc setBuffer:vc offset:0 atIndex:4];
+                [enc setBytes:&ap length:sizeof(ap) atIndex:5];
+                [enc dispatchThreadgroups:MTLSizeMake(kAttnKVHeads, uint32_t(T), 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+                [enc setComputePipelineState:(use_split_sdpa ? p_attn_sdpa_split : p_attn_sdpa)];
+                [enc setBuffer:b_q offset:0 atIndex:0];
+                [enc setBuffer:b_gate offset:0 atIndex:1];
+                [enc setBuffer:kc offset:0 atIndex:2];
+                [enc setBuffer:vc offset:0 atIndex:3];
+                [enc setBuffer:b_attn_out offset:0 atIndex:4];
+                [enc setBytes:&ap length:sizeof(ap) atIndex:5];
+                [enc dispatchThreadgroups:MTLSizeMake(kAttnQHeads, uint32_t(T), 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            }
 
             encode_qmv(enc, lw.attn.o, b_attn_out, b_branch, T);
         }
@@ -1103,6 +1579,10 @@ struct Engine::Impl {
                     uniq_min_rank[unique_count] = k;
                     unique_count++;
                     step_ws++;
+                    if (dual_arena) {
+                        uint64_t fs = (uint64_t(layer_slot) * expert_num + uint64_t(e)) % experts_total_slots;
+                        if (expert_fmt(fs) == 0u) step_ws_hot++; else step_ws_cold++;
+                    }
                 } else if (k < uniq_min_rank[found]) {
                     uniq_min_rank[found] = k;
                 }
@@ -1184,10 +1664,10 @@ struct Engine::Impl {
             }
         }
 
-        // Build safe staging slot list for transient misses
-        int bank_base = (double_buf_bank >= 0) ? (cache_slots + double_buf_bank * 16) : cache_slots;
-        int bank_cap  = (double_buf_bank >= 0) ? 16 : kStagingSlots;
-        int stage_pool[32];
+        // Build safe staging slot list for transient misses (32 slots per bank for T<=4)
+        int bank_base = (double_buf_bank >= 0) ? (total_cache_slots + double_buf_bank * 32) : total_cache_slots;
+        int bank_cap  = (double_buf_bank >= 0) ? 32 : kStagingSlots;
+        int stage_pool[64];
         int stage_n = 0;
         int pref_tail_start = has_pref ? pref->count : 0;
         for (int i = pref_tail_start; i < bank_cap; ++i) {
@@ -1207,7 +1687,7 @@ struct Engine::Impl {
             }
             for (int j = 0; j < pref->count; ++j) {
                 // only staging-bank slots may be recycled; a prefetch admitted to the cache keeps its slot
-                if (!pref_used[j] && pref->slots[j] >= uint32_t(cache_slots)) stage_pool[stage_n++] = int(pref->slots[j]);
+                if (!pref_used[j] && pref->slots[j] >= uint32_t(total_cache_slots)) stage_pool[stage_n++] = int(pref->slots[j]);
             }
         }
 
@@ -1218,8 +1698,8 @@ struct Engine::Impl {
             int key = keys[u];
             int chosen = -1;
 
-            if (cache_slots > 0) {
-                uint32_t busy[48];
+            if (total_cache_slots > 0) {
+                uint32_t busy[64];
                 int n_busy = 0;
                 for (int j = 0; j < unique_count; ++j)
                     if (!skipped_u[j] && (pinned_u[j] || j < u)) busy[n_busy++] = uniq_slots[j];
@@ -1258,7 +1738,7 @@ struct Engine::Impl {
                     if (skipped_u[u]) continue;
                     bool is_r = ready_now[u];
                     if ((pass == 0 && !is_r) || (pass == 1 && is_r)) continue;
-                    out_mp->uniq_slots[kept] = uniq_slots[u];
+                    out_mp->uniq_slots[kept] = slot_off_4k[uniq_slots[u]];
                     out_mp->uniq_tok_mask[kept] = uniq_mask[u];
                     out_mp->uniq_fmt[kept] = expert_fmt(uint64_t(keys[u]) % experts_total_slots);
                     for (int b = 0; b < 4; ++b) out_mp->uniq_tok_w[kept * 4 + b] = uniq_w[u * 4 + b];
@@ -1270,7 +1750,7 @@ struct Engine::Impl {
             out_mp->u_begin = 0;
             out_mp->u_end = uint32_t(kept);
             out_mp->accum_mode = 0;
-            out_mp->expert_stride = uint32_t(expert_bytes);
+            out_mp->expert_stride = kSlotAlign;
             out_mp->gw_off = uint32_t(ef[0].offset); out_mp->gs_off = uint32_t(ef[1].offset); out_mp->gb_off = uint32_t(ef[2].offset);
             out_mp->uw_off = uint32_t(ef[3].offset); out_mp->us_off = uint32_t(ef[4].offset); out_mp->ub_off = uint32_t(ef[5].offset);
             out_mp->dw_off = uint32_t(ef[6].offset); out_mp->ds_off = uint32_t(ef[7].offset); out_mp->db_off = uint32_t(ef[8].offset);
@@ -1450,7 +1930,7 @@ struct Engine::Impl {
             [enc1 setBytes:&hid length:4 atIndex:3];
             [enc1 dispatchThreads:MTLSizeMake(hid, uint32_t(T), 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
-            encode_layer_partA(enc1, mtp.layer, -1, mtp_k_cache, mtp_v_cache, b_mtp_hyper, cur_mtp_pos, T);
+            encode_layer_partA(enc1, mtp.layer, -1, mtp_k_cache, mtp_v_cache, mtp_k_scale, mtp_v_scale, b_mtp_hyper, cur_mtp_pos, T);
             [enc1 endEncoding];
             [cb1 commit];
             [cb1 waitUntilCompleted];
@@ -1516,19 +1996,43 @@ struct Engine::Impl {
             id<MTLComputeCommandEncoder> enc2 = [cb2 computeCommandEncoder];
             {
                 MoeExpertParams mp{};
-                for (int k = 0; k < kTopK; ++k) { mp.slots[k] = slots[k]; mp.weights[k] = req_w[k]; }
-                mp.expert_stride = uint32_t(expert_bytes);
+                bool any_cold = false;
+                for (int k = 0; k < kTopK; ++k) {
+                    mp.slots[k] = slot_off_4k[slots[k]];
+                    mp.weights[k] = req_w[k];
+                    uint64_t fs = (uint64_t(kMtpLayerSlot) * expert_num + uint64_t(req_exp[k])) % experts_total_slots;
+                    mp.fmt[k] = expert_fmt(fs);
+                    if (mp.fmt[k] != 0u) any_cold = true;
+                }
+                mp.expert_stride = kSlotAlign;
                 mp.gw_off = uint32_t(ef[0].offset); mp.gs_off = uint32_t(ef[1].offset); mp.gb_off = uint32_t(ef[2].offset);
                 mp.uw_off = uint32_t(ef[3].offset); mp.us_off = uint32_t(ef[4].offset); mp.ub_off = uint32_t(ef[5].offset);
                 mp.dw_off = uint32_t(ef[6].offset); mp.ds_off = uint32_t(ef[7].offset); mp.db_off = uint32_t(ef[8].offset);
+                mp.c_gw_off = uint32_t(cf[0].offset); mp.c_gs_off = uint32_t(cf[1].offset); mp.c_gb_off = uint32_t(cf[2].offset);
+                mp.c_uw_off = uint32_t(cf[3].offset); mp.c_us_off = uint32_t(cf[4].offset); mp.c_ub_off = uint32_t(cf[5].offset);
+                mp.c_dw_off = uint32_t(cf[6].offset); mp.c_ds_off = uint32_t(cf[7].offset); mp.c_db_off = uint32_t(cf[8].offset);
+
+                if (any_cold) {
+                    [enc2 setComputePipelineState:p_had128];
+                    [enc2 setBuffer:b_mixed offset:last_mixed_off atIndex:0];
+                    [enc2 setBuffer:b_mixed_had offset:0 atIndex:1];
+                    [enc2 dispatchThreadgroups:MTLSizeMake(kHidden / 128, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                }
 
                 [enc2 setComputePipelineState:p_moe_gu];
                 [enc2 setBuffer:b_mixed offset:last_mixed_off atIndex:0];
                 [enc2 setBuffer:b_exp_pool offset:0 atIndex:1];
                 [enc2 setBuffer:b_ex_h_all offset:0 atIndex:2];
                 [enc2 setBytes:&mp length:sizeof(mp) atIndex:3];
-                [enc2 setBuffer:b_mixed offset:last_mixed_off atIndex:4];
+                [enc2 setBuffer:(any_cold ? b_mixed_had : b_mixed) offset:(any_cold ? 0 : last_mixed_off) atIndex:4];
                 [enc2 dispatchThreadgroups:MTLSizeMake(kMoeInter / 4, kTopK, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+                if (any_cold) {
+                    [enc2 setComputePipelineState:p_had128_h_t1];
+                    [enc2 setBuffer:b_ex_h_all offset:0 atIndex:0];
+                    [enc2 setBytes:&mp length:sizeof(mp) atIndex:1];
+                    [enc2 dispatchThreadgroups:MTLSizeMake(kMoeInter / 128, kTopK, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                }
 
                 [enc2 setComputePipelineState:p_moe_down];
                 [enc2 setBuffer:b_ex_h_all offset:0 atIndex:0];
@@ -1542,14 +2046,39 @@ struct Engine::Impl {
             encode_hc_write_off(enc2, b_mtp_hyper, last_hyper_off, b_branch, 0, b_inj, last_inj_off, 1);
 
             encode_hc_off(enc2, mtp.final_mixer, b_mtp_hyper, last_hyper_off, b_mixed, 0, nil, 1);
-            encode_qmv(enc2, lm_head, b_mixed, b_logits, 1);
-            uint32_t vocab = kVocab;
-            [enc2 setComputePipelineState:p_argmax_conf];
-            [enc2 setBuffer:b_logits offset:0 atIndex:0];
-            [enc2 setBuffer:b_argmax_ids offset:0 atIndex:1];
-            [enc2 setBuffer:b_argmax_probs offset:0 atIndex:2];
-            [enc2 setBytes:&vocab length:4 atIndex:3];
-            [enc2 dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            if (flash_head_ready && draft_vocab_count > 0 && draft_vocab_count < kVocab &&
+                (lm_head.bits == 4 || lm_head.bits == 6 || lm_head.bits == 8)) {
+                id<MTLComputePipelineState> fpipe = (lm_head.bits == 4) ? p_qmv_q4_idx
+                                                  : ((lm_head.bits == 6) ? p_qmv_q6_idx : p_qmv_q8_idx);
+                uint32_t n_rows = uint32_t(draft_vocab_count);
+                QMVParams qp{n_rows, lm_head.in_dim, lm_head.group_size, lm_head.bits, 1u};
+                [enc2 setComputePipelineState:fpipe];
+                [enc2 setBuffer:b_mixed offset:0 atIndex:0];
+                [enc2 setBuffer:resident_buf offset:lm_head.w.offset atIndex:1];
+                [enc2 setBuffer:resident_buf offset:lm_head.s.offset atIndex:2];
+                [enc2 setBuffer:resident_buf offset:lm_head.b.offset atIndex:3];
+                [enc2 setBuffer:b_logits offset:0 atIndex:4];
+                [enc2 setBytes:&qp length:sizeof(qp) atIndex:5];
+                [enc2 setBuffer:b_draft_vocab_ids offset:0 atIndex:6];
+                [enc2 dispatchThreadgroups:MTLSizeMake((n_rows + 7u) / 8u, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+                [enc2 setComputePipelineState:p_argmax_idx];
+                [enc2 setBuffer:b_logits offset:0 atIndex:0];
+                [enc2 setBuffer:b_draft_vocab_ids offset:0 atIndex:1];
+                [enc2 setBuffer:b_argmax_ids offset:0 atIndex:2];
+                [enc2 setBuffer:b_argmax_probs offset:0 atIndex:3];
+                [enc2 setBytes:&n_rows length:4 atIndex:4];
+                [enc2 dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            } else {
+                encode_qmv(enc2, lm_head, b_mixed, b_logits, 1);
+                uint32_t vocab = kVocab;
+                [enc2 setComputePipelineState:p_argmax_conf];
+                [enc2 setBuffer:b_logits offset:0 atIndex:0];
+                [enc2 setBuffer:b_argmax_ids offset:0 atIndex:1];
+                [enc2 setBuffer:b_argmax_probs offset:0 atIndex:2];
+                [enc2 setBytes:&vocab length:4 atIndex:3];
+                [enc2 dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            }
             [enc2 endEncoding];
             [cb2 commit];
             [cb2 waitUntilCompleted];
@@ -1630,7 +2159,13 @@ struct Engine::Impl {
         apply_budget();
         if (step_ws > 0) {  // one decode step (forward + MTP head) since the previous forward started
             ws_ema = 0.8 * ws_ema + 0.2 * step_ws;
+            if (dual_arena) {
+                ws_hot_ema  = 0.8 * ws_hot_ema  + 0.2 * step_ws_hot;
+                ws_cold_ema = 0.8 * ws_cold_ema + 0.2 * step_ws_cold;
+            }
             step_ws = 0;
+            step_ws_hot = 0;
+            step_ws_cold = 0;
             choose_policy();
         }
         total_steps_seen += uint32_t(T);
@@ -1647,12 +2182,12 @@ struct Engine::Impl {
         if (T == 1) {
             MoeExpertParams mp{};
             for (int k = 0; k < kTopK; ++k) {
-                mp.slots[k] = slots[k];
+                mp.slots[k] = slot_off_4k[slots[k]];
                 mp.weights[k] = req_w[k];
                 uint64_t fs = (uint64_t(l) * expert_num + uint64_t(req_exp[k])) % experts_total_slots;
                 mp.fmt[k] = (req_w[k] == 0.0f) ? 0u : expert_fmt(fs);
             }
-            mp.expert_stride = uint32_t(expert_bytes);
+            mp.expert_stride = kSlotAlign;
             mp.gw_off = uint32_t(ef[0].offset); mp.gs_off = uint32_t(ef[1].offset); mp.gb_off = uint32_t(ef[2].offset);
             mp.uw_off = uint32_t(ef[3].offset); mp.us_off = uint32_t(ef[4].offset); mp.ub_off = uint32_t(ef[5].offset);
             mp.dw_off = uint32_t(ef[6].offset); mp.ds_off = uint32_t(ef[7].offset); mp.db_off = uint32_t(ef[8].offset);
@@ -1761,7 +2296,7 @@ struct Engine::Impl {
             double t_start = now_ms();
             double t_embed = 0, t_ple = 0, sw_route = 0;
             int total_hits = 0, total_lookups = 0, total_uniq = 0, total_pref_hits = 0, total_pref_issued = 0;
-            const bool use_prefetch = (cur_prefk() > 0 && T <= 2);
+            const bool use_prefetch = (cur_prefk() > 0 && T <= (pref_t4 ? 4 : 2));
             PrefetchState pref;
             id<MTLIOCommandBuffer> bank_pref_iocb[2] = {nil, nil};  // last prefetch into each staging bank
             begin_forward(T);
@@ -1779,7 +2314,9 @@ struct Engine::Impl {
                 int ai = attn_idx[nl];
                 const LayerWeights* pred_after =
                     (use_prefetch && nl >= 1 && nl + 1 < kLayers && !layers[nl + 1].has_ple) ? &layers[nl + 1] : nullptr;
-                encode_layer_partA(enc, layers[nl], gdn_idx[nl], ai >= 0 ? k_caches[ai] : nil, ai >= 0 ? v_caches[ai] : nil,
+                encode_layer_partA(enc, layers[nl], gdn_idx[nl],
+                                   ai >= 0 ? k_caches[ai] : nil, ai >= 0 ? v_caches[ai] : nil,
+                                   (ai >= 0 && kv_q8) ? k_scales[ai] : nil, (ai >= 0 && kv_q8) ? v_scales[ai] : nil,
                                    b_hyper, pos, T, pred_after);
             };
             const bool use_split = split_moe && (T >= 2);
@@ -1911,13 +2448,13 @@ struct Engine::Impl {
                     PrefetchState next_pref;
                     if (want_next_pref && pred_cand_n > 0) {
                         int nl = l + 1;
-                        int next_bank_base = cache_slots + (nl & 1) * 16;
+                        int next_bank_base = total_cache_slots + (nl & 1) * 32;
                         int np = 0, n_stage = 0;
                         for (int i = 0; i < pred_cand_n && np < cur_prefk(); ++i) {
                             int e = pred_cand_exp[i];
                             int key = nl * kExperts + e;
                             if (key_to_slot[key] >= 0) continue;
-                            uint32_t busy[48];
+                            uint32_t busy[64];
                             int n_busy = 0;
                             for (int j = 0; j < T * kTopK; ++j) busy[n_busy++] = slots[j];
                             if (pref.layer == l) for (int j = 0; j < pref.count; ++j) busy[n_busy++] = pref.slots[j];
@@ -2004,7 +2541,7 @@ struct Engine::Impl {
             double sw_gpu_busy = 0, sw_route = 0; int sw_syncs = 0;
             int total_hits = 0, total_lookups = 0, total_uniq = 0;
             int total_pref_hits = 0, total_pref_issued = 0;
-            const bool use_prefetch = (cur_prefk() > 0 && T <= 2 && ckpts == nullptr);
+            const bool use_prefetch = (cur_prefk() > 0 && T <= (pref_t4 ? 4 : 2) && ckpts == nullptr);
             PrefetchState pref;
             begin_forward(T);
 
@@ -2021,7 +2558,7 @@ struct Engine::Impl {
             {
                 id<MTLCommandBuffer> cb0 = [queue commandBuffer];
                 id<MTLComputeCommandEncoder> enc0 = [cb0 computeCommandEncoder];
-                encode_layer_partA(enc0, layers[0], gdn_idx[0], nil, nil, b_hyper, pos, T);
+                encode_layer_partA(enc0, layers[0], gdn_idx[0], nil, nil, nil, nil, b_hyper, pos, T);
                 [enc0 endEncoding];
                 [cb0 commit];
                 [cb0 waitUntilCompleted];
@@ -2112,6 +2649,8 @@ struct Engine::Impl {
                         encode_layer_partA(enc2, layers[nl], gdn_idx[nl],
                                            ai >= 0 ? k_caches[ai] : nil,
                                            ai >= 0 ? v_caches[ai] : nil,
+                                           (ai >= 0 && kv_q8) ? k_scales[ai] : nil,
+                                           (ai >= 0 && kv_q8) ? v_scales[ai] : nil,
                                            b_hyper, pos, T, pred_after_nl);
                     } else if (fuse_lm) {
                         encode_lm_argmax(enc2, T);
@@ -2126,7 +2665,7 @@ struct Engine::Impl {
                     PrefetchState next_pref;
                     if (want_next_pref && pred_cand_n > 0) {
                         int nl = l + 1;
-                        int next_bank_base = cache_slots + (nl & 1) * 16;
+                        int next_bank_base = total_cache_slots + (nl & 1) * 32;
                         int np = 0;
                         int n_stage = 0;
                         for (int i = 0; i < pred_cand_n && np < cur_prefk(); ++i) {
@@ -2135,7 +2674,7 @@ struct Engine::Impl {
                             if (key_to_slot[key] >= 0) continue; // already cached
                             // Stage 1: prefetch goes through the same admission as a miss, zero-copy into the
                             // cache slot (Stage 0 found staged prefetches never entered the pool).
-                            uint32_t busy[48];
+                            uint32_t busy[64];
                             int n_busy = 0;
                             for (int j = 0; j < T * kTopK; ++j) busy[n_busy++] = slots[j];
                             if (pref.layer == l) for (int j = 0; j < pref.count; ++j) busy[n_busy++] = pref.slots[j];
@@ -2216,6 +2755,8 @@ struct Engine::Impl {
                         encode_layer_partA(enca, layers[nl], gdn_idx[nl],
                                            ai >= 0 ? k_caches[ai] : nil,
                                            ai >= 0 ? v_caches[ai] : nil,
+                                           (ai >= 0 && kv_q8) ? k_scales[ai] : nil,
+                                           (ai >= 0 && kv_q8) ? v_scales[ai] : nil,
                                            b_hyper, pos, T, pred_after_nl);
                         [enca endEncoding];
                         [cba commit];
@@ -2299,6 +2840,12 @@ bool Engine::load(const std::string& bundle_dir,
             impl_->b_route_indirect = impl_->make_shared((kLayers + 1) * 2 * 16);
             impl_->pipelined = getenv("UNDERTOW_SYNC") == nullptr;
             impl_->split_moe = getenv("UNDERTOW_SPLIT_MOE") != nullptr; // opt-in: measured -4.7% on M5 due to extra event/launch overhead
+            impl_->pref_t4 = getenv("UNDERTOW_PREF_T2_ONLY") == nullptr;
+            impl_->use_split_sdpa = getenv("UNDERTOW_OLD_SDPA") == nullptr;
+            if (const char* kvq = getenv("UNDERTOW_KV_QUANT")) {
+                impl_->kv_q8 = (strcmp(kvq, "q8") == 0 || strcmp(kvq, "1") == 0);
+            }
+            if (getenv("UNDERTOW_PREFIX_CACHE")) impl_->prefix_cache_enabled = true;
             impl_->allow_draft_zero = getenv("UNDERTOW_NO_SPEC_GOV") == nullptr;
             if (const char* tsr = getenv("UNDERTOW_TAIL_SKIP_RANK")) {
                 impl_->tail_skip_rank = std::max(4, std::min(kTopK, atoi(tsr)));
@@ -2361,9 +2908,16 @@ bool Engine::load(const std::string& bundle_dir,
             impl_->p_gdn_norm        = make_pipe("gdn_norm_gate");
             impl_->p_attn_q          = make_pipe("attn_prep_q");
             impl_->p_attn_kv         = make_pipe("attn_prep_kv_store");
+            impl_->p_attn_kv_q8      = make_pipe("attn_prep_kv_store_q8");
             impl_->p_attn_sdpa       = make_pipe("attn_sdpa_gate");
+            impl_->p_attn_sdpa_split = make_pipe("attn_sdpa_gate_split");
+            impl_->p_attn_sdpa_split_q8 = make_pipe("attn_sdpa_gate_split_q8");
             impl_->p_swiglu          = make_pipe("swiglu_mul");
             impl_->p_argmax_conf     = make_pipe("argmax_conf_tn");
+            impl_->p_qmv_q4_idx      = make_pipe("qmv_q4_indexed");
+            impl_->p_qmv_q6_idx      = make_pipe("qmv_q6_indexed");
+            impl_->p_qmv_q8_idx      = make_pipe("qmv_q8_indexed");
+            impl_->p_argmax_idx      = make_pipe("argmax_conf_indexed");
 
             // Parse manifest.json
             NSString* mpath = [@(bundle_dir.c_str()) stringByAppendingPathComponent:@"manifest.json"];
@@ -2471,6 +3025,7 @@ bool Engine::load(const std::string& bundle_dir,
                     fclose(fidx);
                 }
                 if (NSDictionary* cf_dict = xm[@"cold_format"]) {
+                    impl_->cold_expert_bytes = [cf_dict[@"expert_bytes"] unsignedLongLongValue];
                     NSArray* cfields = cf_dict[@"fields"];
                     for (int i = 0; i < 9 && i < (int)[cfields count]; ++i) {
                         impl_->cf[i].offset = [cfields[i][@"offset"] unsignedLongLongValue];
@@ -2599,14 +3154,24 @@ bool Engine::load(const std::string& bundle_dir,
             impl_->b_gdn_conv_trace = impl_->make_shared(size_t(g_count) * 3 * kGdnC * sizeof(uint16_t));
             impl_->b_gdn_ab_trace   = impl_->make_shared(size_t(g_count) * 3 * 64 * sizeof(float));
 
-            size_t kv_bytes = size_t(kAttnKVHeads) * max_seq_len * kAttnHeadDim * sizeof(uint16_t);
+            size_t kv_elem_sz = impl_->kv_q8 ? sizeof(int8_t) : sizeof(uint16_t);
+            size_t kv_bytes = size_t(kAttnKVHeads) * max_seq_len * kAttnHeadDim * kv_elem_sz;
+            size_t kv_sc_bytes = size_t(kAttnKVHeads) * max_seq_len * sizeof(float);
             for (int i = 0; i < a_count; ++i) {
                 impl_->k_caches.push_back(impl_->make_shared(kv_bytes));
                 impl_->v_caches.push_back(impl_->make_shared(kv_bytes));
+                if (impl_->kv_q8) {
+                    impl_->k_scales.push_back(impl_->make_shared(kv_sc_bytes));
+                    impl_->v_scales.push_back(impl_->make_shared(kv_sc_bytes));
+                }
             }
             if (use_mtp) {
                 impl_->mtp_k_cache = impl_->make_shared(kv_bytes);
                 impl_->mtp_v_cache = impl_->make_shared(kv_bytes);
+                if (impl_->kv_q8) {
+                    impl_->mtp_k_scale = impl_->make_shared(kv_sc_bytes);
+                    impl_->mtp_v_scale = impl_->make_shared(kv_sc_bytes);
+                }
             }
 
             // Scratch buffers (sized for kMaxT = 4!)
@@ -2656,14 +3221,104 @@ bool Engine::load(const std::string& bundle_dir,
             impl_->b_mtp_hyper = impl_->make_shared(kMaxT * kHCWidth * 4);
             impl_->b_mtp_chain_h = impl_->make_shared(kHCWidth * 4);
             impl_->b_saved_hyper = impl_->make_shared(kMaxT * kHCWidth * 4);
+            impl_->b_draft_vocab_ids = impl_->make_shared(kVocab * sizeof(uint32_t));
 
-            // Expert cache pool (cache_slots persistent + 16 transient staging slots for T=2)
-            size_t total_pool_slots = size_t(impl_->cache_slots + Impl::kStagingSlots);
+            if (const char* ep = getenv("UNDERTOW_PROFILE_PATH")) {
+                impl_->profile_path = ep;
+            } else {
+                impl_->profile_path = bundle_dir + "/expert_profile.bin";
+            }
+
+            // Dual-Size Hot/Cold Expert Arena: packs Hot Q4 and Cold Hadamard Q2/Q3 inside the exact same RAM budget!
+            const uint64_t align4k = Impl::kSlotAlign;
+            impl_->hot_slot_bytes  = (impl_->expert_bytes + align4k - 1) & ~(align4k - 1);
+            impl_->cold_slot_bytes = (impl_->cold_expert_bytes > 0)
+                                   ? ((impl_->cold_expert_bytes + align4k - 1) & ~(align4k - 1))
+                                   : impl_->hot_slot_bytes;
+
+            impl_->dual_arena = false;
+            impl_->hot_slots = impl_->cache_slots;
+            impl_->cold_slots = 0;
+            if (impl_->has_expert_index && impl_->cold_expert_bytes > 0 &&
+                impl_->cold_slot_bytes < impl_->hot_slot_bytes && impl_->cache_slots >= 32 &&
+                !getenv("UNDERTOW_FLAT_POOL")) {
+                int n_hot_b = 0, n_cold_b = 0;
+                for (const auto& ent : impl_->expert_index) {
+                    if (ent.fmt == 0u) n_hot_b++; else n_cold_b++;
+                }
+                if (n_hot_b >= 16 && n_cold_b >= 16) {
+                    double hot_frac = double(n_hot_b) / double(n_hot_b + n_cold_b);
+                    // If expert_profile.bin exists, match the actual hot/cold ratio of the top-N hottest experts!
+                    if (FILE* pfp = fopen(impl_->profile_path.c_str(), "rb")) {
+                        Impl::ProfileHeader hdr{};
+                        constexpr uint32_t kNumKeys = kTotalLayerSlots * kExperts;
+                        std::vector<float> scores(kNumKeys, 0.0f);
+                        if (fread(&hdr, sizeof(hdr), 1, pfp) == 1 && hdr.magic == Impl::kProfileMagic &&
+                            hdr.num_keys == kNumKeys && fread(scores.data(), sizeof(float), kNumKeys, pfp) == kNumKeys) {
+                            uint64_t lim = std::min<uint64_t>(kNumKeys, impl_->experts_total_slots);
+                            std::vector<std::pair<float, uint64_t>> rk;
+                            rk.reserve(lim);
+                            for (uint64_t k = 0; k < lim; ++k) if (scores[k] > 0.0f) rk.emplace_back(scores[k], k);
+                            int top_n = std::min<int>(impl_->cache_slots, int(rk.size()));
+                            if (top_n >= 32) {
+                                std::partial_sort(rk.begin(), rk.begin() + top_n, rk.end(),
+                                                  [](const auto& a, const auto& b) { return a.first > b.first; });
+                                double hot_w = 0.0, tot_w = 0.0;
+                                for (int i = 0; i < top_n; ++i) {
+                                    double w = std::max(1e-3, double(rk[i].first));
+                                    tot_w += w;
+                                    if (impl_->expert_fmt(rk[i].second) == 0u) hot_w += w;
+                                }
+                                if (tot_w > 0.0) hot_frac = hot_w / tot_w;
+                            }
+                        }
+                        fclose(pfp);
+                    }
+                    if (const char* hf_env = getenv("UNDERTOW_HOT_FRAC")) hot_frac = atof(hf_env);
+                    hot_frac = std::max(0.25, std::min(0.80, hot_frac));
+
+                    uint64_t budget_bytes = uint64_t(impl_->cache_slots) * impl_->hot_slot_bytes;
+                    double avg_b = hot_frac * double(impl_->hot_slot_bytes) + (1.0 - hot_frac) * double(impl_->cold_slot_bytes);
+                    int est_total = int(double(budget_bytes) / avg_b);
+                    int nh = std::min(n_hot_b, std::max(16, int(std::round(est_total * hot_frac))));
+                    if (uint64_t(nh) * impl_->hot_slot_bytes > budget_bytes) nh = int(budget_bytes / impl_->hot_slot_bytes);
+                    uint64_t rem = budget_bytes - uint64_t(nh) * impl_->hot_slot_bytes;
+                    int nc = std::min(n_cold_b, int(rem / impl_->cold_slot_bytes));
+                    if (nc >= 16) {
+                        impl_->dual_arena = true;
+                        impl_->hot_slots = nh;
+                        impl_->cold_slots = nc;
+                    }
+                }
+            }
+            impl_->total_cache_slots = impl_->hot_slots + impl_->cold_slots;
+            const size_t total_slots_all = size_t(impl_->total_cache_slots + Impl::kStagingSlots);
+            impl_->slot_byte_off.resize(total_slots_all);
+            impl_->slot_off_4k.resize(total_slots_all);
+            uint64_t cur_off = 0;
+            for (int s = 0; s < impl_->hot_slots; ++s) {
+                impl_->slot_byte_off[s] = cur_off;
+                impl_->slot_off_4k[s] = uint32_t(cur_off / align4k);
+                cur_off += impl_->hot_slot_bytes;
+            }
+            for (int s = 0; s < impl_->cold_slots; ++s) {
+                int idx = impl_->hot_slots + s;
+                impl_->slot_byte_off[idx] = cur_off;
+                impl_->slot_off_4k[idx] = uint32_t(cur_off / align4k);
+                cur_off += impl_->cold_slot_bytes;
+            }
+            for (int s = 0; s < Impl::kStagingSlots; ++s) {
+                int idx = impl_->total_cache_slots + s;
+                impl_->slot_byte_off[idx] = cur_off;
+                impl_->slot_off_4k[idx] = uint32_t(cur_off / align4k);
+                cur_off += impl_->hot_slot_bytes;
+            }
+
             {
                 // Pool on our own anonymous VM wrapped zero-copy as a Metal buffer: slot pages can then be
-                // released to the OS (madvise) when the governor shrinks the cache. Slot size is a 16 KiB multiple.
+                // released to the OS (madvise) when the governor shrinks the cache.
                 size_t pg = size_t(getpagesize());
-                size_t bytes = (total_pool_slots * impl_->expert_bytes + pg - 1) / pg * pg;
+                size_t bytes = size_t((cur_off + pg - 1) / pg * pg);
                 void* mem = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
                 if (mem == MAP_FAILED) { error_out = "mmap expert pool failed"; return false; }
                 impl_->pool_mem = static_cast<uint8_t*>(mem);
@@ -2672,20 +3327,19 @@ bool Engine::load(const std::string& bundle_dir,
                                                                 deallocator:^(void* p, NSUInteger n) { munmap(p, n); }];
             }
             if (!impl_->b_exp_pool) { error_out = "Failed to allocate expert pool MTLBuffer"; return false; }
-            impl_->slot_key.assign(impl_->cache_slots, -1);
-            impl_->slot_stamp.assign(impl_->cache_slots, 0);
-            impl_->active_slots = impl_->cache_slots;
+            impl_->slot_key.assign(impl_->total_cache_slots, -1);
+            impl_->slot_stamp.assign(impl_->total_cache_slots, 0);
+            impl_->active_hot_slots = impl_->hot_slots;
+            impl_->active_cold_slots = impl_->cold_slots;
+            impl_->active_slots = impl_->total_cache_slots;
             if (getenv("UNDERTOW_RAM_GOVERNOR") && impl_->cache_slots > 0) {
                 undertow::MemoryGovernor::Config gc;
                 gc.cap_slots = impl_->cache_slots;
                 gc.min_slots = std::min(128, impl_->cache_slots);
-                gc.slot_gib = double(impl_->expert_bytes) / 1073741824.0;
+                gc.slot_gib = double(impl_->hot_slot_bytes) / 1073741824.0;
                 int init = undertow::MemoryGovernor::initial_slots(gc);
                 impl_->governor = std::make_unique<undertow::MemoryGovernor>(gc, init);
-                impl_->active_slots = init;
-                if (init < impl_->cache_slots)
-                    madvise(impl_->pool_mem + size_t(init) * impl_->expert_bytes,
-                            size_t(impl_->cache_slots - init) * impl_->expert_bytes, MADV_FREE_REUSABLE);
+                impl_->apply_budget();
                 impl_->governor->start();
             }
             impl_->choose_policy();
@@ -2694,12 +3348,8 @@ bool Engine::load(const std::string& bundle_dir,
             impl_->session_freq.fill(0);
             impl_->key_last_tok.fill(0);
             impl_->total_steps_seen = 0;
-            if (const char* ep = getenv("UNDERTOW_PROFILE_PATH")) {
-                impl_->profile_path = ep;
-            } else {
-                impl_->profile_path = bundle_dir + "/expert_profile.bin";
-            }
             impl_->warm_start_from_profile();
+            impl_->load_flash_head_index(bundle_dir);
 
             reset_state();
             return true;
@@ -2723,8 +3373,13 @@ void Engine::reset_state() {
     }
     for (auto b : impl_->k_caches) std::memset([b contents], 0, [b length]);
     for (auto b : impl_->v_caches) std::memset([b contents], 0, [b length]);
+    for (auto b : impl_->k_scales) std::memset([b contents], 0, [b length]);
+    for (auto b : impl_->v_scales) std::memset([b contents], 0, [b length]);
     if (impl_->mtp_k_cache) std::memset([impl_->mtp_k_cache contents], 0, [impl_->mtp_k_cache length]);
     if (impl_->mtp_v_cache) std::memset([impl_->mtp_v_cache contents], 0, [impl_->mtp_v_cache length]);
+    if (impl_->mtp_k_scale) std::memset([impl_->mtp_k_scale contents], 0, [impl_->mtp_k_scale length]);
+    if (impl_->mtp_v_scale) std::memset([impl_->mtp_v_scale contents], 0, [impl_->mtp_v_scale length]);
+    impl_->reset_draft_vocab();
 }
 
 int32_t Engine::step(int32_t token_id, bool compute_logits, StepCheckpoints* ckpts, StepTiming* timing) {
@@ -2763,16 +3418,35 @@ int32_t Engine::prefill_and_draft_n(const std::vector<int32_t>& prompt_ids,
     if (prompt_ids.empty()) return -1;
     if (timing) *timing = StepTiming{};
     const size_t N = prompt_ids.size();
+    impl_->update_draft_vocab_from_tokens(prompt_ids.data(), N);
     int32_t first_tok = -1;
     double mtp_ms = 0.0;
 
-    // Stage 4A: Prefill in T=4 chunks (~2x faster TTFT!) while priming MTP KV cache cleanly!
     size_t i = 0;
+    // Sprint 1C: Prefix State Cache exact reuse (KV + GDN + PLE Conv + MTP KV)
+    if (impl_->try_restore_prefix_snapshot(prompt_ids)) {
+        i = impl_->prefix_snap.tokens.size();
+        if (impl_->mtp.enabled && !impl_->prefix_snap.last_hidden.empty()) {
+            float dummy_c = 0.0f;
+            int32_t bridge_tok = prompt_ids[i];
+            impl_->run_mtp(impl_->prefix_snap.last_hidden.data(), &bridge_tok, 1,
+                           /*advance_pos=*/true, /*pos_offset=*/0, /*compute_draft=*/false, dummy_c, mtp_ms);
+        }
+    }
+
+    // If prefix caching is enabled and we started from scratch on a prompt >= 32 tokens, stop 1 token early
+    // to snapshot the exact state at L = N - 1 (reusable for both identical prompts and arbitrary suffix extensions!).
+    const bool want_save_snap = impl_->prefix_cache_enabled && (i == 0) && (impl_->pos == 0) && (N >= 32);
+    const size_t snap_boundary = want_save_snap ? (N - 1) : 0;
+
+    // Stage 4A: Prefill in T=4 chunks (~2x faster TTFT!) while priming MTP KV cache cleanly!
     while (i < N) {
-        int C = int(std::min<size_t>(kMaxT, N - i));
+        size_t target_end = (want_save_snap && i < snap_boundary) ? snap_boundary : N;
+        int C = int(std::min<size_t>(kMaxT, target_end - i));
         int avail = impl_->max_seq - impl_->pos - 1;
         if (avail <= 0) break;
         if (C > avail) C = avail;
+        bool at_snap = (want_save_snap && i + size_t(C) == snap_boundary);
         bool last_chunk = (i + size_t(C) == N);
 
         int32_t chunk[4] = {};
@@ -2783,7 +3457,24 @@ int32_t Engine::prefill_and_draft_n(const std::vector<int32_t>& prompt_ids,
 
         if (last_chunk) first_tok = am[C - 1];
 
-        if (impl_->mtp.enabled) {
+        if (at_snap) {
+            std::memcpy([impl_->b_saved_hyper contents], [impl_->b_hyper contents], size_t(C) * kHCWidth * sizeof(float));
+            const float* sh = static_cast<const float*>([impl_->b_saved_hyper contents]);
+            if (impl_->mtp.enabled && C > 1) {
+                int32_t mtp_next[4] = {};
+                for (int b = 0; b < C - 1; ++b) mtp_next[b] = prompt_ids[i + size_t(b) + 1];
+                float dummy_c = 0.0f;
+                impl_->run_mtp(sh, mtp_next, C - 1, /*advance_pos=*/true, /*pos_offset=*/0, /*compute_draft=*/false, dummy_c, mtp_ms);
+            }
+            const float* last_h = sh + size_t(C - 1) * kHCWidth;
+            std::vector<int32_t> pfx(prompt_ids.begin(), prompt_ids.begin() + snap_boundary);
+            impl_->save_prefix_snapshot(pfx, last_h);
+            if (impl_->mtp.enabled) {
+                float dummy_c = 0.0f;
+                int32_t bridge_tok = prompt_ids[snap_boundary];
+                impl_->run_mtp(last_h, &bridge_tok, 1, /*advance_pos=*/true, /*pos_offset=*/0, /*compute_draft=*/false, dummy_c, mtp_ms);
+            }
+        } else if (impl_->mtp.enabled) {
             std::memcpy([impl_->b_saved_hyper contents], [impl_->b_hyper contents], size_t(C) * kHCWidth * sizeof(float));
             const float* sh = static_cast<const float*>([impl_->b_saved_hyper contents]);
             int32_t mtp_next[4] = {};
@@ -2901,6 +3592,7 @@ int Engine::step_mtp_n(int32_t cur_tok,
 
     // Commit exact GDN + PLE state for `emitted` input tokens (0-ns bank flip if emitted==T, else <0.4ms replay!)
     impl_->commit_state_tn(T, emitted, in_toks);
+    impl_->update_draft_vocab_from_tokens(out_toks, size_t(emitted));
 
     // Advance real MTP KV cache by `emitted` tokens & produce next 1..max_drafts drafts
     double mtp_ms = 0.0;
@@ -2935,6 +3627,30 @@ int Engine::tail_skip_rank() const {
     return impl_->tail_skip_rank;
 }
 
+void Engine::set_kv_q8(bool enable) {
+    impl_->kv_q8 = enable;
+}
+
+bool Engine::kv_q8() const {
+    return impl_->kv_q8;
+}
+
+void Engine::set_prefix_cache_enabled(bool enable) {
+    impl_->prefix_cache_enabled = enable;
+}
+
+void Engine::clear_prefix_cache() {
+    impl_->prefix_snap = Impl::PrefixSnapshot{};
+}
+
+int Engine::prefix_cache_hits() const {
+    return impl_->prefix_cache_hits_count;
+}
+
+int Engine::prefix_cache_saved_tokens() const {
+    return impl_->prefix_snap.pos;
+}
+
 void Engine::save_expert_profile() {
     impl_->save_expert_profile();
 }
@@ -2964,8 +3680,29 @@ double Engine::resident_gib() const {
 }
 
 int Engine::cache_active_slots() const { return impl_->active_slots; }
+bool Engine::dual_arena_enabled() const { return impl_->dual_arena; }
+int Engine::cache_hot_slots() const { return impl_->active_hot_slots; }
+int Engine::cache_cold_slots() const { return impl_->active_cold_slots; }
+int Engine::draft_vocab_size() const { return impl_->draft_vocab_count; }
 int Engine::governor_shrinks() const { return impl_->governor ? impl_->governor->shrinks() : 0; }
 int Engine::governor_grows() const { return impl_->governor ? impl_->governor->grows() : 0; }
+
+double Engine::kv_res_gib() const {
+    size_t bytes = 0;
+    for (auto b : impl_->k_caches) bytes += mincore_resident_bytes(b);
+    for (auto b : impl_->v_caches) bytes += mincore_resident_bytes(b);
+    for (auto b : impl_->k_scales) bytes += mincore_resident_bytes(b);
+    for (auto b : impl_->v_scales) bytes += mincore_resident_bytes(b);
+    bytes += mincore_resident_bytes(impl_->mtp_k_cache);
+    bytes += mincore_resident_bytes(impl_->mtp_v_cache);
+    bytes += mincore_resident_bytes(impl_->mtp_k_scale);
+    bytes += mincore_resident_bytes(impl_->mtp_v_scale);
+    return double(bytes) / (1024.0 * 1024.0 * 1024.0);
+}
+
+double Engine::pool_res_gib() const {
+    return double(mincore_resident_bytes(impl_->b_exp_pool)) / (1024.0 * 1024.0 * 1024.0);
+}
 
 double Engine::footprint_gib() const {
     task_vm_info_data_t info;

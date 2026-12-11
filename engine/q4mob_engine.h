@@ -99,6 +99,12 @@ public:
     int prefetch_k() const;
     void set_tail_skip_rank(int rank); // 8 = off (exact), 6 or 7 = Turbo (skip missed tail experts, renorm=0)
     int tail_skip_rank() const;
+    void set_kv_q8(bool enable);       // call before load(); default true (Q8 per-pos/head KV + Split-KV FlashAttention)
+    bool kv_q8() const;
+    void set_prefix_cache_enabled(bool enable);
+    void clear_prefix_cache();
+    int prefix_cache_hits() const;
+    int prefix_cache_saved_tokens() const;
     void save_expert_profile();
     int warm_loaded_slots() const;
     double warm_load_ms() const;
@@ -108,7 +114,13 @@ public:
     int max_seq() const;
     double resident_gib() const;
     double footprint_gib() const;
-    int cache_active_slots() const;   // current expert-cache size under the memory governor
+    double kv_res_gib() const;         // honest mincore-measured resident KV cache GiB
+    double pool_res_gib() const;       // honest mincore-measured resident expert pool GiB
+    int cache_active_slots() const;    // current expert-cache size under the memory governor (hot + cold)
+    bool dual_arena_enabled() const;
+    int cache_hot_slots() const;
+    int cache_cold_slots() const;
+    int draft_vocab_size() const;      // active FlashHead row count for MTP (0 = full vocab)
     int governor_shrinks() const;
     int governor_grows() const;
     bool cache_lru() const;            // current policy: true = LRU, false = LFU admission

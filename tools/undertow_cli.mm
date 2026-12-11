@@ -38,7 +38,7 @@ int main(int argc, char** argv) {
         if (argc < 2) { fprintf(stderr, "usage: undertow_cli BUNDLE [options]\n"); return 2; }
         std::string bundle = argv[1], metal = "engine/q4mob_kernels.metal", prompt_file, ids_arg, json_out;
         int max_new = 128, cache = 1024, max_drafts = 0, prefk = -1, tail_skip = 8;  // 0 / -1 = online-tuned; 8 = exact
-        bool mtp = false;
+        bool mtp = false, kv_q8 = true, prefix_cache = false, repeat_prefix = false;
         for (int i = 2; i < argc; ++i) {
             std::string a = argv[i];
             auto next = [&]() { return i + 1 < argc ? std::string(argv[++i]) : std::string(); };
@@ -51,6 +51,9 @@ int main(int argc, char** argv) {
             else if (a == "--max-drafts") max_drafts = atoi(next().c_str());
             else if (a == "--prefetch") prefk = atoi(next().c_str());
             else if (a == "--turbo") tail_skip = atoi(next().c_str());
+            else if (a == "--kv-quant") { std::string q = next(); kv_q8 = (q == "q8" || q == "1"); }
+            else if (a == "--prefix-cache") prefix_cache = true;
+            else if (a == "--repeat-prefix") { prefix_cache = true; repeat_prefix = true; }
             else if (a == "--json") json_out = next();
         }
         std::string err;
@@ -66,12 +69,16 @@ int main(int argc, char** argv) {
         }
         double sw0 = swap_used_mib(); uint64_t so0 = swapouts();
         q4mob::Engine eng;
+        eng.set_kv_q8(kv_q8);
+        if (prefix_cache) eng.set_prefix_cache_enabled(true);
         double tl = CFAbsoluteTimeGetCurrent();
         if (!eng.load(bundle, metal, int(prompt.size()) + max_new + 16, err, cache, mtp)) { fprintf(stderr, "load: %s\n", err.c_str()); return 1; }
         eng.set_prefetch_k(prefk);
         if (tail_skip < 8) eng.set_tail_skip_rank(tail_skip);
-        printf("loaded %.2fs prompt=%zu cache=%d (active %d warm=%d %.0fms) mtp=%d prefK=%d fp=%.3f GiB\n", CFAbsoluteTimeGetCurrent() - tl,
-               prompt.size(), cache, eng.cache_active_slots(), eng.warm_loaded_slots(), eng.warm_load_ms(), mtp, prefk, eng.footprint_gib());
+        printf("loaded %.2fs prompt=%zu cache=%d (active %d [%dH+%dC] warm=%d %.0fms) kv=%s mtp=%d prefK=%d fp=%.3f GiB\n",
+               CFAbsoluteTimeGetCurrent() - tl, prompt.size(), cache, eng.cache_active_slots(),
+               eng.cache_hot_slots(), eng.cache_cold_slots(), eng.warm_loaded_slots(), eng.warm_load_ms(),
+               eng.kv_q8() ? "q8" : "bf16", mtp, prefk, eng.footprint_gib());
         fflush(stdout);
 
         std::vector<int32_t> gen;
@@ -146,15 +153,35 @@ int main(int argc, char** argv) {
         for (int32_t g : gen) printf(" %d", g);
         printf("\nTEXT: %s\n", tok.decode(gen).c_str());
         printf("RESULT prefill=%.2f tok/s decode=%.2f tok/s steps=%d tok/step=%.2f draft_acc=%.1f%% io=%.1f gpu=%.1f busy=%.1f "
-               "mtp=%.1f ms/tok hit=%.1f%% pref=%.1f%% fp=%.3f GiB slots=%d shrinks=%d grows=%d swap_delta=%.0f MiB "
+               "mtp=%.1f ms/tok hit=%.1f%% pref=%.1f%% fp=%.3f GiB kv_res=%.3f GiB pool_res=%.3f GiB slots=%d (%dH+%dC) "
+               "fh=%d pfx_hits=%d shrinks=%d grows=%d swap_delta=%.0f MiB "
                "swapouts=%llu thermal=%s policy=%s ws=%.0f prefK=%d drafts=%d tuner_moves=%d\n",
                prompt.size() / std::max(1e-9, t_prefill), dec_n / std::max(1e-9, t_decode), steps,
                steps ? double(dec_n) / steps : 0.0, drafted ? 100.0 * accepted / drafted : 0.0,
                dt.expert_io_ms * per, dt.gpu_ms * per, dt.gpu_busy_ms * per, dt.mtp_ms * per,
                dt.cache_total ? 100.0 * dt.cache_hits / dt.cache_total : 0.0,
                dt.prefetch_issued ? 100.0 * dt.prefetch_hits / dt.prefetch_issued : 0.0,
-               eng.footprint_gib(), eng.cache_active_slots(), eng.governor_shrinks(), eng.governor_grows(),
-               swap_used_mib() - sw0, (unsigned long long)(swapouts() - so0), thermal(), eng.cache_lru() ? "lru" : "lfu", eng.cache_working_set(), eng.prefetch_k_now(), eng.mtp_drafts_now(), eng.tuner_moves());
+               eng.footprint_gib(), eng.kv_res_gib(), eng.pool_res_gib(),
+               eng.cache_active_slots(), eng.cache_hot_slots(), eng.cache_cold_slots(),
+               eng.draft_vocab_size(), eng.prefix_cache_hits(),
+               eng.governor_shrinks(), eng.governor_grows(),
+               swap_used_mib() - sw0, (unsigned long long)(swapouts() - so0), thermal(),
+               eng.cache_lru() ? "lru" : "lfu", eng.cache_working_set(), eng.prefetch_k_now(),
+               eng.mtp_drafts_now(), eng.tuner_moves());
+
+        if (repeat_prefix && mtp) {
+            eng.reset_state();
+            int32_t d2[3] = {-1, -1, -1};
+            int nd2 = 0;
+            q4mob::StepTiming pt2;
+            double tr0 = CFAbsoluteTimeGetCurrent();
+            int32_t first2 = eng.prefill_and_draft_n(prompt, d2, nd2, max_drafts, &pt2);
+            double t_rep_ms = (CFAbsoluteTimeGetCurrent() - tr0) * 1000.0;
+            printf("REPEAT_PREFIX ttft=%.1f ms (vs %.1f ms = %.1fx) first_tok=%d (match=%d) draft0=%d pfx_hits=%d saved=%d\n",
+                   t_rep_ms, t_prefill * 1000.0, (t_prefill * 1000.0) / std::max(0.1, t_rep_ms),
+                   first2, int(first2 == gen[0]), nd2 > 0 ? d2[0] : -1,
+                   eng.prefix_cache_hits(), eng.prefix_cache_saved_tokens());
+        }
         return 0;
     }
 }

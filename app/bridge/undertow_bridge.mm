@@ -67,6 +67,9 @@ int utow_load(UtowEngineHandle* h,
         unsetenv("UNDERTOW_RAM_GOVERNOR");
     }
     h->cap_slots = cache_cap_slots;
+    if (!getenv("UNDERTOW_NO_PREFIX_CACHE")) {
+        h->engine.set_prefix_cache_enabled(true);
+    }
     std::string err;
     bool ok = h->engine.load(bundle_dir, metal_path, max_seq, err, cache_cap_slots, enable_mtp != 0);
     if (!ok && err_buf && err_cap > 0) {

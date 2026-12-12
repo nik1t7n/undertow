@@ -44,7 +44,7 @@ Modern MoE models weigh **30-100+ GB** on disk, yet each token activates only a 
 - **Zipfian Hot/Cold Tiering + Hadamard-128:** Hot experts stay Q4; the cold tail uses Walsh-Hadamard-128 rotated `Q2/Q3` decoded on the fly in Metal registers (~37% fewer SSD bytes per miss).
 - **Zero-Constant Self-Tuning:** Live paired `2*SE` probes tune prefetch depth and speculative drafting (`0..3`) to your exact chip, SSD, and prompt.
 - **Polite OS Memory Citizenship:** An eviction-probe RAM governor expands when your Mac is free and yields physical pages back via `MADV_FREE_REUSABLE` the instant other apps need memory.
-- **Universal Multi-Slot Continuous Batching & Native HTTP Server:** Architecture-agnostic core (standard GQA-MoE and hybrid GDN+GQA) with GPU-side expert routing, 1-CB all-hit fast path, exact prefix anchors, millisecond state forking, and a zero-dependency C++20 server (`undertow_serve`) exposing OpenAI `/v1/chat/completions`, Anthropic `/v1/messages`, and `/v1/parallel` SSE.
+- **Universal Multi-Slot Continuous Batching & Native HTTP Server:** Architecture-agnostic core (standard GQA-MoE and hybrid GDN+GQA) with GPU-side expert routing, 1-CB all-hit fast path, exact prefix anchors, millisecond state forking, and a zero-dependency C++20 server (`undertow_serve`) speaking OpenAI Chat Completions, OpenAI Responses and Anthropic Messages 1-to-1: tool calls, separated reasoning, schema-constrained JSON, prompt-cache accounting, API keys, queue limits and graceful drain ([D34](docs/d34_v3_serve_api.md)).
 - **Native macOS App, Zero Xcode:** Pure SwiftUI + AppKit + Metal (`Undertow.app`) with multi-model switching, RAM ceiling presets, local memory, and a progressive-disclosure live telemetry inspector.
 
 ## Real Silicon
@@ -96,8 +96,8 @@ python3 tools/repack_experts.py ~/undertow-data/model-lite.q4mob ~/undertow-data
 UNDERTOW_RAM_GOVERNOR=1 ./out/undertow_cli ~/undertow-data/model-turbo.q4mob \
   --prompt "Explain how TCP BBR differs from CUBIC." --max-new 256 --cache 768 --mtp --turbo 6
 
-# Or launch the native multi-slot HTTP server (OpenAI + Anthropic + /v1/parallel SSE)
-./out/undertow_serve ~/undertow-data/model-turbo.q4mob --port 8080 --cache 1024 --max-slots 10
+# Or launch the native multi-slot HTTP server (OpenAI Chat + Responses + Anthropic Messages)
+./out/undertow_serve ~/undertow-data/model-turbo.q4mob --port 8080 --cache 1024 --max-slots 10 --api-key "$KEY"
 ```
 
 <details>

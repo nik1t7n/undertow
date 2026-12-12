@@ -170,6 +170,7 @@ public:
     void set_prefix_store_mib(int mib);              // prefix store budget, 0 = off (default 1024 MiB)
     void clear_prefix_store();
     int prefix_store_hits() const;
+    int prefix_store_covered(const std::vector<int32_t>& ids) const;   // D34: longest stored prefix of ids (tokens)
     long prefix_store_saved_tokens() const;
     int prefix_store_entries() const;
     double prefix_store_mib() const;

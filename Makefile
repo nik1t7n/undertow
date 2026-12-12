@@ -9,8 +9,8 @@ all: out/undertow_cli out/undertow_serve out/undertow_dit out/undertow_loop out/
 
 out/undertow_cli: tools/undertow_cli.mm $(ENGINE) $(HDRS)
 	@mkdir -p out && $(CXX) $(FLAGS) $(ENGINE) $< $(FW) -o $@
-out/undertow_serve: tools/undertow_serve.mm $(ENGINE) $(HDRS)
-	@mkdir -p out && $(CXX) $(FLAGS) $(ENGINE) $< $(FW) -o $@
+out/undertow_serve: tools/undertow_serve.mm tools/serve/json.h tools/serve/json_grammar.h tools/serve/qwen_protocol.h $(ENGINE) $(HDRS)
+	@mkdir -p out && $(CXX) $(subst c++17,c++20,$(FLAGS)) -Itools $(ENGINE) $< $(FW) -o $@
 out/undertow_dit: tools/undertow_dit.mm engine/udit_engine.mm engine/udit_engine.h
 	@mkdir -p out && $(CXX) $(FLAGS) engine/udit_engine.mm $< $(FW) -framework MetalPerformanceShaders -framework MetalPerformanceShadersGraph -framework ImageIO -framework CoreGraphics -framework UniformTypeIdentifiers -o $@
 out/undertow_loop: tools/undertow_loop.mm engine/uloop_engine.mm engine/uloop_engine.h

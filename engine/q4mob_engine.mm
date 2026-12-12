@@ -7422,6 +7422,14 @@ void Engine::clear_prefix_store() {
     malloc_zone_pressure_relief(nullptr, 0);   // hand the freed snapshot pages back to the OS now
 }
 int Engine::prefix_store_hits() const { return impl_->anchor_hits; }
+int Engine::prefix_store_covered(const std::vector<int32_t>& ids) const {
+    int best = 0;
+    for (auto& a : impl_->anchors) {
+        const auto& t = a->s.tokens;
+        if (a->s.pos > best && t.size() <= ids.size() && std::equal(t.begin(), t.end(), ids.begin())) best = a->s.pos;
+    }
+    return best;
+}
 long Engine::prefix_store_saved_tokens() const { return impl_->anchor_saved_tokens; }
 int Engine::prefix_store_entries() const { return int(impl_->anchors.size()); }
 double Engine::prefix_store_mib() const { return impl_->anchor_bytes / 1048576.0; }

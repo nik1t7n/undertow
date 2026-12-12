@@ -44,6 +44,7 @@ Modern MoE models weigh **30-100+ GB** on disk, yet each token activates only a 
 - **Zipfian Hot/Cold Tiering + Hadamard-128:** Hot experts stay Q4; the cold tail uses Walsh-Hadamard-128 rotated `Q2/Q3` decoded on the fly in Metal registers (~37% fewer SSD bytes per miss).
 - **Zero-Constant Self-Tuning:** Live paired `2*SE` probes tune prefetch depth and speculative drafting (`0..3`) to your exact chip, SSD, and prompt.
 - **Polite OS Memory Citizenship:** An eviction-probe RAM governor expands when your Mac is free and yields physical pages back via `MADV_FREE_REUSABLE` the instant other apps need memory.
+- **Universal Multi-Slot Continuous Batching & Native HTTP Server:** Architecture-agnostic core (standard GQA-MoE and hybrid GDN+GQA) with GPU-side expert routing, 1-CB all-hit fast path, exact prefix anchors, millisecond state forking, and a zero-dependency C++20 server (`undertow_serve`) exposing OpenAI `/v1/chat/completions`, Anthropic `/v1/messages`, and `/v1/parallel` SSE.
 - **Native macOS App, Zero Xcode:** Pure SwiftUI + AppKit + Metal (`Undertow.app`) with multi-model switching, RAM ceiling presets, local memory, and a progressive-disclosure live telemetry inspector.
 
 ## Real Silicon
@@ -94,6 +95,9 @@ python3 tools/repack_experts.py ~/undertow-data/model-lite.q4mob ~/undertow-data
 # Run self-tuning CLI decode
 UNDERTOW_RAM_GOVERNOR=1 ./out/undertow_cli ~/undertow-data/model-turbo.q4mob \
   --prompt "Explain how TCP BBR differs from CUBIC." --max-new 256 --cache 768 --mtp --turbo 6
+
+# Or launch the native multi-slot HTTP server (OpenAI + Anthropic + /v1/parallel SSE)
+./out/undertow_serve ~/undertow-data/model-turbo.q4mob --port 8080 --cache 1024 --max-slots 10
 ```
 
 <details>
@@ -116,7 +120,7 @@ UNDERTOW_RAM_GOVERNOR=1 ./out/undertow_cli ~/undertow-data/model-turbo.q4mob \
 
 - `engine/` - Metal 3 + `MTLIOCommandQueue` engine, shaders, RAM governor, `2*SE` autotuner
 - `app/` - Native SwiftUI + AppKit desktop app, ObjC++ bridge, icon, zero-Xcode builder
-- `tools/` - Packers, KL sensitivity calibrator, Hadamard expert tiering, CLI
+- `tools/` - Packers, KL sensitivity calibrator, Hadamard expert tiering, CLI, and native multi-slot HTTP server (`undertow_serve`)
 - `stage0/` & `stage1/` - Apple Silicon probes, cache simulator, parity & acceptance harnesses
 - `docs/` - Engineering decision log ([decisions.md](docs/decisions.md)), [low-ram-and-turbo-playbook.md](docs/low-ram-and-turbo-playbook.md), & [dit-streaming-playbook.md](docs/dit-streaming-playbook.md)
 

@@ -8,11 +8,11 @@ loops (repeated word n-grams, zlib ratio), language (Cyrillic share, Ukrainian l
 by themselves before the caps), and speech vs text agreement (word error rate of the ASR transcript against the
 Thinker text).
 
-Studio usage:
-  PY=/Volumes/DEV_TEST2/dev_test2/qwen38/.venv/bin/python3   ASR=/Users/Shared/uomni/asrvenv/bin/python
+Usage:
+  PY=/path/to/venv/bin/python3   ASR=/path/to/asrvenv/bin/python
   $PY  uomni_voice_eval.py prep  OUT --golos golos_test0.parquet
   $PY  uomni_voice_eval.py run   OUT --tag ours --bin ./undertow_omni --bundle B --engine-args "--thinker-slots 6144"
-  $PY  uomni_voice_eval.py mlx   OUT --tag mlx --model /Users/Shared/uomni/mlx-qwen3-omni-4bit   (MLX baseline)
+  $PY  uomni_voice_eval.py mlx   OUT --tag mlx --model /path/to/mlx-qwen3-omni-4bit   (MLX baseline)
   $ASR uomni_voice_eval.py asr   OUT --tag ours
   $PY  uomni_voice_eval.py score OUT --tag ours
 """
@@ -352,7 +352,7 @@ def main():
     p.add_argument("--talker-keep", default=None, help="regex of talker modules kept in bf16; others requantized")
     p.add_argument("--talker-bits", type=int, default=4)
     p = sp.add_parser("asr"); p.add_argument("out"); p.add_argument("--tag", required=True)
-    p.add_argument("--whisper", default="/Volumes/DEV_TEST2/dev_test2/transcriber-private/models/whisper-large-v3")
+    p.add_argument("--whisper", default="openai/whisper-large-v3")
     p.add_argument("--questions", action="store_true")
     p = sp.add_parser("score"); p.add_argument("out"); p.add_argument("--tag", required=True)
     p.add_argument("--wer-ok", type=float, default=0.25); p.add_argument("--json", default="")

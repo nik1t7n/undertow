@@ -1541,3 +1541,30 @@ with every slot released in 94.7 s, prefill-bound on cold experts.
   MTP in the rows path.
 - Prefill rows riding in the same forward as decode rows, HTTP keep-alive, Prometheus text format, more than 16
   slots (one batched forward holds at most 16 rows).
+
+## D32. Vector 1: Qwen3-Next-80B-A3B on the universal NVMe-MoE engine
+
+Full decision record and measured tables: [docs/d32_v1_80b.md](d32_v1_80b.md).
+Summary: universal stdlib packer (`tools/pack_universal_moe.py`), bit-exact fused GDN projection splitting, `silu`
+GDN output gate, data-driven `chat_format.json`, and `tools/test_qwen3_next.py`. Packed
+`Qwen3-Next-80B-A3B-Instruct-4bit` (48L, 512E, top-10, 1.1 GiB resident backbone) in 41 s; exact parity with MLX
+reference and 14-19 tok/s off cold SSD at ~5 GiB RAM (0 swap).
+
+## D33. Vector 2: Cold SSD speed and quality breakthrough (GPTQ/MSE cold tail + traffic-sized dual arena)
+
+Full decision record and measured tables: [docs/d33_v2_cold_ssd.md](d33_v2_cold_ssd.md).
+Summary: MSE-optimal cold quantizer (`tools/cold_quant.py`), damped GPTQ/LDLQ cold tail (`tools/cold_gptq.py`),
+balanced calibration profile (`tools/calib_profile.py`), unclamped traffic-sized dual arena, optional `fmt 2` Q2
+down kernels, `tools/undertow_eval.mm`, and SSD byte counters. At the exact same 3.3 GiB RAM (7.4% hot vs 35%
+turbo), held-out KL improved 0.186 -> 0.153, perplexity delta dropped 3x (+0.363 -> +0.112), SSD bytes/tok fell
+26-38% (223 -> 165 MB/tok), and decode gained +12-29% at B=1 and +25-44% at B=4/8.
+
+## D34. Vector 3: 1-to-1 OpenAI Chat, OpenAI Responses and Anthropic Messages on `undertow_serve`
+
+Full decision record and measured tables: [docs/d34_v3_serve_api.md](d34_v3_serve_api.md).
+Summary: modular header-only protocol stack (`tools/serve/json.h`, `tools/serve/json_grammar.h`,
+`tools/serve/qwen_protocol.h`) wired into `tools/undertow_serve.mm` with `prefix_store_covered()` accounting,
+streaming tool calls, separated reasoning/thinking, byte-level JSON Schema constrained decoding, `/v1/responses`
+with `previous_response_id` on Prefix Store, Anthropic `cache_control` and `/v1/messages/count_tokens`, auth,
+queue limits, 41 model-free unit tests (`tools/test_serve_unit.cpp`), and live e2e tests (`tools/test_serve_api.py`)
+verified against official `openai` and `anthropic` SDKs.

@@ -41,7 +41,7 @@ Modern MoE models weigh **30-100+ GB** on disk, yet each token activates only a 
 
 - **Direct Flash-to-GPU Streaming:** `MTLIOCommandQueue` with `F_GLOBAL_NOCACHE` streams experts straight into Metal buffers under active GPU compute - zero OS page-cache bloat.
 - **Model-Agnostic Backbone Compression:** Automated KL-bounded sensitivity calibration ([tools/calibrate_resident.py](tools/calibrate_resident.py)) shrinks the always-resident skeleton ~35-40% without hurting quality, multiplying live cache capacity.
-- **Zipfian Hot/Cold Tiering + Hadamard-128:** Hot experts stay Q4; the cold tail uses Walsh-Hadamard-128 rotated `Q2/Q3` decoded on the fly in Metal registers (~37% fewer SSD bytes per miss).
+- **Zipfian Hot/Cold Tiering + Hadamard-128 GPTQ:** Hot experts stay Q4; the cold tail uses Walsh-Hadamard-128 rotated `Q2/Q3` with MSE/GPTQ calibration (`tools/cold_quant.py`, `tools/cold_gptq.py`) decoded on the fly in Metal registers, cutting SSD bytes/token by 26-38% while improving quality ([D33](docs/d33_v2_cold_ssd.md)).
 - **Zero-Constant Self-Tuning:** Live paired `2*SE` probes tune prefetch depth and speculative drafting (`0..3`) to your exact chip, SSD, and prompt.
 - **Polite OS Memory Citizenship:** An eviction-probe RAM governor expands when your Mac is free and yields physical pages back via `MADV_FREE_REUSABLE` the instant other apps need memory.
 - **Universal Multi-Slot Continuous Batching & Native HTTP Server:** Architecture-agnostic core (standard GQA-MoE and hybrid GDN+GQA) with GPU-side expert routing, 1-CB all-hit fast path, exact prefix anchors, millisecond state forking, and a zero-dependency C++20 server (`undertow_serve`) speaking OpenAI Chat Completions, OpenAI Responses and Anthropic Messages 1-to-1: tool calls, separated reasoning, schema-constrained JSON, prompt-cache accounting, API keys, queue limits and graceful drain ([D34](docs/d34_v3_serve_api.md)).
@@ -58,7 +58,7 @@ Tested across Apple Silicon with a **32 GiB MoE (`Qwen4-35B-A3B`)** capped under
 | **Undertow Compact** | **`2.44 GiB`** | **`19.4 tok/s`** | Ultra-low RAM + opt-in decode tail-skip |
 | **Undertow Turbo** | **`2.85 GiB`** | **`22.8 - 29.4 tok/s`** | **+82%** over baseline, `0` swapouts |
 
-> The same Metal 3 + NVMe core also runs **Qwen4-35B-A3B** directly on an **iPhone 17 Pro (`A19 Pro`)** at **`11.4 tok/s`** inside **`2.69 GiB` RAM**, and powers **Undertow-DiT** (`Ideogram-4.6-dev-fp8`, `16.7 GiB` dense Flow-Matching DiT) at **`11.4s` (`512px`, `2.67 GiB` RAM)** and **`33.1s` (`1024px`, `3.36 GiB` RAM)** with built-in Img2Img editing and LAN/Tailscale remote compute nodes (`undertowd`).
+> The same universal Metal 3 + NVMe core also runs **Qwen3-Next-80B-A3B** (48L, 512 experts, 1.1 GiB resident backbone) at **`14 - 19 tok/s`** off cold SSD in **`~5 GiB` RAM** ([D32](docs/d32_v1_80b.md)), runs **Qwen4-35B-A3B** on an **iPhone 17 Pro (`A19 Pro`)** at **`11.4 tok/s`** inside **`2.69 GiB` RAM**, and powers **Undertow-DiT** (`Ideogram-4.6-dev-fp8`, `16.7 GiB` dense Flow-Matching DiT) at **`11.4s` (`512px`, `2.67 GiB` RAM)** and **`33.1s` (`1024px`, `3.36 GiB` RAM)** with built-in Img2Img editing and LAN/Tailscale remote compute nodes (`undertowd`).
 
 Full ablations, perplexity curves, and rejected experiments: [docs/low-ram-and-turbo-playbook.md](docs/low-ram-and-turbo-playbook.md), [docs/dit-streaming-playbook.md](docs/dit-streaming-playbook.md), and [docs/decisions.md](docs/decisions.md).
 
@@ -83,8 +83,8 @@ open /Applications/Undertow.app
 Drop bundles into `~/undertow-data/` for automatic discovery in `Undertow.app`:
 
 ```bash
-# 1. Pack safetensors into streaming .q4mob format
-python3 tools/pack_q4mob.py /path/to/checkpoint ~/undertow-data/model.q4mob
+# 1. Pack any MLX/HF safetensors MoE into streaming .q4mob format
+python3 tools/pack_universal_moe.py /path/to/checkpoint ~/undertow-data/model.q4mob
 
 # 2. Compress resident backbone (use calibrate_resident.py for new model families)
 python3 tools/repack_resident.py ~/undertow-data/model.q4mob docs/qwen4_resident_policy_lite.json ~/undertow-data/model-lite.q4mob
@@ -122,6 +122,6 @@ UNDERTOW_RAM_GOVERNOR=1 ./out/undertow_cli ~/undertow-data/model-turbo.q4mob \
 - `app/` - Native SwiftUI + AppKit desktop app, ObjC++ bridge, icon, zero-Xcode builder
 - `tools/` - Packers, KL sensitivity calibrator, Hadamard expert tiering, CLI, and native multi-slot HTTP server (`undertow_serve`)
 - `stage0/` & `stage1/` - Apple Silicon probes, cache simulator, parity & acceptance harnesses
-- `docs/` - Engineering decision log ([decisions.md](docs/decisions.md)), [low-ram-and-turbo-playbook.md](docs/low-ram-and-turbo-playbook.md), & [dit-streaming-playbook.md](docs/dit-streaming-playbook.md)
+- `docs/` - Engineering decision log ([decisions.md](docs/decisions.md), [D32 80B](docs/d32_v1_80b.md), [D33 Cold SSD](docs/d33_v2_cold_ssd.md), [D34 Serve API](docs/d34_v3_serve_api.md)), [low-ram-and-turbo-playbook.md](docs/low-ram-and-turbo-playbook.md), & [dit-streaming-playbook.md](docs/dit-streaming-playbook.md)
 
 Inspired by [lxe/inference-optimization](https://github.com/lxe/inference-optimization) and built alongside the Apple MLX ecosystem. Released under the [MIT License](LICENSE).

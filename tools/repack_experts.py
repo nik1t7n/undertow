@@ -215,8 +215,9 @@ def main():
     is_hot = np.zeros(total_slots, dtype=bool)
     for l in range(num_layers):
         base = l * num_experts
-        if l >= num_layers - 1 and total_slots > 40 * num_experts:
-            # Last slot is MTP head's expert layer (only 256 experts): keep 100% Q4 for peak draft accept!
+        if l >= num_layers - 1 and bool(xm.get("has_mtp", total_slots > 40 * num_experts)):
+            # Last slot is the MTP head's expert layer: keep 100% Q4 for peak draft accept (D32: read from the
+            # manifest, so a 48-layer model without MTP keeps its real last layer tiered like the others)
             is_hot[base:base + num_experts] = True
             continue
         layer_scores = scores[base:base + num_experts] if (base + num_experts <= len(scores)) else np.zeros(num_experts)

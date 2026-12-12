@@ -65,6 +65,9 @@ struct Tokenizer::Impl {
     NSRegularExpression* pat = nil;
     int32_t first_special = 248044;  // ids at or above this are control tokens, skipped by decode()
     std::unordered_map<std::string, int32_t> specials;
+    // D32 chat_format.json pieces (empty has_chat = Qwen4 hardcoded template)
+    bool has_chat = false;
+    std::string cf_first_user_prefix, cf_gen_suffix, cf_followup_prefix, cf_system_prefix, cf_system_to_user;
 
     void reset_tables(size_t n_ids) {
         arena.clear();
@@ -264,6 +267,23 @@ bool Tokenizer::load_hf_json(const std::string& path, std::string& error_out) {
             error_out = std::string("Regex compile failed: ") + (err ? err.localizedDescription.UTF8String : "");
             return false;
         }
+        impl_->has_chat = false;
+        NSString* cf_path = [[@(path.c_str()) stringByDeletingLastPathComponent] stringByAppendingPathComponent:@"chat_format.json"];
+        if (NSData* cfd = [NSData dataWithContentsOfFile:cf_path]) {
+            NSDictionary* cf = [NSJSONSerialization JSONObjectWithData:cfd options:0 error:nil];
+            auto get = [&](NSString* k) -> std::string {
+                id v = cf[k];
+                return [v isKindOfClass:[NSString class]] ? std::string([(NSString*)v UTF8String]) : std::string();
+            };
+            if ([cf isKindOfClass:[NSDictionary class]] && cf[@"gen_suffix"]) {
+                impl_->cf_first_user_prefix = get(@"first_user_prefix");
+                impl_->cf_gen_suffix = get(@"gen_suffix");
+                impl_->cf_followup_prefix = get(@"followup_prefix");
+                impl_->cf_system_prefix = get(@"system_prefix");
+                impl_->cf_system_to_user = get(@"system_to_user");
+                impl_->has_chat = true;
+            }
+        }
         impl_->loaded = true;
         return true;
     }
@@ -296,7 +316,72 @@ std::vector<int32_t> Tokenizer::encode(const std::string& text) const {
     return ids;
 }
 
+bool Tokenizer::has_chat_format() const { return impl_->has_chat; }
+
+std::vector<int32_t> Tokenizer::encode_with_specials(const std::string& text) const {
+    std::vector<int32_t> out;
+    size_t pos = 0;
+    while (pos < text.size()) {
+        size_t best = std::string::npos, best_len = 0;
+        int32_t best_id = -1;
+        for (const auto& kv : impl_->specials) {
+            size_t f = text.find(kv.first, pos);
+            if (f == std::string::npos) continue;
+            if (f < best || (f == best && kv.first.size() > best_len)) { best = f; best_len = kv.first.size(); best_id = kv.second; }
+        }
+        if (best == std::string::npos) best = text.size();
+        if (best > pos) {
+            auto seg = encode(text.substr(pos, best - pos));
+            out.insert(out.end(), seg.begin(), seg.end());
+        }
+        if (best_id >= 0) out.push_back(best_id);
+        pos = best + best_len;
+    }
+    return out;
+}
+
+std::vector<int32_t> Tokenizer::encode_chat(const std::vector<std::pair<std::string, std::string>>& msgs,
+                                            const std::string& system) const {
+    std::vector<int32_t> out;
+    auto add = [&](const std::vector<int32_t>& v) { out.insert(out.end(), v.begin(), v.end()); };
+    if (!impl_->has_chat) {
+        // Qwen4 path: the first user turn carries the fixed template; later turns continue it.
+        std::string first;
+        for (auto& m : msgs) if (m.first == "user") { first = m.second; break; }
+        return encode_chat_user(first);
+    }
+    // Merge consecutive turns of one role; the conversation alternates user / assistant from a user turn.
+    std::vector<std::pair<std::string, std::string>> turns;
+    for (auto& m : msgs) {
+        const std::string role = (m.first == "assistant") ? "assistant" : "user";
+        if (turns.empty() && role == "assistant") continue;
+        if (!turns.empty() && turns.back().first == role) turns.back().second += "\n\n" + m.second;
+        else turns.push_back({role, m.second});
+    }
+    if (system.empty()) add(encode_with_specials(impl_->cf_first_user_prefix));
+    else { add(encode_with_specials(impl_->cf_system_prefix)); add(encode(system)); add(encode_with_specials(impl_->cf_system_to_user)); }
+    for (size_t i = 0; i < turns.size(); ++i) {
+        if (turns[i].first == "user") {
+            if (i > 0) add(encode_with_specials(impl_->cf_followup_prefix));
+            add(encode(turns[i].second));
+        } else {
+            add(encode_with_specials(impl_->cf_gen_suffix));
+            add(encode(turns[i].second));
+        }
+    }
+    if (turns.empty() || turns.back().first == "user") add(encode_with_specials(impl_->cf_gen_suffix));
+    return out;
+}
+
 std::vector<int32_t> Tokenizer::encode_chat_user(const std::string& user_text) const {
+    if (impl_->has_chat) {
+        std::vector<int32_t> out = encode_with_specials(impl_->cf_first_user_prefix);
+        auto body = encode(user_text);
+        out.insert(out.end(), body.begin(), body.end());
+        auto suf = encode_with_specials(impl_->cf_gen_suffix);
+        out.insert(out.end(), suf.begin(), suf.end());
+        return out;
+    }
     // Exact Qwen4 chat template (non-thinking mode):
     // <|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>user\n{user}<|im_end|>\n<|im_start|>assistant\n<think></think>
     static const int32_t kPrefix[] = {
@@ -317,6 +402,20 @@ std::vector<int32_t> Tokenizer::encode_chat_user(const std::string& user_text) c
 std::vector<int32_t> Tokenizer::encode_chat_followup(const std::string& user_text, int32_t pending_tok) const {
     // Continues existing KV/GDN/PLE state:
     // [optional pending_tok if not <|im_end|>] <|im_end|>\n<|im_start|>user\n{user}<|im_end|>\n<|im_start|>assistant\n<think></think>
+    if (impl_->has_chat) {
+        std::vector<int32_t> out;
+        auto open = encode_with_specials(impl_->cf_followup_prefix);
+        // The model's last token is kept unless it is already the turn end the prefix starts with, or a control token.
+        if (pending_tok >= 0 && pending_tok < impl_->first_special && (open.empty() || pending_tok != open[0])) {
+            out.push_back(pending_tok);
+        }
+        out.insert(out.end(), open.begin(), open.end());
+        auto body = encode(user_text);
+        out.insert(out.end(), body.begin(), body.end());
+        auto suf = encode_with_specials(impl_->cf_gen_suffix);
+        out.insert(out.end(), suf.begin(), suf.end());
+        return out;
+    }
     static const int32_t kTurnOpen[] = { 248046, 198, 248045, 846, 198 };
     static const int32_t kSuffix[]   = { 248046, 198, 248045, 74455, 198, 248068, 248069 };
     std::vector<int32_t> out;

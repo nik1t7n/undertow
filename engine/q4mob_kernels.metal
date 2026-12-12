@@ -1356,6 +1356,33 @@ kernel void gdn_norm_gate(
     }
 }
 
+// D32: Qwen3-Next / Qwen3.5 gated RMSNorm: rms_norm(y) * w * silu(z) (Qwen3NextRMSNormGated, swiglu(z, x)).
+kernel void gdn_norm_gate_silu(
+    device float        *y     [[buffer(0)]], // [T, 32, 128]
+    device const float  *z     [[buffer(1)]], // [T, 32, 128]
+    device const ushort *w     [[buffer(2)]], // [128]
+    constant float      &eps   [[buffer(3)]],
+    uint2 tgid                 [[threadgroup_position_in_grid]],
+    uint lane                  [[thread_index_in_simdgroup]]
+) {
+    uint hv = tgid.x;
+    uint b = tgid.y;
+    uint base = (b * 32 + hv) * 128;
+    float ss = 0.0f;
+    float vals[4];
+    for (uint i = 0; i < 4; ++i) {
+        vals[i] = y[base + lane * 4 + i];
+        ss = fma(vals[i], vals[i], ss);
+    }
+    float inv = rsqrt(simd_sum(ss) / 128.0f + eps);
+    for (uint i = 0; i < 4; ++i) {
+        uint d = lane * 4 + i;
+        float norm_v = vals[i] * inv * bf16_to_f32(w[d]);
+        float zv = z[base + d];
+        y[base + d] = norm_v * (zv * sigmoid_f(zv));
+    }
+}
+
 // ============================================================================
 // Full Attention (supports T=1 and T=2 seamlessly via tgid.y = batch b!)
 // ============================================================================

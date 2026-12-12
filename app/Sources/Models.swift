@@ -212,8 +212,9 @@ enum PersistenceStore {
             return inspectLoopBundle(at: url, manifest: json)
         }
         let tokURL = url.appendingPathComponent("tiktoken.model")
+        let hfTokURL = url.appendingPathComponent("tokenizer.json")  // D32: HF / MLX-packed bundles
         guard fm.fileExists(atPath: manifestURL.path),
-              fm.fileExists(atPath: tokURL.path),
+              fm.fileExists(atPath: tokURL.path) || fm.fileExists(atPath: hfTokURL.path),
               let data = try? Data(contentsOf: manifestURL),
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
         else { return nil }

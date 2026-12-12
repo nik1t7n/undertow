@@ -121,6 +121,7 @@ static std::string rand_id(const char* pre) {
 // ------------------------------------------------------------------ chat template
 static void append(std::vector<int32_t>& v, const std::vector<int32_t>& x) { v.insert(v.end(), x.begin(), x.end()); }
 static std::vector<int32_t> chat_tokens(const std::vector<std::pair<std::string, std::string>>& msgs, std::string system) {
+    if (S->tok.has_chat_format()) return S->tok.encode_chat(msgs, system);  // D32: the model's own template
     std::vector<int32_t> out;
     auto turn = [&](const std::string& role, const std::string& content) {
         out.push_back(S->im_start);

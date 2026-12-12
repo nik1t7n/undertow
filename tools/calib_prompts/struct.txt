@@ -1,0 +1,1 @@
+Produce a JSON configuration for a microservice deployment with 5 services, including env vars, health checks, resource limits and dependencies, then explain the trade-offs in YAML comments of an equivalent file.

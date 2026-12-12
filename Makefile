@@ -5,9 +5,11 @@ FW := -framework Foundation -framework Metal
 ENGINE := engine/q4mob_engine.mm engine/q4mob_tokenizer.mm
 HDRS := engine/q4mob_engine.h engine/memory_governor.h
 
-all: out/undertow_cli out/undertow_serve out/undertow_dit out/undertow_loop out/undertow_omni out/replay out/probe_io out/cache_sim
+all: out/undertow_cli out/undertow_serve out/undertow_dit out/undertow_loop out/undertow_omni out/replay out/probe_io out/cache_sim out/undertow_eval
 
 out/undertow_cli: tools/undertow_cli.mm $(ENGINE) $(HDRS)
+	@mkdir -p out && $(CXX) $(FLAGS) $(ENGINE) $< $(FW) -o $@
+out/undertow_eval: tools/undertow_eval.mm $(ENGINE) $(HDRS)
 	@mkdir -p out && $(CXX) $(FLAGS) $(ENGINE) $< $(FW) -o $@
 out/undertow_serve: tools/undertow_serve.mm $(ENGINE) $(HDRS)
 	@mkdir -p out && $(CXX) $(FLAGS) $(ENGINE) $< $(FW) -o $@

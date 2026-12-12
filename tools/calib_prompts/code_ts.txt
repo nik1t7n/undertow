@@ -1,0 +1,1 @@
+Implement an LRU cache in TypeScript with generics, O(1) get and put, TTL expiry per entry, and a small test suite. Explain the design briefly first.

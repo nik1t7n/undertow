@@ -665,6 +665,7 @@ struct Engine::Impl {
     // streams after L [hc_width], pre-attn mix of L [hidden], pre-attn mix of L+1 [hidden], final mix of
     // streams after L [hidden], all float32. Used to identify which target vector a draft model reads.
     FILE* tap_f = nullptr;
+    FILE* moe_dump = nullptr;  // D33 UNDERTOW_MOE_DUMP=path: per T=1 layer, routed experts + MoE input (calibration)
     std::vector<int> tap_layers;
     std::vector<float> tap_rec;
     id<MTLBuffer> b_tapmix = nil;
@@ -799,13 +800,18 @@ struct Engine::Impl {
         return 0u;
     }
 
+    // D33: every expert byte that leaves the SSD goes through load_expert_io (misses, prefetch, warm start).
+    mutable std::atomic<uint64_t> ssd_bytes{0}, ssd_reads{0}, ssd_cold_reads{0};
     void load_expert_io(id<MTLIOCommandBuffer> iocb, uint32_t dst_slot, uint64_t file_slot) const {
         uint64_t src_off = file_slot * expert_bytes;
         uint64_t len = expert_bytes;
         if (has_expert_index && file_slot < expert_index.size()) {
             src_off = expert_index[file_slot].offset;
             len = expert_index[file_slot].nbytes;
+            if (expert_index[file_slot].fmt != 0u) ssd_cold_reads.fetch_add(1, std::memory_order_relaxed);
         }
+        ssd_bytes.fetch_add(len, std::memory_order_relaxed);
+        ssd_reads.fetch_add(1, std::memory_order_relaxed);
         [iocb loadBuffer:b_exp_pool
                   offset:size_t(slot_byte_off[dst_slot])
                     size:len
@@ -5260,7 +5266,7 @@ struct Engine::Impl {
                     StepCheckpoints* ckpts, StepTiming* timing,
                     int32_t* out_argmax) {
         if (T > kMaxT && ckpts == nullptr) { forward_40_spec_wide(toks, T, compute_logits, timing, out_argmax); return; }
-        if (pipelined && ckpts == nullptr && !tap_f) { forward_40_pipe(toks, T, compute_logits, timing, out_argmax); return; }
+        if (pipelined && ckpts == nullptr && !tap_f && !moe_dump) { forward_40_pipe(toks, T, compute_logits, timing, out_argmax); return; }
         @autoreleasepool {
             double t_start = now_ms();
             double t_embed = 0, t_ple = 0, t_io = 0, t_lm = 0;
@@ -5374,8 +5380,8 @@ struct Engine::Impl {
 
                     encode_hc_write(enc2, b_hyper, b_branch, b_inj, T);
 
-                    bool fuse_next = (l + 1 < cfg.num_layers) && !layers[l + 1].has_ple && (ckpts == nullptr) && !tap_f;
-                    bool fuse_lm = (l == cfg.num_layers - 1) && compute_logits && (ckpts == nullptr) && !tap_f;
+                    bool fuse_next = (l + 1 < cfg.num_layers) && !layers[l + 1].has_ple && (ckpts == nullptr) && !tap_f && !moe_dump;
+                    bool fuse_lm = (l == cfg.num_layers - 1) && compute_logits && (ckpts == nullptr) && !tap_f && !moe_dump;
                     if (fuse_next) {
                         int nl = l + 1;
                         int ai = attn_idx[nl];
@@ -5469,6 +5475,15 @@ struct Engine::Impl {
                     }
                     pref = next_pref;
                     if (tap_f && T == 1) tap_after_layer(l);
+                    if (moe_dump && T == 1) {  // record: i32 layer, i32 top_k, top_k x i32 ids, top_k x f32 w, hidden x f32 x
+                        int32_t hdr[2] = {int32_t(l), int32_t(cfg.top_k)};
+                        int32_t ids[kMaxUniqTN];
+                        for (int k = 0; k < cfg.top_k; ++k) ids[k] = req_exp[k];
+                        fwrite(hdr, 4, 2, moe_dump);
+                        fwrite(ids, 4, size_t(cfg.top_k), moe_dump);
+                        fwrite(req_w, 4, size_t(cfg.top_k), moe_dump);
+                        fwrite([b_mixed contents], 4, size_t(cfg.hidden_size), moe_dump);
+                    }
 
                     if (ckpts && (l == 0 || l == 1 || l == 2 || l == 3 || l == cfg.num_layers - 1)) {
                         float* hp = static_cast<float*>([b_hyper contents]);
@@ -5591,6 +5606,10 @@ bool Engine::load(const std::string& bundle_dir,
                     for (const char* q = tl; *q;) { char* e; long v = strtol(q, &e, 10); if (e == q) break; impl_->tap_layers.push_back(int(v)); q = (*e == ',') ? e + 1 : e; }
                 }
                 impl_->tap_f = fopen(tf, "wb");
+                impl_->pipelined = false;
+            }
+            if (const char* md = getenv("UNDERTOW_MOE_DUMP")) {
+                impl_->moe_dump = fopen(md, "wb");
                 impl_->pipelined = false;
             }
             impl_->split_moe = getenv("UNDERTOW_SPLIT_MOE") != nullptr;
@@ -5986,6 +6005,13 @@ bool Engine::load(const std::string& bundle_dir,
                     fclose(fidx);
                 }
                 if (NSDictionary* cf_dict = xm[@"cold_format"]) {
+                    // Kernels read H128-rotated Q2 gate/up and Q3 (fmt 1) or Q2 (fmt 2, D33) down, gs 64.
+                    const int gub = cf_dict[@"gate_up_bits"] ? [cf_dict[@"gate_up_bits"] intValue] : 2;
+                    const int dnb = cf_dict[@"down_bits"] ? [cf_dict[@"down_bits"] intValue] : 3;
+                    const int cgs = cf_dict[@"group_size"] ? [cf_dict[@"group_size"] intValue] : 64;
+                    if (gub != 2 || (dnb != 2 && dnb != 3) || cgs != 64) {
+                        error_out = "unsupported cold_format (gate_up_bits/down_bits/group_size)"; return false;
+                    }
                     impl_->cold_expert_bytes = [cf_dict[@"expert_bytes"] unsignedLongLongValue];
                     NSArray* cfields = cf_dict[@"fields"];
                     for (int i = 0; i < 9 && i < (int)[cfields count]; ++i) {
@@ -6295,28 +6321,26 @@ bool Engine::load(const std::string& bundle_dir,
                             std::vector<std::pair<float, uint64_t>> rk;
                             rk.reserve(lim);
                             for (uint64_t k = 0; k < lim; ++k) if (scores[k] > 0.0f) rk.emplace_back(scores[k], k);
-                            int top_n = std::min<int>(impl_->cache_slots, int(rk.size()));
-                            if (top_n >= 32) {
-                                std::partial_sort(rk.begin(), rk.begin() + top_n, rk.end(),
-                                                  [](const auto& a, const auto& b) { return a.first > b.first; });
-                                double hot_w = 0.0, tot_w = 0.0;
-                                for (int i = 0; i < top_n; ++i) {
-                                    double w = std::max(1e-3, double(rk[i].first));
-                                    tot_w += w;
-                                    if (impl_->expert_fmt(rk[i].second) == 0u) hot_w += w;
-                                }
-                                if (tot_w > 0.0) hot_frac = hot_w / tot_w;
+                            // D33: share of all routed traffic (profile mass over every expert) that lands on
+                            // hot-format experts. The old estimate used only the top-N experts and was clamped to
+                            // [0.25, 0.80], which starved the cold arena once most traffic moved to cold experts.
+                            double hot_w = 0.0, tot_w = 0.0;
+                            for (const auto& r : rk) {
+                                tot_w += double(r.first);
+                                if (impl_->expert_fmt(r.second) == 0u) hot_w += double(r.first);
                             }
+                            if (tot_w > 0.0) hot_frac = hot_w / tot_w;
                         }
                         fclose(pfp);
                     }
                     if (const char* hf_env = getenv("UNDERTOW_HOT_FRAC")) hot_frac = atof(hf_env);
-                    hot_frac = std::max(0.25, std::min(0.80, hot_frac));
+                    hot_frac = std::max(0.0, std::min(1.0, hot_frac));
 
                     uint64_t budget_bytes = uint64_t(impl_->cache_slots) * impl_->hot_slot_bytes;
                     double avg_b = hot_frac * double(impl_->hot_slot_bytes) + (1.0 - hot_frac) * double(impl_->cold_slot_bytes);
                     int est_total = int(double(budget_bytes) / avg_b);
                     int nh = std::min(n_hot_b, std::max(16, int(std::round(est_total * hot_frac))));
+                    if (getenv("UNDERTOW_ARENA_DEBUG")) fprintf(stderr, "arena: hot_frac=%.3f est_total=%d\n", hot_frac, est_total);
                     if (uint64_t(nh) * impl_->hot_slot_bytes > budget_bytes) nh = int(budget_bytes / impl_->hot_slot_bytes);
                     uint64_t rem = budget_bytes - uint64_t(nh) * impl_->hot_slot_bytes;
                     int nc = std::min(n_cold_b, int(rem / impl_->cold_slot_bytes));
@@ -7437,6 +7461,10 @@ int Engine::slot_prefix_hit(int slot) const {
     if (slot < 0 || slot >= int(impl_->seq_slots.size())) return 0;
     return impl_->seq_slots[size_t(slot)].prefix_hit;
 }
+void Engine::ssd_counters(uint64_t& bytes, uint64_t& reads, uint64_t& cold_reads) const {
+    bytes = impl_->ssd_bytes.load(); reads = impl_->ssd_reads.load(); cold_reads = impl_->ssd_cold_reads.load();
+}
+
 const float* Engine::logits_row(int row) const {
     return static_cast<const float*>([impl_->b_logits contents]) + size_t(row) * size_t(impl_->cfg.vocab_size);
 }

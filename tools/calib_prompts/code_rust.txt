@@ -1,0 +1,1 @@
+Write a complete Rust command-line program that reads a CSV file of transactions, groups them by category and month, and prints a summary table. Include error handling and unit tests.

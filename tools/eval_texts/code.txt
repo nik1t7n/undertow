@@ -1,0 +1,77 @@
+import heapq
+from dataclasses import dataclass, field
+from typing import Dict, List, Optional, Tuple
+
+
+@dataclass(order=True)
+class Task:
+    priority: int
+    name: str = field(compare=False)
+    deps: List[str] = field(default_factory=list, compare=False)
+
+
+class Scheduler:
+    """Runs tasks in priority order while respecting dependencies."""
+
+    def __init__(self) -> None:
+        self.tasks: Dict[str, Task] = {}
+        self.done: set = set()
+
+    def add(self, name: str, priority: int, deps: Optional[List[str]] = None) -> None:
+        if name in self.tasks:
+            raise ValueError(f"task {name!r} already exists")
+        self.tasks[name] = Task(priority, name, list(deps or []))
+
+    def ready(self) -> List[Task]:
+        return [t for t in self.tasks.values()
+                if t.name not in self.done and all(d in self.done for d in t.deps)]
+
+    def run(self) -> List[str]:
+        order: List[str] = []
+        heap: List[Task] = []
+        queued: set = set()
+        while len(self.done) < len(self.tasks):
+            for t in self.ready():
+                if t.name not in queued:
+                    heapq.heappush(heap, t)
+                    queued.add(t.name)
+            if not heap:
+                missing = sorted(set(self.tasks) - self.done)
+                raise RuntimeError(f"dependency cycle among: {', '.join(missing)}")
+            task = heapq.heappop(heap)
+            self.done.add(task.name)
+            order.append(task.name)
+        return order
+
+
+def shortest_path(graph: Dict[str, List[Tuple[str, int]]], src: str, dst: str) -> Tuple[int, List[str]]:
+    dist = {src: 0}
+    prev: Dict[str, str] = {}
+    heap = [(0, src)]
+    while heap:
+        d, node = heapq.heappop(heap)
+        if node == dst:
+            break
+        if d > dist.get(node, float("inf")):
+            continue
+        for nxt, w in graph.get(node, []):
+            nd = d + w
+            if nd < dist.get(nxt, float("inf")):
+                dist[nxt] = nd
+                prev[nxt] = node
+                heapq.heappush(heap, (nd, nxt))
+    if dst not in dist:
+        return -1, []
+    path = [dst]
+    while path[-1] != src:
+        path.append(prev[path[-1]])
+    return dist[dst], path[::-1]
+
+
+if __name__ == "__main__":
+    s = Scheduler()
+    s.add("fetch", 2)
+    s.add("parse", 1, ["fetch"])
+    s.add("index", 3, ["parse"])
+    s.add("report", 0, ["index", "parse"])
+    print(s.run())

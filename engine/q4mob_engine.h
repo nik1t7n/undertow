@@ -162,7 +162,10 @@ public:
     void slot_fork(int src, const int* dst, int n);  // copy src's whole state into each dst (parallel branches)
     void slot_release(int slot);                     // empty the slot and hand its pages back (MADV_FREE_REUSABLE)
     int slot_prefix_hit(int slot) const;             // prompt tokens the last prefill restored from the store
-    const float* logits_row(int row) const;          // logits of row `row` of the last forward (prefill: row 0)
+    const float* logits_row(int row) const;
+    // D33: cumulative expert bytes / reads issued to the SSD (misses + prefetch + warm start), and how many of the
+    // reads were of a compressed (fmt != 0) expert.
+    void ssd_counters(uint64_t& bytes, uint64_t& reads, uint64_t& cold_reads) const;          // logits of row `row` of the last forward (prefill: row 0)
     int vocab_size() const;
     void set_prefix_store_mib(int mib);              // prefix store budget, 0 = off (default 1024 MiB)
     void clear_prefix_store();

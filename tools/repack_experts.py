@@ -21,7 +21,14 @@ import subprocess
 import time
 from pathlib import Path
 
+os.environ.setdefault("OMP_NUM_THREADS", "1")  # one BLAS thread per worker process (no oversubscription)
+os.environ.setdefault("VECLIB_MAXIMUM_THREADS", "1")
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 import numpy as np
+
+import sys as _sys
+_sys.path.insert(0, str(Path(__file__).resolve().parent))
+from cold_quant import fit_affine  # noqa: E402
 
 # Precomputed normalized 128x128 Walsh-Hadamard matrix (symmetric orthogonal: H128^T == H128)
 def _make_h128():
@@ -32,19 +39,28 @@ def _make_h128():
 
 H128 = _make_h128()
 
-# Exact fixed byte layout for Cold Expert (fmt=1, total = 1,114,112 B = 1.0625 MiB)
-COLD_FIELDS = [
-    ("gate_proj.weight", 0,       262144),
-    ("gate_proj.scales", 262144,   32768),
-    ("gate_proj.biases", 294912,   32768),
-    ("up_proj.weight",   327680,  262144),
-    ("up_proj.scales",   589824,   32768),
-    ("up_proj.biases",   622592,   32768),
-    ("down_proj.weight", 655360,  393216),
-    ("down_proj.scales", 1048576,  32768),
-    ("down_proj.biases", 1081344,  32768),
-]
-COLD_BYTES = 1114112
+# Cold expert layouts (D11 fmt 1, D33 fmt 2). Fields in the order the kernels expect: weight, scales, biases for
+# gate, up, down. Q2 packs 16 values per uint32, Q3 packs 16 values per 3 x uint16 (48 bits); BF16 scale + bias per
+# group of 64 input values. The payload is padded to a 4 KiB multiple (slot_off_4k addressing).
+COLD_FORMATS = {
+    "q2q3": {"fmt_id": 1, "gate_up_bits": 2, "down_bits": 3},  # D11: Q2 gate/up + Q3 down
+    "q2q2": {"fmt_id": 2, "gate_up_bits": 2, "down_bits": 2},  # D33: Q2 everywhere (-11.8% bytes per miss)
+}
+
+
+def cold_layout(inter: int, hidden: int, gu_bits: int, dn_bits: int, gs: int = 64):
+    fields, off = [], 0
+    for name, out_d, in_d, bits in (("gate_proj", inter, hidden, gu_bits), ("up_proj", inter, hidden, gu_bits),
+                                    ("down_proj", hidden, inter, dn_bits)):
+        wb = out_d * in_d * bits // 8
+        sb = out_d * (in_d // gs) * 2
+        fields += [(name + ".weight", off, wb), (name + ".scales", off + wb, sb), (name + ".biases", off + wb + sb, sb)]
+        off += wb + 2 * sb
+    total = (off + 4095) // 4096 * 4096
+    return fields, total
+
+
+COLD_FIELDS, COLD_BYTES = cold_layout(512, 2048, 2, 3)  # set for the source model in main()
 
 
 def bf16_to_f32(u16: np.ndarray) -> np.ndarray:
@@ -107,21 +123,18 @@ def pack_q3_u16(q: np.ndarray) -> np.ndarray:
     return np.ascontiguousarray(out, dtype=np.uint16)
 
 
-def quant_had128(fp: np.ndarray, bits: int, gs: int = 64):
-    """Apply H128 rotation along input dim and affine-quantize to `bits` with BF16 scales/biases."""
+def quant_had128(fp: np.ndarray, bits: int, gs: int = 64, iters: int = 12, eff_bits: int = 0, eff_gs: int = 0):
+    """Apply H128 rotation along input dim and affine-quantize to `bits` with BF16 scales/biases.
+    iters > 0: MSE-optimal clip search + alternating least squares (tools/cold_quant.py, D33);
+    iters == 0: plain min-max RTN (the original D11 packer)."""
     out_dim, in_dim = fp.shape
-    # Rotate last dim in 128-wide blocks
-    rot = (fp.reshape(out_dim, in_dim // 128, 128) @ H128).reshape(out_dim, in_dim // gs, gs)
-    qmax = float((1 << bits) - 1)
-    mn = rot.min(axis=-1)
-    mx = rot.max(axis=-1)
-    sc_bf16 = f32_to_bf16((mx - mn) / qmax)
-    bi_bf16 = f32_to_bf16(mn)
-    sc_eff = bf16_to_f32(sc_bf16)
-    bi_eff = bf16_to_f32(bi_bf16)
-    inv_sc = np.where(sc_eff > 0.0, 1.0 / np.where(sc_eff > 0.0, sc_eff, 1.0), 0.0)
-    q = np.clip(np.rint((rot - bi_eff[:, :, None]) * inv_sc[:, :, None]), 0.0, qmax).astype(np.uint8)
-    q = q.reshape(out_dim, in_dim)
+    rot = (fp.reshape(out_dim, in_dim // 128, 128) @ H128).reshape(out_dim, in_dim)
+    eb = eff_bits or bits
+    eg = eff_gs or gs
+    q, sc_bf16, bi_bf16, _ = fit_affine(rot, eb, eg, iters=iters)
+    if eg != gs:  # research emulation (--emulate-gs): one scale per eg weights, stored repeated per gs group
+        sc_bf16 = np.repeat(sc_bf16, eg // gs, axis=1)
+        bi_bf16 = np.repeat(bi_bf16, eg // gs, axis=1)
     packed = pack_q2_u32(q) if bits == 2 else pack_q3_u16(q)
     return packed, sc_bf16, bi_bf16
 
@@ -130,40 +143,87 @@ def quant_had128(fp: np.ndarray, bits: int, gs: int = 64):
 _SRC_PATH = None
 _FIELDS = None
 _EXPERT_BYTES = 0
+_ITERS = 12
+_EMU = (0, 0, 0)  # (gate/up effective bits, down effective bits, effective group size); 0 = the container's own
+_CFG = None       # dict: inter, hidden, num_experts, gu_bits, dn_bits, cold_fields, cold_bytes, calib_dir, n0
+_LAYER_CACHE = {}
 
 
-def _init_worker(src_path: str, fields, expert_bytes: int):
-    global _SRC_PATH, _FIELDS, _EXPERT_BYTES
+def _init_worker(src_path: str, fields, expert_bytes: int, iters: int = 12, emu=(0, 0, 0), cfg=None):
+    global _SRC_PATH, _FIELDS, _EXPERT_BYTES, _ITERS, _EMU, _CFG
     _SRC_PATH = src_path
     _FIELDS = fields
     _EXPERT_BYTES = expert_bytes
+    _ITERS = iters
+    _EMU = tuple(emu)
+    _CFG = cfg
+
+
+def _layer_calib(l):
+    """Rotated MoE inputs, raw inputs, routed ids and the layer-mean Hessian of layer l (None if not calibrated)."""
+    if not _CFG or not _CFG.get("calib_dir"):
+        return None
+    if l not in _LAYER_CACHE:
+        f = Path(_CFG["calib_dir"]) / f"layer{l:03d}.npz"
+        if not f.exists():
+            _LAYER_CACHE[l] = None
+        else:
+            z = np.load(f)
+            _LAYER_CACHE.clear()
+            _LAYER_CACHE[l] = (z["xrot"], z["xraw"], z["ids"], z["hlayer"])
+    return _LAYER_CACHE[l]
+
+
+def _dequant_q4(mm, base, wi, out_d, in_d):
+    w_off, w_len = _FIELDS[wi]
+    s_off, s_len = _FIELDS[wi + 1]
+    b_off, b_len = _FIELDS[wi + 2]
+    w_q4 = unpack_q4_u8(mm[base + w_off:base + w_off + w_len], out_d, in_d).astype(np.float32)
+    s_f32 = bf16_to_f32(np.frombuffer(mm[base + s_off:base + s_off + s_len], dtype=np.uint16).reshape(out_d, in_d // 64))
+    b_f32 = bf16_to_f32(np.frombuffer(mm[base + b_off:base + b_off + b_len], dtype=np.uint16).reshape(out_d, in_d // 64))
+    return (w_q4.reshape(out_d, in_d // 64, 64) * s_f32[:, :, None] + b_f32[:, :, None]).reshape(out_d, in_d)
+
+
+def _pack(q, bits):
+    return pack_q2_u32(q) if bits == 2 else pack_q3_u16(q)
 
 
 def _compress_cold_batch(slot_ids):
     """Compress a batch of cold experts [slot_ids] -> list of (slot_id, bytes)."""
+    from cold_gptq import gptq_affine, expert_hessians
     mm = np.memmap(_SRC_PATH, dtype=np.uint8, mode="r")
+    inter, hidden, E = _CFG["inter"], _CFG["hidden"], _CFG["num_experts"]
+    gu_bits, dn_bits = _CFG["gu_bits"], _CFG["dn_bits"]
+    cfields, cbytes = _CFG["cold_fields"], _CFG["cold_bytes"]
     results = []
     for slot in slot_ids:
         base = slot * _EXPERT_BYTES
-        buf = bytearray(COLD_BYTES)
-        # gate [512, 2048] -> Q2, up [512, 2048] -> Q2, down [2048, 512] -> Q3
-        specs = [
-            (0, 1, 2, 512, 2048, 2, 0),
-            (3, 4, 5, 512, 2048, 2, 3),
-            (6, 7, 8, 2048, 512, 3, 6),
-        ]
-        for wi, si, bi, out_d, in_d, tbits, ci in specs:
-            w_off, w_len = _FIELDS[wi]
-            s_off, s_len = _FIELDS[si]
-            b_off, b_len = _FIELDS[bi]
-            w_q4 = unpack_q4_u8(mm[base + w_off:base + w_off + w_len], out_d, in_d).astype(np.float32)
-            s_f32 = bf16_to_f32(np.frombuffer(mm[base + s_off:base + s_off + s_len], dtype=np.uint16).reshape(out_d, in_d // 64))
-            b_f32 = bf16_to_f32(np.frombuffer(mm[base + b_off:base + b_off + b_len], dtype=np.uint16).reshape(out_d, in_d // 64))
-            fp = (w_q4.reshape(out_d, in_d // 64, 64) * s_f32[:, :, None] + b_f32[:, :, None]).reshape(out_d, in_d)
-            pw, ps, pb = quant_had128(fp, tbits, 64)
-            for k, arr in enumerate((pw, ps, pb)):
-                _, dst_off, dst_len = COLD_FIELDS[ci + k]
-                raw = arr.tobytes()
+        wg = _dequant_q4(mm, base, 0, inter, hidden)
+        wu = _dequant_q4(mm, base, 3, inter, hidden)
+        wd = _dequant_q4(mm, base, 6, hidden, inter)
+        rot = lambda w: (w.reshape(w.shape[0], w.shape[1] // 128, 128) @ H128).reshape(w.shape)
+        cal = _layer_calib(slot // E)
+        if cal is not None:  # activation-aware GPTQ (cold_gptq.py)
+            xrot, xraw, ids, hlayer = cal
+            H_gu, H_dn, _ = expert_hessians(xrot, xraw, ids, slot % E, hlayer, wg, wu, H128, _CFG["n0"])
+            qgu, sgu, bgu, _ = gptq_affine(np.concatenate([rot(wg), rot(wu)], 0), H_gu, _EMU[0] or gu_bits)
+            outs = [(qgu[:inter], sgu[:inter], bgu[:inter]), (qgu[inter:], sgu[inter:], bgu[inter:])]
+            qd, sd, bd, _ = gptq_affine(rot(wd), H_dn, _EMU[1] or dn_bits)
+            outs.append((qd, sd, bd))
+        else:
+            outs = []
+            for w, bits, eb in ((wg, gu_bits, _EMU[0]), (wu, gu_bits, _EMU[0]), (wd, dn_bits, _EMU[1])):
+                q, s16, b16, _ = fit_affine(rot(w), eb or bits, _EMU[2] or 64, iters=_ITERS)
+                if (_EMU[2] or 64) != 64:
+                    s16 = np.repeat(s16, _EMU[2] // 64, axis=1)
+                    b16 = np.repeat(b16, _EMU[2] // 64, axis=1)
+                outs.append((q, s16, b16))
+        buf = bytearray(cbytes)
+        for m, (q, s16, b16) in enumerate(outs):
+            bits = dn_bits if m == 2 else gu_bits
+            for k, arr in enumerate((_pack(q, bits), s16, b16)):
+                _, dst_off, dst_len = cfields[3 * m + k]
+                raw = np.ascontiguousarray(arr).tobytes()
                 assert len(raw) == dst_len, f"len {len(raw)} != {dst_len}"
                 buf[dst_off:dst_off + dst_len] = raw
         results.append((slot, bytes(buf)))
@@ -183,10 +243,27 @@ def clone_or_link(src: Path, dst: Path):
 def main():
     ap = argparse.ArgumentParser(description="Hotness-Split + Hadamard-128 Q2/Q3 Expert Repacker")
     ap.add_argument("--src", required=True, help="Source .q4mob bundle directory")
-    ap.add_argument("--profile", required=True, help="expert_profile.bin (UTP1 format) for hotness ranking")
+    ap.add_argument("--hot-index", default="",
+                    help="Take the hot/cold split from an existing expert_index.bin (fmt 0 = hot) instead of --profile")
+    ap.add_argument("--profile", default="", help="expert_profile.bin (UTP1 format) for hotness ranking")
     ap.add_argument("--dst", required=True, help="Destination .q4mob bundle directory")
     ap.add_argument("--hot-frac", type=float, default=0.35, help="Fraction of hottest experts per layer kept at Q4")
     ap.add_argument("--workers", type=int, default=8, help="Parallel worker processes")
+    ap.add_argument("--cold-format", choices=sorted(COLD_FORMATS), default="q2q3",
+                    help="q2q3: fmt 1 (Q2 gate/up + Q3 down, D11); q2q2: fmt 2 (Q2 everywhere, D33)")
+    ap.add_argument("--gptq-calib", default="",
+                    help="Directory with UNDERTOW_MOE_DUMP *.bin files of the reference model: activation-aware GPTQ "
+                         "instead of the plain MSE fit (cold_gptq.py)")
+    ap.add_argument("--gptq-n0", type=float, default=256.0,
+                    help="Shrinkage: routed-token count at which an expert's own Hessian and the layer prior weigh equally")
+    ap.add_argument("--emulate", default="0,0,0",
+                    help="Research: GU_BITS,DOWN_BITS,GS quantize cold experts at these (lower) settings but store them in "
+                         "the standard Q2/Q3 gs64 container, to measure the quality of a smaller format before building it")
+    ap.add_argument("--cold-src", default="",
+                    help="Copy cold payloads from another bundle with the same cold format (e.g. a --hot-frac 0 build) "
+                         "instead of recomputing them: a new hot/cold split is then only an assembly")
+    ap.add_argument("--quantizer", choices=["mse", "rtn"], default="mse",
+                    help="mse: MSE-optimal affine fit (D33, same format, ~half the Q2 error); rtn: min-max (D11)")
     args = ap.parse_args()
 
     t0 = time.time()
@@ -203,9 +280,34 @@ def main():
     src_exp_path = src_dir / "experts.bin"
     total_slots = src_exp_path.stat().st_size // expert_bytes
     num_layers = total_slots // num_experts
+    shapes = {f["name"]: f["shape"] for f in xm["fields"]}
+    inter = int(shapes["gate_proj.weight"][0])
+    hidden = int(shapes["down_proj.weight"][0])
+    cf = COLD_FORMATS[args.cold_format]
+    global COLD_FIELDS, COLD_BYTES
+    COLD_FIELDS, COLD_BYTES = cold_layout(inter, hidden, cf["gate_up_bits"], cf["down_bits"])
+    print(f"cold format {args.cold_format} (fmt {cf['fmt_id']}): {COLD_BYTES} B per expert ({COLD_BYTES / expert_bytes:.3f} of Q4)")
+    calib_dir = ""
+    if args.gptq_calib:
+        # Turn the dump into one npz per layer (rotated + raw inputs, routed ids, layer-mean Hessian) for the workers.
+        from cold_gptq import load_dump, rotate_rows
+        dumps = sorted(Path(args.gptq_calib).glob("*.bin"))
+        per = load_dump(dumps, hidden)
+        calib_dir = str(dst_dir / ".calib")
+        Path(calib_dir).mkdir(parents=True, exist_ok=True)
+        for l, (X, ids) in per.items():
+            xr = rotate_rows(X, H128)
+            hl = (xr.astype(np.float64).T @ xr.astype(np.float64)) / len(xr)
+            np.savez(Path(calib_dir) / f"layer{l:03d}.npz", xrot=xr, xraw=X, ids=ids, hlayer=hl)
+        print(f"gptq calibration: {len(dumps)} dumps, {len(per)} layers, {len(next(iter(per.values()))[0])} tokens/layer")
+    wcfg = {"inter": inter, "hidden": hidden, "num_experts": num_experts, "gu_bits": cf["gate_up_bits"],
+            "dn_bits": cf["down_bits"], "cold_fields": COLD_FIELDS, "cold_bytes": COLD_BYTES,
+            "calib_dir": calib_dir, "n0": args.gptq_n0}
 
     # Load UTP1 profile scores
-    prof_raw = Path(args.profile).read_bytes()
+    if not args.profile and not args.hot_index:
+        raise SystemExit("need --profile or --hot-index")
+    prof_raw = Path(args.profile).read_bytes() if args.profile else struct.pack("<4I", 0x55545031, 0, 0, 0)
     magic, num_keys, sessions, _ = struct.unpack("<4I", prof_raw[:16])
     assert magic == 0x55545031, f"Bad profile magic: {hex(magic)}"
     scores = np.frombuffer(prof_raw[16:16 + num_keys * 4], dtype=np.float32)
@@ -215,7 +317,7 @@ def main():
     is_hot = np.zeros(total_slots, dtype=bool)
     for l in range(num_layers):
         base = l * num_experts
-        if l >= num_layers - 1 and total_slots > 40 * num_experts:
+        if xm.get("has_mtp") and l == int(xm.get("mtp_layer_index", num_layers - 1)):
             # Last slot is MTP head's expert layer (only 256 experts): keep 100% Q4 for peak draft accept!
             is_hot[base:base + num_experts] = True
             continue
@@ -223,6 +325,10 @@ def main():
         top_idx = np.argsort(-layer_scores)[:k_hot]
         is_hot[base + top_idx] = True
 
+    if args.hot_index:
+        rec = np.frombuffer(Path(args.hot_index).read_bytes(), dtype=np.dtype([("off", "<u8"), ("nb", "<u4"), ("fmt", "<u4")]))
+        assert len(rec) == total_slots, f"index has {len(rec)} entries, expected {total_slots}"
+        is_hot = rec["fmt"] == 0
     hot_count = int(is_hot.sum())
     cold_ids = [int(i) for i in range(total_slots) if not is_hot[i]]
     print(f"Hotness-Split plan: {total_slots} total experts ({num_layers} layers x {num_experts}): "
@@ -236,6 +342,13 @@ def main():
             mode = clone_or_link(item, dst_dir / item.name)
             print(f"  linked {item.name:26s} ({mode})")
 
+    if args.cold_src:
+        cs = Path(args.cold_src)
+        cold_rec = np.frombuffer((cs / "expert_index.bin").read_bytes(),
+                                 dtype=np.dtype([("off", "<u8"), ("nb", "<u4"), ("fmt", "<u4")]))
+        cold_rec = [(int(r["off"]), int(r["nb"]), int(r["fmt"])) for r in cold_rec]
+        cold_mm = np.memmap(cs / "experts.bin", dtype=np.uint8, mode="r")
+
     # Stream output experts.bin + expert_index.bin cleanly layer-by-layer (low peak RAM!)
     src_mm = np.memmap(src_exp_path, dtype=np.uint8, mode="r")
     index_records = [(0, 0, 0)] * total_slots
@@ -246,7 +359,8 @@ def main():
     with concurrent.futures.ProcessPoolExecutor(
         max_workers=args.workers,
         initializer=_init_worker,
-        initargs=(str(src_exp_path), fields, expert_bytes),
+        initargs=(str(src_exp_path), fields, expert_bytes, 12 if args.quantizer == "mse" else 0,
+                  tuple(int(x) for x in args.emulate.split(",")), wcfg),
     ) as pool, open(out_exp_path, "wb") as fout:
         for l_start in range(0, num_layers, 4):
             l_end = min(num_layers, l_start + 4)
@@ -255,9 +369,19 @@ def main():
             batch_cold = [s for s in range(s_start, s_end) if not is_hot[s]]
             # Split batch_cold across workers
             cold_map = {}
-            if batch_cold:
-                chunk_sz = max(1, (len(batch_cold) + args.workers * 2 - 1) // (args.workers * 2))
-                chunks = [batch_cold[i:i + chunk_sz] for i in range(0, len(batch_cold), chunk_sz)]
+            todo = batch_cold
+            if batch_cold and args.cold_src:
+                # Reuse cold payloads of the same format; slots that are hot in cold-src are quantized here.
+                todo = []
+                for s_ in batch_cold:
+                    o_, n_, f_ = cold_rec[s_]
+                    if f_ == cf["fmt_id"] and n_ == COLD_BYTES:
+                        cold_map[s_] = bytes(cold_mm[o_:o_ + n_])
+                    else:
+                        todo.append(s_)
+            if todo:
+                chunk_sz = max(1, (len(todo) + args.workers * 2 - 1) // (args.workers * 2))
+                chunks = [todo[i:i + chunk_sz] for i in range(0, len(todo), chunk_sz)]
                 for res_list in pool.map(_compress_cold_batch, chunks):
                     for slot, data in res_list:
                         cold_map[slot] = data
@@ -271,7 +395,7 @@ def main():
                 else:
                     raw = cold_map[s]
                     fout.write(raw)
-                    index_records[s] = (offset, COLD_BYTES, 1)
+                    index_records[s] = (offset, COLD_BYTES, cf["fmt_id"])
                     offset += COLD_BYTES
             print(f"  packed layers {l_start:2d}..{l_end - 1:2d} | written {offset / 1024**3:5.2f} GiB | elapsed {time.time() - t0:5.1f}s", flush=True)
 
@@ -284,11 +408,13 @@ def main():
     # Update manifest.json with generalized cold-format metadata
     manifest["experts"]["index_file"] = "expert_index.bin"
     manifest["experts"]["cold_format"] = {
-        "fmt_id": 1,
+        "fmt_id": cf["fmt_id"],
         "rotation": "hadamard128",
-        "gate_up_bits": 2,
-        "down_bits": 3,
+        "gate_up_bits": cf["gate_up_bits"],
+        "down_bits": cf["down_bits"],
         "group_size": 64,
+        "quantizer": ("gptq" if args.gptq_calib else args.quantizer),
+        "emulate": args.emulate,
         "expert_bytes": COLD_BYTES,
         "hot_frac": args.hot_frac,
         "hot_count": hot_count,
@@ -300,7 +426,10 @@ def main():
     orig_gb = src_exp_path.stat().st_size / 1024**3
     new_gb = offset / 1024**3
     print(f"\nDone in {time.time() - t0:.1f}s: experts.bin {orig_gb:.2f} GiB -> {new_gb:.2f} GiB "
-          f"(saved {orig_gb - new_gb:.2f} GiB, cold miss reads -37.3%!)")
+          f"(saved {orig_gb - new_gb:.2f} GiB)")
+    if calib_dir:
+        import shutil
+        shutil.rmtree(calib_dir, ignore_errors=True)
 
 
 if __name__ == "__main__":

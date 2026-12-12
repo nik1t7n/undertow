@@ -553,6 +553,19 @@ inline void unpack_q3_16(uint u0, uint u1, uint u2, thread float4 &f0, thread fl
     f3 = float4(float((u2 >> 4) & 7u), float((u2 >> 7) & 7u), float((u2 >> 10) & 7u), float((u2 >> 13) & 7u));
 }
 
+// D33: down_proj of a compressed expert. fmt 1 = Q3 (16 values in 3 x u16), fmt 2 = Q2 (16 values in one u32).
+// off3 is the Q3 word offset row * (3*inter/16) + 3*j; the Q2 word for the same 16 values is j-th u32 of the row,
+// i.e. u16 offset 2 * (off3 / 3), so every kernel keeps its Q3 indexing and one uniform branch picks the format.
+inline void unpack_cold_dn16(device const ushort *dw, ulong off3, uint fmt,
+                             thread float4 &f0, thread float4 &f1, thread float4 &f2, thread float4 &f3) {
+    if (fmt == 2u) {
+        const ulong o = (off3 / 3ul) * 2ul;
+        unpack_q2_16(uint(dw[o]) | (uint(dw[o + 1ul]) << 16), f0, f1, f2, f3);
+    } else {
+        unpack_q3_16(dw[off3], dw[off3 + 1u], dw[off3 + 2u], f0, f1, f2, f3);
+    }
+}
+
 // Normalized 128-wide Walsh-Hadamard transform: y = x @ H128 (grid = (num_blocks_128, 1, 1), TPB = 128)
 kernel void hadamard128_rotate(
     device const float *src [[buffer(0)]],
@@ -793,14 +806,14 @@ kernel void moe_experts_down_accum(
                 {
                     ulong off0 = ulong(r0) * q3_stride + uoff;
                     float4 f0, f1, f2, f3;
-                    unpack_q3_16(dw[off0], dw[off0 + 1u], dw[off0 + 2u], f0, f1, f2, f3);
+                    unpack_cold_dn16(dw, off0, p.fmt[k], f0, f1, f2, f3);
                     float acc = fma(dot(a0, f0) + dot(a1v, f1) + dot(a2, f2) + dot(a3, f3), bf16_to_f32(ds[r0 * ng_inter + g]), hs * bf16_to_f32(db[r0 * ng_inter + g]));
                     tot0 = fma(acc, wk, tot0);
                 }
                 if (a1) {
                     ulong off1 = ulong(r1) * q3_stride + uoff;
                     float4 f0, f1, f2, f3;
-                    unpack_q3_16(dw[off1], dw[off1 + 1u], dw[off1 + 2u], f0, f1, f2, f3);
+                    unpack_cold_dn16(dw, off1, p.fmt[k], f0, f1, f2, f3);
                     float acc = fma(dot(a0, f0) + dot(a1v, f1) + dot(a2, f2) + dot(a3, f3), bf16_to_f32(ds[r1 * ng_inter + g]), hs * bf16_to_f32(db[r1 * ng_inter + g]));
                     tot1 = fma(acc, wk, tot1);
                 }
@@ -2555,7 +2568,7 @@ kernel void moe_experts_down_accum_t2_fast(
                 {
                     ulong off0 = ulong(r0) * q3_stride + uoff;
                     float4 f0, f1, f2, f3;
-                    unpack_q3_16(dw[off0], dw[off0 + 1u], dw[off0 + 2u], f0, f1, f2, f3);
+                    unpack_cold_dn16(dw, off0, p.uniq_fmt[u], f0, f1, f2, f3);
                     float dsc = bf16_to_f32(ds[r0 * ng_inter + g]);
                     float dbi = bf16_to_f32(db[r0 * ng_inter + g]);
                     if (m0) tot0.x = fma(fma(dot(a0, f0) + dot(a1v, f1) + dot(a2, f2) + dot(a3, f3), dsc, sa * dbi), w0, tot0.x);
@@ -2564,7 +2577,7 @@ kernel void moe_experts_down_accum_t2_fast(
                 if (a1) {
                     ulong off1 = ulong(r1) * q3_stride + uoff;
                     float4 f0, f1, f2, f3;
-                    unpack_q3_16(dw[off1], dw[off1 + 1u], dw[off1 + 2u], f0, f1, f2, f3);
+                    unpack_cold_dn16(dw, off1, p.uniq_fmt[u], f0, f1, f2, f3);
                     float dsc = bf16_to_f32(ds[r1 * ng_inter + g]);
                     float dbi = bf16_to_f32(db[r1 * ng_inter + g]);
                     if (m0) tot1.x = fma(fma(dot(a0, f0) + dot(a1v, f1) + dot(a2, f2) + dot(a3, f3), dsc, sa * dbi), w0, tot1.x);
@@ -2782,7 +2795,7 @@ kernel void moe_experts_down_accum_tn(
                 const uint uoff = g * u16_per_g + sub * 3u;
                 ulong off = ulong(row) * q3_stride + uoff;
                 float4 f0, f1, f2, f3;
-                unpack_q3_16(dw[off], dw[off + 1u], dw[off + 2u], f0, f1, f2, f3);
+                unpack_cold_dn16(dw, off, p.uniq_fmt[u], f0, f1, f2, f3);
                 float dsc = bf16_to_f32(ds[row * ng_inter + g]);
                 float dbi = bf16_to_f32(db[row * ng_inter + g]);
                 for (uint b = 0u; b < 4u; ++b) {
@@ -4499,11 +4512,11 @@ kernel void moe_experts_down_pf_grouped(
                 device const ushort *db = reinterpret_cast<device const ushort *>(ebase + meta->c_db_off);
                 const uint uoff = g_off * u16_per_g + sub * 3u;
                 const ulong off0 = ulong(r0) * q3_stride + uoff;
-                unpack_q3_16(dw[off0], dw[off0 + 1u], dw[off0 + 2u], f0_r0, f1_r0, f2_r0, f3_r0);
+                unpack_cold_dn16(dw, off0, meta->uniq_fmt[u], f0_r0, f1_r0, f2_r0, f3_r0);
                 dsc0 = bf16_to_f32(ds[r0 * ng_inter + g_off]); dbi0 = bf16_to_f32(db[r0 * ng_inter + g_off]);
                 if (a1) {
                     const ulong off1 = ulong(r1) * q3_stride + uoff;
-                    unpack_q3_16(dw[off1], dw[off1 + 1u], dw[off1 + 2u], f0_r1, f1_r1, f2_r1, f3_r1);
+                    unpack_cold_dn16(dw, off1, meta->uniq_fmt[u], f0_r1, f1_r1, f2_r1, f3_r1);
                     dsc1 = bf16_to_f32(ds[r1 * ng_inter + g_off]); dbi1 = bf16_to_f32(db[r1 * ng_inter + g_off]);
                 }
             }
@@ -4562,11 +4575,11 @@ kernel void moe_experts_down_pf_grouped(
                     device const ushort *db = reinterpret_cast<device const ushort *>(ebase + meta->c_db_off);
                     const uint uoff = g * u16_per_g + sub * 3u;
                     const ulong off0 = ulong(r0) * q3_stride + uoff;
-                    unpack_q3_16(dw[off0], dw[off0 + 1u], dw[off0 + 2u], f0_r0, f1_r0, f2_r0, f3_r0);
+                    unpack_cold_dn16(dw, off0, meta->uniq_fmt[u], f0_r0, f1_r0, f2_r0, f3_r0);
                     dsc0 = bf16_to_f32(ds[r0 * ng_inter + g]); dbi0 = bf16_to_f32(db[r0 * ng_inter + g]);
                     if (a1) {
                         const ulong off1 = ulong(r1) * q3_stride + uoff;
-                        unpack_q3_16(dw[off1], dw[off1 + 1u], dw[off1 + 2u], f0_r1, f1_r1, f2_r1, f3_r1);
+                        unpack_cold_dn16(dw, off1, meta->uniq_fmt[u], f0_r1, f1_r1, f2_r1, f3_r1);
                         dsc1 = bf16_to_f32(ds[r1 * ng_inter + g]); dbi1 = bf16_to_f32(db[r1 * ng_inter + g]);
                     }
                 }

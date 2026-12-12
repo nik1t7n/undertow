@@ -115,6 +115,60 @@ def pack_q4_random(rows, cols, rng, scale=None, gs=64):
     return w_bytes, s_bytes, b_bytes, deq_2d
 
 
+def fwht128_rows(mat):
+    """Each row times the normalized 128-wide Sylvester Hadamard, block by block (row @ H128, H128 symmetric)."""
+    out = []
+    inv = 1.0 / math.sqrt(128.0)
+    for row in mat:
+        r = list(row)
+        for b0 in range(0, len(r), 128):
+            h = 1
+            while h < 128:
+                for i in range(b0, b0 + 128, 2 * h):
+                    for j in range(i, i + h):
+                        a, c = r[j], r[j + h]
+                        r[j], r[j + h] = a + c, a - c
+                h *= 2
+        out.append([v * inv for v in r])
+    return out
+
+
+def pack_cold_random(rows, cols, bits, rng, gs=64):
+    """D33: a random H128-rotated cold matrix in the engine's Q2 (16 per u32) or Q3 (16 per 3 x u16) layout.
+    Returns (w_bytes, s_bytes, b_bytes, deq_rot_2d)."""
+    scale = 1.0 / math.sqrt(cols)
+    qmax = (1 << bits) - 1
+    codes = [[rng.randrange(qmax + 1) for _ in range(cols)] for _ in range(rows)]
+    s_bf16, b_bf16, deq = [], [], []
+    for r in range(rows):
+        row = [0.0] * cols
+        for g in range(cols // gs):
+            sc = rng.uniform(0.6, 1.2) * scale * (3.0 / qmax)
+            mn = -0.5 * qmax * sc + rng.uniform(-0.1, 0.1) * scale
+            sb, bb = f32_to_bf16(sc), f32_to_bf16(mn)
+            s_bf16.append(sb); b_bf16.append(bb)
+            sf, bf = bf16_to_f32(sb), bf16_to_f32(bb)
+            for c in range(g * gs, (g + 1) * gs):
+                row[c] = codes[r][c] * sf + bf
+        deq.append(row)
+    wb = bytearray()
+    for r in range(rows):
+        for c0 in range(0, cols, 16):
+            v = codes[r][c0:c0 + 16]
+            if bits == 2:
+                w = 0
+                for k in range(16):
+                    w |= v[k] << (2 * k)
+                wb += struct.pack("<I", w)
+            else:
+                acc = 0
+                for k in range(16):
+                    acc |= v[k] << (3 * k)
+                wb += struct.pack("<HHH", acc & 0xFFFF, (acc >> 16) & 0xFFFF, (acc >> 32) & 0xFFFF)
+    return (bytes(wb), struct.pack("<" + "H" * len(s_bf16), *s_bf16),
+            struct.pack("<" + "H" * len(b_bf16), *b_bf16), deq)
+
+
 def pack_q8_embed(vocab, hidden, vals_2d, gs=64):
     """Pack embed.bin in Q8 row-interleaved format: [w_u8(hidden), s_bf16(ng), b_bf16(ng)]."""
     assert hidden % gs == 0
@@ -399,6 +453,49 @@ class SyntheticModel:
         self.expert_fields_meta = expert_fields_meta
         self.expert_bytes = expert_bytes
 
+    def make_cold(self, down_bits, pick, seed=7):
+        """D33: turn experts with pick(l, e) into H128-rotated cold experts (fmt 1 = Q2 gate/up + Q3 down,
+        fmt 2 = Q2 everywhere) with an expert_index.bin; the reference uses their unrotated equivalents."""
+        s = self.spec
+        L, E, H, MI, GS = s["num_layers"], s["num_experts"], s["hidden_size"], s["moe_inter"], s.get("group_size", 64)
+        rng = random.Random(seed)
+        fmt = 1 if down_bits == 3 else 2
+        fields, off = [], 0
+        for name, r, c, b in (("gate", MI, H, 2), ("up", MI, H, 2), ("down", H, MI, down_bits)):
+            wb, sb = r * c * b // 8, r * (c // GS) * 2
+            fields += [{"name": name + ".weight", "offset": off, "nbytes": wb},
+                       {"name": name + ".scales", "offset": off + wb, "nbytes": sb},
+                       {"name": name + ".biases", "offset": off + wb + sb, "nbytes": sb}]
+            off += wb + 2 * sb
+        cold_bytes = (off + 4095) // 4096 * 4096
+        raw = bytearray()
+        index = []
+        n_cold = 0
+        for l in range(L):
+            for e in range(E):
+                slot = l * E + e
+                if not pick(l, e):
+                    index.append((len(raw), self.expert_bytes, 0))
+                    raw += self.experts_raw[slot * self.expert_bytes:(slot + 1) * self.expert_bytes]
+                    continue
+                buf = bytearray(cold_bytes)
+                mats = []
+                for m, (r, c, b) in enumerate(((MI, H, 2), (MI, H, 2), (H, MI, down_bits))):
+                    wbytes, sbytes, bbytes, deq_rot = pack_cold_random(r, c, b, rng, GS)
+                    for k, part in enumerate((wbytes, sbytes, bbytes)):
+                        f = fields[3 * m + k]
+                        assert len(part) == f["nbytes"]
+                        buf[f["offset"]:f["offset"] + len(part)] = part
+                    mats.append(fwht128_rows(deq_rot))
+                self.experts_deq[l][e] = tuple(mats)
+                index.append((len(raw), cold_bytes, fmt))
+                raw += buf
+                n_cold += 1
+        self.experts_raw = raw
+        self.expert_index = index
+        self.cold_meta = {"fmt_id": fmt, "rotation": "hadamard128", "gate_up_bits": 2, "down_bits": down_bits,
+                          "group_size": GS, "expert_bytes": cold_bytes, "cold_count": n_cold, "fields": fields}
+
     def write_bundle(self, out_dir):
         os.makedirs(out_dir, exist_ok=True)
         with open(os.path.join(out_dir, "resident.bin"), "wb") as f:
@@ -447,6 +544,12 @@ class SyntheticModel:
                 "fields": self.expert_fields_meta,
             },
         }
+        if getattr(self, "expert_index", None):
+            with open(os.path.join(out_dir, "expert_index.bin"), "wb") as f:
+                for o, nb, fm in self.expert_index:
+                    f.write(struct.pack("<QII", o, nb, fm))
+            manifest["experts"]["index_file"] = "expert_index.bin"
+            manifest["experts"]["cold_format"] = self.cold_meta
         with open(os.path.join(out_dir, "manifest.json"), "w") as f:
             json.dump(manifest, f, indent=2)
 
@@ -749,14 +852,41 @@ def main():
             ],
         ),
     ]
+    # D33: cold experts. Half of the experts are H128-rotated compressed experts read through expert_index.bin:
+    # fmt 1 (Q2 gate/up + Q3 down, D11) and fmt 2 (Q2 everywhere, D33), on every MoE kernel family.
+    cold_spec = {
+        "num_layers": 2, "hidden_size": 256,
+        "num_attention_heads": 4, "num_key_value_heads": 2, "head_dim": 64,
+        "rotary_dim": 64, "rope_theta": 1000000.0, "rms_eps": 1e-6,
+        "rms_one_plus": False, "num_experts": 8, "top_k": 2, "moe_inter": 128,
+        "vocab_size": 128, "has_shared_expert": False, "has_shared_gate": False,
+        "attn_has_qk_norm": True, "attn_has_gate": False,
+        "embed_bits": 16, "group_size": 64,
+    }
+    cold_runs = [
+        ("T=1 pipelined BF16-KV", "bf16", {}),
+        ("Wide PF_T pipelined BF16-KV", "bf16", {"UNDERTOW_BATCHED_PREFILL": "1"}),
+        ("Low-cache eviction (cache=4)", "bf16", {"_CACHE": "4"}),
+        ("Zero-RAM --spec N-Gram (T<=8)", "bf16", {"_ARGS": "--spec"}),
+    ]
+    cold_prompt = [3, 17, 42, 8, 91, 12, 65, 29, 74, 5, 11, 88, 22, 51, 9, 33, 7, 19]
+    for dn_bits in (3, 2):
+        cases.append((f"Case D{1 if dn_bits == 3 else 2}: cold experts fmt {1 if dn_bits == 3 else 2} "
+                      f"(H128 Q2 gate/up + Q{dn_bits} down, half of the experts, 2L h=256 E=8 k=2 mi=128)",
+                      cold_spec, cold_prompt, 8, cold_runs,
+                      {"down_bits": dn_bits, "pick": lambda l, e: (l * 8 + e) % 2 == 0}))
 
     work = args.keep_dir if args.keep_dir else tempfile.mkdtemp(prefix="undertow_gqa_test_")
     all_ok = True
     try:
-        for idx, (title, spec, prompt_ids, max_new, runs) in enumerate(cases):
+        for idx, case in enumerate(cases):
+            title, spec, prompt_ids, max_new, runs = case[:5]
+            cold = case[5] if len(case) > 5 else None
             print(f"\n=== {title} ===")
             t0 = time.time()
             model = SyntheticModel(spec, seed=100 + idx)
+            if cold:
+                model.make_cold(cold["down_bits"], cold["pick"])
             bdir = os.path.join(work, f"case_{idx}")
             model.write_bundle(bdir)
             ref_ids, ref_top5 = model.reference_generate(prompt_ids, max_new)

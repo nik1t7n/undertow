@@ -1,0 +1,1 @@
+Solve step by step: a tank is filled by two pipes in 6 and 9 hours and drained by a third in 12 hours. How long to fill it with all three open? Then derive the general formula and solve two more variations.

@@ -307,6 +307,7 @@ int main(int argc, char** argv) {
             dt.prefetch_issued += x.prefetch_issued; dt.syncs += x.syncs;
         };
         int steps = 0, drafted = 0, accepted = 0;
+        uint64_t ssd_b0 = 0, ssd_r0 = 0, ssd_c0 = 0, ssd_b1 = 0, ssd_r1 = 0, ssd_c1 = 0;  // D33 SSD counters over decode
         double t0 = CFAbsoluteTimeGetCurrent(), t_prefill = 0, t_decode = 0;
         auto is_eos = [&](int32_t t) { return t == eng.eos_token_id() || (eng.im_end_token_id() >= 0 && t == eng.im_end_token_id()); };
         std::vector<int32_t> oracle;  // UNDERTOW_ORACLE=file with a GEN_IDS line of a reference run
@@ -322,6 +323,7 @@ int main(int argc, char** argv) {
             int32_t cur = eng.prefill_and_spec(prompt, drafts, nd, eff_max_d, &pt);
             t_prefill = CFAbsoluteTimeGetCurrent() - t0;
             gen.push_back(cur);
+            eng.ssd_counters(ssd_b0, ssd_r0, ssd_c0);
             double td0 = CFAbsoluteTimeGetCurrent();
             while ((int)gen.size() < max_new && !is_eos(cur)) {
                 int32_t out[8] = {-1, -1, -1, -1, -1, -1, -1, -1};
@@ -356,6 +358,7 @@ int main(int argc, char** argv) {
             }
             t_prefill = CFAbsoluteTimeGetCurrent() - t0;
             gen.push_back(nxt);
+            eng.ssd_counters(ssd_b0, ssd_r0, ssd_c0);
             double td0 = CFAbsoluteTimeGetCurrent();
             const char* top_at = getenv("UNDERTOW_TOP5_AT");  // print top-5 logits for generated index N
             while ((int)gen.size() < max_new && !is_eos(nxt)) {
@@ -369,11 +372,15 @@ int main(int argc, char** argv) {
             }
             t_decode = CFAbsoluteTimeGetCurrent() - td0;
         }
+        eng.ssd_counters(ssd_b1, ssd_r1, ssd_c1);
         int dec_n = int(gen.size()) - 1;
         double per = dec_n > 0 ? 1.0 / dec_n : 0;
         printf("GEN_IDS:");
         for (int32_t g : gen) printf(" %d", g);
         printf("\nTEXT: %s\n", has_tok ? tok.decode(gen).c_str() : "(no tokenizer)");
+        printf("SSD decode: %.1f MB/tok %.1f reads/tok cold_reads=%.0f%% %.2f GB/s\n", (ssd_b1 - ssd_b0) * per / 1e6,
+               (ssd_r1 - ssd_r0) * per, ssd_r1 > ssd_r0 ? 100.0 * double(ssd_c1 - ssd_c0) / double(ssd_r1 - ssd_r0) : 0.0,
+               (ssd_b1 - ssd_b0) / 1e9 / std::max(1e-9, t_decode));
         printf("RESULT prefill=%.2f tok/s decode=%.2f tok/s steps=%d tok/step=%.2f draft_acc=%.1f%% io=%.1f gpu=%.1f busy=%.1f "
                "mtp=%.1f ms/tok hit=%.1f%% pref=%.1f%% fp=%.3f GiB kv_res=%.3f GiB pool_res=%.3f GiB slots=%d (%dH+%dC) "
                "fh=%d pfx_hits=%d shrinks=%d grows=%d swap_delta=%.0f MiB "

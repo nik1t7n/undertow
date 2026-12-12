@@ -18,7 +18,7 @@
 #include <vector>
 
 static double now() { return CFAbsoluteTimeGetCurrent(); }
-static const size_t kBlocks[] = {1048576, 1769472, 2097152, 2654208};
+static const size_t kBlocks[] = {983040, 1114112, 1769472, 2654208};  // D33: fmt 2, fmt 1, Q4, 1.5x Q4
 
 static uint64_t g_rng = 0x2545F4914F6CDD1Dull;
 static uint64_t rnd() { g_rng ^= g_rng << 13; g_rng ^= g_rng >> 7; g_rng ^= g_rng << 17; return g_rng; }
@@ -52,7 +52,7 @@ static int cmd_pread(const char* path) {
     printf("%10s %7s %9s %9s %9s\n", "block", "threads", "GB/s", "p50 ms", "p99 ms");
     for (size_t bs : kBlocks) {
         for (int th : {1, 4, 8, 16}) {
-            const size_t total = size_t(3) << 30;
+            const size_t total = size_t(1) << 30;
             const size_t n_reads = total / bs;
             const size_t n_slots = fsz / bs;
             std::atomic<size_t> next{0};
@@ -109,8 +109,8 @@ static int cmd_mtlio(const char* path) {
     for (size_t bs : kBlocks) {
         id<MTLBuffer> dst = [dev newBufferWithLength:bs * kSlots options:MTLResourceStorageModeShared];
         size_t n_slots = fsz / bs;
-        for (int per_cb : {1, 8, 16, 32, 64}) {
-            const size_t total = size_t(3) << 30;
+        for (int per_cb : {1, 2, 4, 8, 16, 32}) {
+            const size_t total = size_t(1) << 30;
             size_t n_cb = std::max<size_t>(1, total / (bs * per_cb));
             std::vector<double> cbms;
             double t0 = now();

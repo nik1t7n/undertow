@@ -1,0 +1,1 @@
+Write SQL for a sales database: schema for customers, orders and items, then queries for monthly revenue, top customers, and a retention cohort table. Explain each query.

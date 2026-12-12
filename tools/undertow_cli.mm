@@ -1,7 +1,8 @@
 // undertow CLI (Stage 1): greedy generation on a q4mob bundle with full telemetry.
 // usage: undertow_cli BUNDLE [--metal PATH] [--prompt-file F | --ids a,b,c] [--max-new N] [--cache SLOTS]
 //                     [--mtp] [--spec] [--dflash DIR] [--max-drafts D] [--prefetch K] [--json OUT]
-//                     [--batch N (--ids-list "a,b;c,d" | --prompts-file F, one prompt per line) [--batch-ref]]
+//                     [--batch N (--ids-list "a,b;c,d" | --prompts-file F, one prompt per line) [--batch-ref]
+//                      [--shared-prefix F] [--fork] [--spec-slots (with --mtp)] [--prefix-store MIB]]
 // Prints generated ids (for exact parity checks across machines and cache settings) and one RESULT line.
 #import <Foundation/Foundation.h>
 #include "q4mob_engine.h"
@@ -9,6 +10,7 @@
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <array>
 #include <mach/mach.h>
 #include <sstream>
 #include <string>
@@ -44,6 +46,10 @@ int main(int argc, char** argv) {
         int batch = 0;                 // D30: --batch N runs N independent slots through decode_batch
         bool batch_ref = false;        // --batch-ref: first decode every slot alone, then all together, compare
         std::string prompts_file, ids_list;
+        std::string shared_prefix_file;  // D31: --shared-prefix F, text put in front of every batch prompt
+        bool spec_slots = false;         // D31: --spec-slots, every slot decodes with MTP drafts, slots take turns
+        bool fork_mode = false;          // D31: --fork, slot 0 is prefilled once and copied into the other slots
+        int prefix_store_mib = 1024;     // D31: --prefix-store MIB (0 = off)
         for (int i = 2; i < argc; ++i) {
             std::string a = argv[i];
             auto next = [&]() { return i + 1 < argc ? std::string(argv[++i]) : std::string(); };
@@ -68,6 +74,10 @@ int main(int argc, char** argv) {
             else if (a == "--batch-ref") batch_ref = true;
             else if (a == "--prompts-file") prompts_file = next();
             else if (a == "--ids-list") ids_list = next();
+            else if (a == "--shared-prefix") shared_prefix_file = next();
+            else if (a == "--spec-slots") spec_slots = true;
+            else if (a == "--fork") fork_mode = true;
+            else if (a == "--prefix-store") prefix_store_mib = atoi(next().c_str());
         }
         std::string err;
         q4mob::Tokenizer tok;
@@ -97,9 +107,12 @@ int main(int argc, char** argv) {
                 std::stringstream ss(ids_list); std::string part;
                 while (std::getline(ss, part, ';')) if (!part.empty()) batch_prompts.push_back(parse_ids(part));
             } else if (!prompts_file.empty()) {
+                std::string pre;
+                if (!shared_prefix_file.empty()) { std::ifstream pf(shared_prefix_file); std::stringstream ps; ps << pf.rdbuf(); pre = ps.str() + "\n\n"; }
                 std::ifstream f(prompts_file); std::string line;
-                while (std::getline(f, line)) if (!line.empty()) batch_prompts.push_back(tok.encode_chat_user(line));
+                while (std::getline(f, line)) if (!line.empty()) batch_prompts.push_back(tok.encode_chat_user(pre + line));
             }
+            if (fork_mode) batch_prompts.resize(1);
             if (batch_prompts.empty()) { fprintf(stderr, "--batch needs --ids-list or --prompts-file\n"); return 2; }
         }
         std::vector<int32_t> prompt;
@@ -146,6 +159,7 @@ int main(int argc, char** argv) {
         if (batch > 0) {
             // D30 batch mode: N slots, each prefilled alone, then decoded together one token per slot per step.
             if (eng.slots_init(batch, err) != batch) { fprintf(stderr, "slots: %s\n", err.c_str()); return 1; }
+            eng.set_prefix_store_mib(prefix_store_mib);
             auto is_stop = [&](int32_t t) { return t == eng.eos_token_id() || (eng.im_end_token_id() >= 0 && t == eng.im_end_token_id()); };
             struct Run { std::vector<uint64_t> hash; std::vector<std::vector<int32_t>> ids; double dec_s = 0, pf_s = 0; int steps = 0; q4mob::StepTiming t; std::vector<double> ttft; };
             std::vector<int32_t> oracle_b;
@@ -158,10 +172,21 @@ int main(int argc, char** argv) {
                 Run r; r.ids.resize(size_t(batch)); r.ttft.resize(size_t(batch), 0);
                 double tp0 = CFAbsoluteTimeGetCurrent();
                 std::vector<int32_t> cur(size_t(batch), -1);
-                for (int s : group) {
+                std::vector<std::array<int32_t, 7>> drafts; drafts.resize(size_t(batch));
+                std::vector<int> nd(size_t(batch), 0);
+                for (size_t gi = 0; gi < group.size(); ++gi) {
+                    const int s = group[gi];
                     eng.slot_reset(s);
                     double ts = CFAbsoluteTimeGetCurrent();
-                    cur[size_t(s)] = eng.slot_prefill(s, batch_prompts[size_t(s) % batch_prompts.size()]);
+                    if (fork_mode && gi > 0) {  // copy the first slot's prefilled state instead of prefilling again
+                        eng.slot_fork(group[0], &s, 1);
+                        cur[size_t(s)] = cur[size_t(group[0])];
+                        drafts[size_t(s)] = drafts[size_t(group[0])]; nd[size_t(s)] = nd[size_t(group[0])];
+                    } else {
+                        cur[size_t(s)] = eng.slot_prefill(s, batch_prompts[size_t(s) % batch_prompts.size()], nullptr,
+                                                          spec_slots ? drafts[size_t(s)].data() : nullptr,
+                                                          spec_slots ? &nd[size_t(s)] : nullptr);
+                    }
                     r.ttft[size_t(s)] = (CFAbsoluteTimeGetCurrent() - ts) * 1000.0;
                     r.ids[size_t(s)].push_back(cur[size_t(s)]);
                 }
@@ -174,6 +199,22 @@ int main(int argc, char** argv) {
                         if ((int)v.size() < max_new && !is_stop(v.back())) { act.push_back(s); tk.push_back(v.back()); }
                     }
                     if (act.empty()) break;
+                    if (spec_slots) {  // slots take turns, each verifying its own MTP drafts (exact greedy)
+                        for (int s : act) {
+                            int32_t o[8], nx[7]; int nnd = 0, nacc = 0;
+                            q4mob::StepTiming st;
+                            auto& v = r.ids[size_t(s)];
+                            int e = eng.slot_spec_step(s, v.back(), drafts[size_t(s)].data(), nd[size_t(s)], o, nx, nnd, nacc, &st);
+                            if (e <= 0) { fprintf(stderr, "slot %d: spec step refused\n", s); return r; }
+                            r.t.expert_io_ms += st.expert_io_ms; r.t.total_ms += st.total_ms;
+                            r.t.cache_hits += st.cache_hits; r.t.cache_total += st.cache_total;
+                            for (int k = 0; k < e && (int)v.size() < max_new; ++k) { v.push_back(o[k]); if (is_stop(o[k])) break; }
+                            for (int k = 0; k < 7; ++k) drafts[size_t(s)][size_t(k)] = nx[k];
+                            nd[size_t(s)] = nnd;
+                        }
+                        r.steps++;
+                        continue;
+                    }
                     std::vector<int32_t> out(act.size(), -1);
                     q4mob::StepTiming st;
                     eng.decode_batch(act.data(), tk.data(), int(act.size()), out.data(), &st);
@@ -198,18 +239,20 @@ int main(int argc, char** argv) {
             std::vector<Run> solo;
             double solo_tok_s = 0; int solo_n = 0;
             if (batch_ref) {
+                eng.set_prefix_store_mib(0);  // the reference never touches the prefix store
                 for (int s = 0; s < batch; ++s) {
                     solo.push_back(run({s}));
                     int n = int(solo.back().ids[size_t(s)].size()) - 1;
                     if (n > 0) { solo_tok_s += n / std::max(1e-9, solo.back().dec_s); solo_n++; }
                 }
             }
+            eng.set_prefix_store_mib(prefix_store_mib);
             Run R = run(all);
             int total_dec = 0, match = 0, first_div_min = -1;
             for (int s = 0; s < batch; ++s) {
                 const auto& v = R.ids[size_t(s)];
                 total_dec += int(v.size()) - 1;
-                printf("SLOT %d pos=%d ttft=%.1f ms GEN_IDS:", s, eng.slot_pos(s), R.ttft[size_t(s)]);
+                printf("SLOT %d pos=%d ttft=%.1f ms prefix_hit=%d GEN_IDS:", s, eng.slot_pos(s), R.ttft[size_t(s)], eng.slot_prefix_hit(s));
                 for (int32_t g : v) printf(" %d", g);
                 printf("\n");
                 if (has_tok && s < 3) printf("SLOT %d TEXT: %s\n", s, tok.decode(v).c_str());
@@ -238,7 +281,17 @@ int main(int argc, char** argv) {
                    eng.footprint_gib(), eng.slots_state_mib(), swap_used_mib() - sw0,
                    (unsigned long long)(swapouts() - so0), thermal());
             if (batch_ref) printf(" solo_avg=%.2f tok/s parity=%d/%d", solo_n ? solo_tok_s / solo_n : 0.0, match, batch);
+            printf(" store_hits=%d store_saved=%ld tok store=%d/%.0f MiB mode=%s", eng.prefix_store_hits(),
+                   eng.prefix_store_saved_tokens(), eng.prefix_store_entries(), eng.prefix_store_mib(),
+                   spec_slots ? "spec-slots" : (fork_mode ? "fork" : "rows"));
             printf("\n");
+            {   // elastic memory: release every slot and drop the store, then measure the footprint again
+                const double fp_live = eng.footprint_gib();
+                for (int s = 0; s < batch; ++s) eng.slot_release(s);
+                const double fp_rel = eng.footprint_gib();
+                eng.clear_prefix_store();
+                printf("ELASTIC fp_live=%.3f GiB after_release=%.3f GiB after_store_clear=%.3f GiB\n", fp_live, fp_rel, eng.footprint_gib());
+            }
             if (!oracle_b.empty()) printf("FORCED slot0 argmax agrees with the reference on %d/%d steps\n", forced_ok, forced_n);
             if (batch_ref) printf("PARITY %s %d/%d slots identical alone vs together%s\n", match == batch ? "PASS" : "FAIL",
                                   match, batch, first_div_min >= 0 ? " (see DIVERGES)" : "");

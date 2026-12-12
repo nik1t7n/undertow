@@ -20,6 +20,9 @@ Generates synthetic .q4mob bundles covering diverse non-Qwen4 architectures:
     BF16 embed.bin.
     Verifies: T=1 (bf16 KV) and wide batched prefill.
 
+Every case also decodes B=4 slots together (D30) against the reference; case A additionally checks the D31
+prefix store (300-token common prefix restored from an anchor) and a fork of one prefill into 4 slots.
+
 Usage:
   python3 tools/test_gqa_moe.py --cli ./out/undertow_cli --metal src/q4mob_kernels.metal
 """
@@ -627,14 +630,16 @@ def run_cli(cli_path, metal_path, bundle_dir, prompt_ids, max_new, cache_slots,
     return gen_ids, top5, loaded_line, result_line
 
 
-def run_cli_batch(cli_path, metal_path, bundle_dir, prompts, max_new, cache_slots, kv_quant="bf16", extra_env=None):
-    """D30: B independent slots decoded together; returns per-slot ids and the CLI's alone-vs-together verdict."""
+def run_cli_batch(cli_path, metal_path, bundle_dir, prompts, max_new, cache_slots, kv_quant="bf16", extra_env=None,
+                  extra_args=None, hits=None):
+    """D30: B independent slots decoded together; returns per-slot ids and the CLI's alone-vs-together verdict.
+    D31: extra_args (e.g. --fork); `hits` (a list) receives each slot's prefix-store hit length."""
     cmd = [
         cli_path, bundle_dir, "--metal", metal_path,
         "--batch", str(len(prompts)), "--batch-ref",
         "--ids-list", ";".join(",".join(str(x) for x in p) for p in prompts),
         "--max-new", str(max_new), "--cache", str(cache_slots), "--kv-quant", kv_quant,
-    ]
+    ] + list(extra_args or [])
     env = os.environ.copy()
     env["UNDERTOW_NO_PROFILE_SAVE"] = "1"
     if extra_env:
@@ -648,6 +653,8 @@ def run_cli_batch(cli_path, metal_path, bundle_dir, prompts, max_new, cache_slot
         if line.startswith("SLOT ") and "GEN_IDS:" in line:
             k = int(line.split()[1])
             slots[k] = [int(x) for x in line.split("GEN_IDS:")[1].split()]
+            if hits is not None and "prefix_hit=" in line:
+                hits.append(int(line.split("prefix_hit=")[1].split()[0]))
         elif line.startswith("PARITY "):
             parity = line
     return [slots.get(k) for k in range(len(prompts))], parity
@@ -793,6 +800,27 @@ def main():
                 if not ok:
                     for k, (g, r) in enumerate(zip(got, refs)):
                         print(f"         slot {k}: gpu={g} ref={r}")
+
+            # D31: a 300-token common prefix. Slot 1 stores an anchor at the shared chunk boundary, slots 2-3
+            # restore it; every slot must still equal the reference and its own cold run (store off) bitwise.
+            # Then --fork: slot 0 is prefilled once and copied into slots 1-3.
+            if idx != 0:
+                continue
+            V = spec["vocab_size"]
+            common = [(i * 37 + 5) % (V - 1) for i in range(300)]
+            sp = [common + [(t + 3 * k) % (V - 1) for t in prompt_ids[:6]] for k in range(4)]
+            sp_refs = [model.reference_generate(p, max_new)[0] for p in sp]
+            hits = []
+            got, parity = run_cli_batch(args.cli, args.metal, bdir, sp, max_new, 64, "q8", hits=hits)
+            ok = all(g == r for g, r in zip(got, sp_refs)) and parity.startswith("PARITY PASS") and max(hits or [0]) > 0
+            all_ok = all_ok and ok
+            print(f"  [{'PASS' if ok else 'FAIL'}] {'B=4 shared 300-token prefix':36s} | "
+                  f"slots_match_ref={[g == r for g, r in zip(got, sp_refs)]} prefix_hits={hits} | {parity}")
+            got_f, parity = run_cli_batch(args.cli, args.metal, bdir, sp[:1] * 4, max_new, 64, "q8", extra_args=["--fork"])
+            ok = all(g == sp_refs[0] for g in got_f) and parity.startswith("PARITY PASS")
+            all_ok = all_ok and ok
+            print(f"  [{'PASS' if ok else 'FAIL'}] {'B=4 fork of one prefill':36s} | "
+                  f"slots_match_ref={[g == sp_refs[0] for g in got_f]} | {parity}")
     finally:
         if not args.keep_dir:
             shutil.rmtree(work, ignore_errors=True)

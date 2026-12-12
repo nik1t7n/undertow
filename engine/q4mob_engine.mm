@@ -13,6 +13,7 @@
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <sys/mman.h>
+#include <malloc/malloc.h>
 #include <memory>
 #include "memory_governor.h"
 #include <unistd.h>
@@ -680,6 +681,7 @@ struct Engine::Impl {
     id<MTLBuffer> b_rows_ind = nil;                         // D30 [layers] x 2 indirect grids (gate-up, down)
     id<MTLBuffer> b_rows_route_exp = nil, b_rows_route_w = nil;
     bool rows_allhit = true;                                // UNDERTOW_ROWS_NO_ALLHIT=1 keeps the per-layer CPU route
+    FILE* route_trace = nullptr;                            // UNDERTOW_ROUTE_TRACE=path: batched routing trace
     bool kv_q8 = true;                            // Q8 per-(pos,head) KV cache + 8-SG Split-KV FlashAttention
     bool use_split_sdpa = true;                   // UNDERTOW_OLD_SDPA=1 uses legacy barrier SDPA for A/B
     int prefill_chunk_t = kMaxPrefillT;           // UNDERTOW_PREFILL_T=4|16|32|128
@@ -1116,24 +1118,50 @@ struct Engine::Impl {
     int draft_vocab_count = 0;
     id<MTLBuffer> b_draft_vocab_ids = nil;         // [kVocab] uint32
 
+    // Large snapshot arrays live in their own anonymous mappings, so dropping a snapshot unmaps its pages at once
+    // (freed malloc blocks of this size would stay in the process footprint until memory pressure).
+    template <class T> struct VmAlloc {
+        using value_type = T;
+        VmAlloc() = default;
+        template <class U> VmAlloc(const VmAlloc<U>&) {}
+        static constexpr size_t kMin = size_t(64) << 10;
+        T* allocate(size_t n) {
+            const size_t b = n * sizeof(T);
+            if (b < kMin) return static_cast<T*>(::operator new(b));
+            void* p = mmap(nullptr, b, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+            if (p == MAP_FAILED) throw std::bad_alloc();
+            return static_cast<T*>(p);
+        }
+        void deallocate(T* p, size_t n) {
+            const size_t b = n * sizeof(T);
+            if (b < kMin) ::operator delete(p); else munmap(p, b);
+        }
+        template <class U> bool operator==(const VmAlloc<U>&) const { return true; }
+        template <class U> bool operator!=(const VmAlloc<U>&) const { return false; }
+    };
+    using VmBytes = std::vector<uint8_t, VmAlloc<uint8_t>>;
+    using VmFloats = std::vector<float, VmAlloc<float>>;
+
     // Sprint 1C: Prefix State Cache (KV + GDN + PLE Conv + MTP KV exact reuse)
     struct PrefixSnapshot {
         std::vector<int32_t> tokens;
         int pos = 0;
         int mtp_pos = 0;
         int64_t ple_hist[2] = {};
-        std::vector<uint8_t> ple_conv;
-        std::vector<std::vector<uint8_t>> gdn_conv;
-        std::vector<std::vector<uint8_t>> gdn_state;
+        VmBytes ple_conv;
+        std::vector<VmBytes> gdn_conv;
+        std::vector<VmBytes> gdn_state;
         std::vector<float> last_hidden;
-        std::vector<std::vector<uint8_t>> k_data;
-        std::vector<std::vector<uint8_t>> v_data;
-        std::vector<std::vector<float>> k_sc;
-        std::vector<std::vector<float>> v_sc;
-        std::vector<uint8_t> mtp_k_data, mtp_v_data;
-        std::vector<float> mtp_k_sc, mtp_v_sc;
+        std::vector<VmBytes> k_data;
+        std::vector<VmBytes> v_data;
+        std::vector<VmFloats> k_sc;
+        std::vector<VmFloats> v_sc;
+        VmBytes mtp_k_data, mtp_v_data;
+        VmFloats mtp_k_sc, mtp_v_sc;
     };
     bool prefix_cache_enabled = false;
+    size_t spec_pf_start = 0;                      // D31: prefill_and_spec continues a restored slot anchor from here
+    std::function<void(size_t)> spec_pf_hook;      // D31: called with the end of every prefill chunk
     PrefixSnapshot prefix_snap;
     int prefix_cache_hits_count = 0;
 
@@ -1192,6 +1220,7 @@ struct Engine::Impl {
     id<MTLBuffer> b_pf_y = nil;       // [32 * 8, 2048] FP32 (2.0 MiB)
 
     ~Impl() {
+        if (route_trace) fclose(route_trace);
         save_expert_profile();
         if (embed_fd >= 0) close(embed_fd);
         if (ple_fd >= 0) close(ple_fd);
@@ -1330,14 +1359,15 @@ struct Engine::Impl {
         std::memcpy([b_draft_vocab_ids contents], draft_vocab_ids.data(), size_t(draft_vocab_count) * sizeof(uint32_t));
     }
 
-    void save_prefix_snapshot(const std::vector<int32_t>& prefix_toks, const float* last_h) {
-        if (!prefix_cache_enabled || prefix_toks.empty()) return;
-        PrefixSnapshot s;
-        s.tokens = prefix_toks;
+    // Copy of the bound sequence state: position, PLE history + conv, GDN conv + recurrent states, KV rows [0, pos)
+    // and (with_mtp) the MTP head's KV rows [0, mtp_pos). Used by the single-sequence prefix cache, the D31 prefix
+    // store and slot forks. Heap vectors, so dropping a snapshot gives its pages back.
+    void capture_bound(PrefixSnapshot& s, bool with_mtp) {
         s.pos = pos;
-        s.mtp_pos = mtp_pos;
+        s.mtp_pos = with_mtp ? mtp_pos : 0;
         s.ple_hist[0] = ple_hist[0];
         s.ple_hist[1] = ple_hist[1];
+        s.ple_conv.clear();
         if (cfg.has_ple && ple_conv_state[cur_bank]) {
             size_t n = [ple_conv_state[cur_bank] length];
             s.ple_conv.resize(n);
@@ -1354,57 +1384,87 @@ struct Engine::Impl {
             s.gdn_state[i].resize(ns);
             std::memcpy(s.gdn_state[i].data(), [gdn_states[cur_bank][i] contents], ns);
         }
-        s.last_hidden.assign(last_h, last_h + cfg.hc_width);
         const size_t elem_sz = kv_q8 ? sizeof(int8_t) : sizeof(uint16_t);
         const size_t row_bytes = size_t(cfg.attn_head_dim) * elem_sz;
+        auto grab = [&](id<MTLBuffer> c, id<MTLBuffer> sc, int n, VmBytes& d, VmFloats& dsc) {
+            d.resize(size_t(cfg.attn_kv_heads) * n * row_bytes);
+            const uint8_t* src = static_cast<const uint8_t*>([c contents]);
+            for (int h = 0; h < cfg.attn_kv_heads; ++h)
+                std::memcpy(d.data() + size_t(h) * n * row_bytes, src + size_t(h) * max_seq * row_bytes, size_t(n) * row_bytes);
+            dsc.clear();
+            if (kv_q8 && sc) {
+                dsc.resize(size_t(cfg.attn_kv_heads) * n);
+                const float* ss = static_cast<const float*>([sc contents]);
+                for (int h = 0; h < cfg.attn_kv_heads; ++h)
+                    std::memcpy(dsc.data() + size_t(h) * n, ss + size_t(h) * max_seq, size_t(n) * sizeof(float));
+            }
+        };
         const size_t na = k_caches.size();
-        s.k_data.resize(na);
-        s.v_data.resize(na);
-        if (kv_q8) { s.k_sc.resize(na); s.v_sc.resize(na); }
+        s.k_data.resize(na); s.v_data.resize(na); s.k_sc.resize(na); s.v_sc.resize(na);
         for (size_t i = 0; i < na; ++i) {
-            s.k_data[i].resize(size_t(cfg.attn_kv_heads) * pos * row_bytes);
-            s.v_data[i].resize(size_t(cfg.attn_kv_heads) * pos * row_bytes);
-            const uint8_t* kc = static_cast<const uint8_t*>([k_caches[i] contents]);
-            const uint8_t* vc = static_cast<const uint8_t*>([v_caches[i] contents]);
-            for (int h = 0; h < cfg.attn_kv_heads; ++h) {
-                std::memcpy(s.k_data[i].data() + size_t(h) * pos * row_bytes,
-                            kc + size_t(h) * max_seq * row_bytes, size_t(pos) * row_bytes);
-                std::memcpy(s.v_data[i].data() + size_t(h) * pos * row_bytes,
-                            vc + size_t(h) * max_seq * row_bytes, size_t(pos) * row_bytes);
-            }
-            if (kv_q8) {
-                s.k_sc[i].resize(size_t(cfg.attn_kv_heads) * pos);
-                s.v_sc[i].resize(size_t(cfg.attn_kv_heads) * pos);
-                const float* ks = static_cast<const float*>([k_scales[i] contents]);
-                const float* vs = static_cast<const float*>([v_scales[i] contents]);
-                for (int h = 0; h < cfg.attn_kv_heads; ++h) {
-                    std::memcpy(s.k_sc[i].data() + size_t(h) * pos, ks + size_t(h) * max_seq, size_t(pos) * sizeof(float));
-                    std::memcpy(s.v_sc[i].data() + size_t(h) * pos, vs + size_t(h) * max_seq, size_t(pos) * sizeof(float));
-                }
-            }
+            grab(k_caches[i], kv_q8 ? k_scales[i] : nil, pos, s.k_data[i], s.k_sc[i]);
+            grab(v_caches[i], kv_q8 ? v_scales[i] : nil, pos, s.v_data[i], s.v_sc[i]);
         }
-        if (mtp.enabled && mtp_pos > 0) {
-            s.mtp_k_data.resize(size_t(cfg.attn_kv_heads) * mtp_pos * row_bytes);
-            s.mtp_v_data.resize(size_t(cfg.attn_kv_heads) * mtp_pos * row_bytes);
-            const uint8_t* mk = static_cast<const uint8_t*>([mtp_k_cache contents]);
-            const uint8_t* mv = static_cast<const uint8_t*>([mtp_v_cache contents]);
-            for (int h = 0; h < cfg.attn_kv_heads; ++h) {
-                std::memcpy(s.mtp_k_data.data() + size_t(h) * mtp_pos * row_bytes,
-                            mk + size_t(h) * max_seq * row_bytes, size_t(mtp_pos) * row_bytes);
-                std::memcpy(s.mtp_v_data.data() + size_t(h) * mtp_pos * row_bytes,
-                            mv + size_t(h) * max_seq * row_bytes, size_t(mtp_pos) * row_bytes);
-            }
-            if (kv_q8) {
-                s.mtp_k_sc.resize(size_t(cfg.attn_kv_heads) * mtp_pos);
-                s.mtp_v_sc.resize(size_t(cfg.attn_kv_heads) * mtp_pos);
-                const float* mks = static_cast<const float*>([mtp_k_scale contents]);
-                const float* mvs = static_cast<const float*>([mtp_v_scale contents]);
-                for (int h = 0; h < cfg.attn_kv_heads; ++h) {
-                    std::memcpy(s.mtp_k_sc.data() + size_t(h) * mtp_pos, mks + size_t(h) * max_seq, size_t(mtp_pos) * sizeof(float));
-                    std::memcpy(s.mtp_v_sc.data() + size_t(h) * mtp_pos, mvs + size_t(h) * max_seq, size_t(mtp_pos) * sizeof(float));
-                }
-            }
+        s.mtp_k_data.clear(); s.mtp_v_data.clear(); s.mtp_k_sc.clear(); s.mtp_v_sc.clear();
+        if (with_mtp && mtp.enabled && mtp_k_cache && mtp_pos > 0) {
+            grab(mtp_k_cache, mtp_k_scale, mtp_pos, s.mtp_k_data, s.mtp_k_sc);
+            grab(mtp_v_cache, mtp_v_scale, mtp_pos, s.mtp_v_data, s.mtp_v_sc);
         }
+    }
+
+    void restore_bound(const PrefixSnapshot& s) {
+        pos = s.pos;
+        mtp_pos = s.mtp_pos;
+        ple_hist[0] = s.ple_hist[0];
+        ple_hist[1] = s.ple_hist[1];
+        tok_history = s.tokens;
+        tok_history.resize(size_t(s.pos));
+        if (cfg.has_ple && ple_conv_state[cur_bank] && !s.ple_conv.empty())
+            std::memcpy([ple_conv_state[cur_bank] contents], s.ple_conv.data(), s.ple_conv.size());
+        for (size_t i = 0; i < s.gdn_conv.size(); ++i) {
+            std::memcpy([gdn_conv_states[cur_bank][i] contents], s.gdn_conv[i].data(), s.gdn_conv[i].size());
+            std::memcpy([gdn_states[cur_bank][i] contents], s.gdn_state[i].data(), s.gdn_state[i].size());
+        }
+        const size_t elem_sz = kv_q8 ? sizeof(int8_t) : sizeof(uint16_t);
+        const size_t row_bytes = size_t(cfg.attn_head_dim) * elem_sz;
+        auto put = [&](id<MTLBuffer> c, id<MTLBuffer> sc, int n, const VmBytes& d, const VmFloats& dsc) {
+            uint8_t* dst = static_cast<uint8_t*>([c contents]);
+            for (int h = 0; h < cfg.attn_kv_heads; ++h)
+                std::memcpy(dst + size_t(h) * max_seq * row_bytes, d.data() + size_t(h) * n * row_bytes, size_t(n) * row_bytes);
+            if (kv_q8 && sc && !dsc.empty()) {
+                float* ss = static_cast<float*>([sc contents]);
+                for (int h = 0; h < cfg.attn_kv_heads; ++h)
+                    std::memcpy(ss + size_t(h) * max_seq, dsc.data() + size_t(h) * n, size_t(n) * sizeof(float));
+            }
+        };
+        for (size_t i = 0; i < s.k_data.size(); ++i) {
+            put(k_caches[i], kv_q8 ? k_scales[i] : nil, s.pos, s.k_data[i], s.k_sc[i]);
+            put(v_caches[i], kv_q8 ? v_scales[i] : nil, s.pos, s.v_data[i], s.v_sc[i]);
+        }
+        if (s.mtp_pos > 0 && mtp_k_cache && !s.mtp_k_data.empty()) {
+            put(mtp_k_cache, mtp_k_scale, s.mtp_pos, s.mtp_k_data, s.mtp_k_sc);
+            put(mtp_v_cache, mtp_v_scale, s.mtp_pos, s.mtp_v_data, s.mtp_v_sc);
+        }
+    }
+
+    static size_t snapshot_bytes(const PrefixSnapshot& s) {
+        size_t b = s.ple_conv.size() + s.tokens.size() * 4 + s.mtp_k_data.size() + s.mtp_v_data.size()
+                 + (s.mtp_k_sc.size() + s.mtp_v_sc.size()) * 4 + s.last_hidden.size() * 4;
+        for (auto& v : s.gdn_conv) b += v.size();
+        for (auto& v : s.gdn_state) b += v.size();
+        for (auto& v : s.k_data) b += v.size();
+        for (auto& v : s.v_data) b += v.size();
+        for (auto& v : s.k_sc) b += v.size() * 4;
+        for (auto& v : s.v_sc) b += v.size() * 4;
+        return b;
+    }
+
+    void save_prefix_snapshot(const std::vector<int32_t>& prefix_toks, const float* last_h) {
+        if (!prefix_cache_enabled || prefix_toks.empty()) return;
+        PrefixSnapshot s;
+        s.tokens = prefix_toks;
+        capture_bound(s, /*with_mtp=*/true);
+        s.last_hidden.assign(last_h, last_h + cfg.hc_width);
         prefix_snap = std::move(s);
     }
 
@@ -1413,59 +1473,7 @@ struct Engine::Impl {
         const size_t L = prefix_snap.tokens.size();
         if (L == 0 || L >= prompt_ids.size() || int(L) >= max_seq) return false;
         if (!std::equal(prefix_snap.tokens.begin(), prefix_snap.tokens.end(), prompt_ids.begin())) return false;
-
-        cur_bank = 0;
-        pos = prefix_snap.pos;
-        mtp_pos = prefix_snap.mtp_pos;
-        ple_hist[0] = prefix_snap.ple_hist[0];
-        ple_hist[1] = prefix_snap.ple_hist[1];
-        tok_history = prefix_snap.tokens;
-
-        if (cfg.has_ple && ple_conv_state[0] && !prefix_snap.ple_conv.empty()) {
-            std::memcpy([ple_conv_state[0] contents], prefix_snap.ple_conv.data(), prefix_snap.ple_conv.size());
-        }
-        for (size_t i = 0; i < prefix_snap.gdn_conv.size(); ++i) {
-            std::memcpy([gdn_conv_states[0][i] contents], prefix_snap.gdn_conv[i].data(), prefix_snap.gdn_conv[i].size());
-            std::memcpy([gdn_states[0][i] contents], prefix_snap.gdn_state[i].data(), prefix_snap.gdn_state[i].size());
-        }
-        const size_t elem_sz = kv_q8 ? sizeof(int8_t) : sizeof(uint16_t);
-        const size_t row_bytes = size_t(cfg.attn_head_dim) * elem_sz;
-        for (size_t i = 0; i < prefix_snap.k_data.size(); ++i) {
-            uint8_t* kc = static_cast<uint8_t*>([k_caches[i] contents]);
-            uint8_t* vc = static_cast<uint8_t*>([v_caches[i] contents]);
-            for (int h = 0; h < cfg.attn_kv_heads; ++h) {
-                std::memcpy(kc + size_t(h) * max_seq * row_bytes,
-                            prefix_snap.k_data[i].data() + size_t(h) * pos * row_bytes, size_t(pos) * row_bytes);
-                std::memcpy(vc + size_t(h) * max_seq * row_bytes,
-                            prefix_snap.v_data[i].data() + size_t(h) * pos * row_bytes, size_t(pos) * row_bytes);
-            }
-            if (kv_q8) {
-                float* ks = static_cast<float*>([k_scales[i] contents]);
-                float* vs = static_cast<float*>([v_scales[i] contents]);
-                for (int h = 0; h < cfg.attn_kv_heads; ++h) {
-                    std::memcpy(ks + size_t(h) * max_seq, prefix_snap.k_sc[i].data() + size_t(h) * pos, size_t(pos) * sizeof(float));
-                    std::memcpy(vs + size_t(h) * max_seq, prefix_snap.v_sc[i].data() + size_t(h) * pos, size_t(pos) * sizeof(float));
-                }
-            }
-        }
-        if (mtp.enabled && mtp_pos > 0) {
-            uint8_t* mk = static_cast<uint8_t*>([mtp_k_cache contents]);
-            uint8_t* mv = static_cast<uint8_t*>([mtp_v_cache contents]);
-            for (int h = 0; h < cfg.attn_kv_heads; ++h) {
-                std::memcpy(mk + size_t(h) * max_seq * row_bytes,
-                            prefix_snap.mtp_k_data.data() + size_t(h) * mtp_pos * row_bytes, size_t(mtp_pos) * row_bytes);
-                std::memcpy(mv + size_t(h) * max_seq * row_bytes,
-                            prefix_snap.mtp_v_data.data() + size_t(h) * mtp_pos * row_bytes, size_t(mtp_pos) * row_bytes);
-            }
-            if (kv_q8) {
-                float* mks = static_cast<float*>([mtp_k_scale contents]);
-                float* mvs = static_cast<float*>([mtp_v_scale contents]);
-                for (int h = 0; h < cfg.attn_kv_heads; ++h) {
-                    std::memcpy(mks + size_t(h) * max_seq, prefix_snap.mtp_k_sc.data() + size_t(h) * mtp_pos, size_t(mtp_pos) * sizeof(float));
-                    std::memcpy(mvs + size_t(h) * max_seq, prefix_snap.mtp_v_sc.data() + size_t(h) * mtp_pos, size_t(mtp_pos) * sizeof(float));
-                }
-            }
-        }
+        restore_bound(prefix_snap);
         prefix_cache_hits_count++;
         return true;
     }
@@ -1604,6 +1612,15 @@ struct Engine::Impl {
 
     id<MTLBuffer> make_shared(size_t bytes) {
         return [device newBufferWithLength:std::max<size_t>(bytes, 16) options:MTLResourceStorageModeShared];
+    }
+    // Shared buffer over anonymous VM: madvise(MADV_FREE_REUSABLE) on it really returns the pages (D31 slots).
+    id<MTLBuffer> make_vm(size_t bytes) {
+        const size_t pg = size_t(getpagesize());
+        const size_t len = (std::max<size_t>(bytes, 16) + pg - 1) / pg * pg;
+        void* mem = mmap(nullptr, len, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+        if (mem == MAP_FAILED) return make_shared(bytes);
+        return [device newBufferWithBytesNoCopy:mem length:len options:MTLResourceStorageModeShared
+                                    deallocator:^(void* p, NSUInteger n) { munmap(p, n); }];
     }
 
     AttnPrepParams make_attn_params(int cur_pos, const AttnWeights& aw) const {
@@ -4492,9 +4509,166 @@ struct Engine::Impl {
         id<MTLBuffer> ple_conv = nil;
         std::vector<id<MTLBuffer>> gdn_conv, gdn_state, kc, vc, ks, vs;
         uint64_t logit_hash = 1469598103934665603ull;  // diagnostic (UNDERTOW_ROWS_HASH): FNV-1a over every logits row
+        // D31: the MTP head's own KV (models with MTP), so a slot can decode speculatively when it runs alone
+        id<MTLBuffer> mtp_kc = nil, mtp_vc = nil, mtp_ks = nil, mtp_vs = nil;
+        int mtp_pos = 0;
+        bool spec_sync = false;   // MTP state follows every token so far (prefilled with drafts, never row-decoded)
+        bool released = true;     // pages handed back with MADV_FREE_REUSABLE until the next prefill
+        int prefix_hit = 0;       // prompt tokens restored from the prefix store by the last prefill
+        int pf_base = -1;         // position where the prompt being prefilled in pieces started (-1: none)
+        std::vector<id<MTLBuffer>> all() const {
+            std::vector<id<MTLBuffer>> v{ple_conv, mtp_kc, mtp_vc, mtp_ks, mtp_vs};
+            for (auto* g : {&gdn_conv, &gdn_state, &kc, &vc, &ks, &vs}) v.insert(v.end(), g->begin(), g->end());
+            return v;
+        }
     };
     std::vector<SeqSlot> seq_slots;
     size_t slot_state_bytes = 0;
+
+    // D31 prefix store: immutable snapshots of a sequence state at canonical prefill chunk boundaries b
+    // (multiples of the prefill chunk). Key = tokens [0, b] (the token after the boundary is part of the key,
+    // because the MTP head's KV row b-1 was primed with it). A prefill that restores anchor b and continues
+    // from b runs exactly the chunks a cold prefill runs, so the result is bitwise the same with or without it.
+    struct Anchor { PrefixSnapshot s; bool has_mtp = false; uint64_t last_use = 0; size_t bytes = 0; };
+    std::vector<std::unique_ptr<Anchor>> anchors;
+    size_t anchor_bytes = 0, anchor_budget = size_t(1024) << 20;   // UNDERTOW_PREFIX_STORE_MIB (0 = off)
+    uint64_t anchor_clock = 0;
+    int anchor_hits = 0;
+    long anchor_saved_tokens = 0;
+    std::vector<std::vector<int32_t>> recent_prompts;               // last prompts, to see which prefixes repeat
+    size_t pf_chunk_tokens() const {
+        const int max_pf_for_tk = std::min(kMaxPrefillT, kMaxPrefillPairs / std::max(1, cfg.top_k));
+        return size_t(std::max(kMaxT, std::min(max_pf_for_tk, prefill_chunk_t)));
+    }
+    const Anchor* find_anchor(const std::vector<int32_t>& ids, bool need_mtp) {
+        Anchor* best = nullptr;
+        for (auto& a : anchors) {
+            const size_t k = a->s.tokens.size();   // b + 1
+            if (k > ids.size() || (need_mtp && !a->has_mtp)) continue;
+            if (best && a->s.tokens.size() <= best->s.tokens.size()) continue;
+            if (std::equal(a->s.tokens.begin(), a->s.tokens.end(), ids.begin())) best = a.get();
+        }
+        if (best) best->last_use = ++anchor_clock;
+        return best;
+    }
+    bool has_anchor(const std::vector<int32_t>& ids, size_t b, bool with_mtp) const {
+        for (auto& a : anchors)
+            if (a->s.pos == int(b) && (a->has_mtp || !with_mtp) && a->s.tokens.size() == b + 1 &&
+                std::equal(a->s.tokens.begin(), a->s.tokens.end(), ids.begin())) return true;
+        return false;
+    }
+    void add_anchor(const std::vector<int32_t>& ids, size_t b, bool with_mtp) {
+        if (anchor_budget == 0 || b + 1 > ids.size() || has_anchor(ids, b, with_mtp)) return;
+        auto a = std::make_unique<Anchor>();
+        a->s.tokens.assign(ids.begin(), ids.begin() + long(b + 1));
+        capture_bound(a->s, with_mtp);
+        a->has_mtp = with_mtp && mtp.enabled && mtp_k_cache;
+        a->bytes = snapshot_bytes(a->s);
+        a->last_use = ++anchor_clock;
+        if (a->bytes > anchor_budget) return;
+        while (!anchors.empty() && anchor_bytes + a->bytes > anchor_budget) {   // least recently used goes first
+            auto it = std::min_element(anchors.begin(), anchors.end(),
+                                       [](const auto& x, const auto& y) { return x->last_use < y->last_use; });
+            anchor_bytes -= (*it)->bytes;
+            anchors.erase(it);
+            malloc_zone_pressure_relief(nullptr, 0);
+        }
+        anchor_bytes += a->bytes;
+        anchors.push_back(std::move(a));
+    }
+    // Boundaries worth an anchor for this prompt: the last boundary inside the prompt (repeats, follow-up turns,
+    // forks) and the last boundary inside the longest prefix it shares with a recent prompt (a common system
+    // prompt or document). At most two per prefill, so a long prompt never floods the store.
+    void anchor_targets(const std::vector<int32_t>& ids, size_t from, size_t out[2], int& n) {
+        n = 0;
+        const size_t C = pf_chunk_tokens(), N = ids.size();
+        size_t lcp = 0;
+        for (auto& r : recent_prompts) {
+            size_t k = 0, m = std::min(r.size(), N);
+            while (k < m && r[k] == ids[k]) ++k;
+            lcp = std::max(lcp, k);
+        }
+        auto bnd = [&](size_t len) -> size_t { return len >= 1 ? ((len - 1) / C) * C : 0; };   // b with b+1 <= len
+        size_t b1 = bnd(lcp), b2 = bnd(N);
+        if (b1 > from && b1 >= C) out[n++] = b1;
+        if (b2 > from && b2 >= C && b2 != b1) out[n++] = b2;
+    }
+    void remember_prompt(const std::vector<int32_t>& ids) {
+        if (anchor_budget == 0) return;
+        for (auto& r : recent_prompts) if (r == ids) return;
+        recent_prompts.push_back(ids);
+        if (recent_prompts.size() > 32) recent_prompts.erase(recent_prompts.begin());
+    }
+    void release_pages(SeqSlot& s, bool give_back) {
+        for (id<MTLBuffer> b : s.all()) {
+            if (!b) continue;
+            size_t len = [b length] & ~size_t(getpagesize() - 1);
+            if (len) madvise([b contents], len, give_back ? MADV_FREE_REUSABLE : MADV_FREE_REUSE);
+        }
+        s.released = give_back;
+    }
+    // Non-speculative prefill of `ids` into slot s, at most `budget` tokens (whole chunks) per call; true when
+    // the prompt is complete (first = greedy next token). A prompt that starts an empty slot first restores the
+    // longest prefix-store anchor; chunk boundaries stay canonical, so pieces or not, the result is the same.
+    bool prefill_rows(SeqSlot& s, const std::vector<int32_t>& ids, size_t budget, int32_t& first, StepTiming* timing) {
+        if (s.released) release_pages(s, false);
+        const bool begin = (s.pf_base < 0);
+        if (begin) s.pf_base = s.pos;
+        const bool fresh = (s.pf_base == 0);
+        bind_slot(s);
+        if (begin) {
+            s.prefix_hit = 0;
+            if (fresh && anchor_budget > 0) {
+                if (const Anchor* a = find_anchor(ids, false)) {
+                    restore_bound(a->s);
+                    s.prefix_hit = a->s.pos;
+                    anchor_hits++;
+                    anchor_saved_tokens += long(a->s.pos);
+                }
+            }
+        }
+        const size_t N = ids.size(), pf_chunk = pf_chunk_tokens();
+        size_t i = size_t(pos - s.pf_base);
+        size_t tg[2] = {0, 0};
+        int ntg = 0;
+        if (fresh && anchor_budget > 0) anchor_targets(ids, i, tg, ntg);
+        size_t done = 0;
+        bool stuck = false;
+        while (i < N && done < budget) {
+            int C = int(std::min(pf_chunk, N - i));
+            const int avail = max_seq - pos - 1;
+            if (avail <= 0) { stuck = true; break; }
+            if (C > avail) C = avail;
+            const bool last = (i + size_t(C) == N);
+            if (C > kMaxT) {  // wide prefill mutates the bound state in place
+                int32_t am = -1;
+                forward_40_prefill(ids.data() + i, C, last, timing, &am);
+                if (last) first = am;
+            } else {          // short tail: T=1 steps (also in place, no second bank needed)
+                for (int b = 0; b < C; ++b) {
+                    int32_t am[4] = {-1, -1, -1, -1};
+                    const int32_t t = ids[i + size_t(b)];
+                    const bool lg = last && b + 1 == C;
+                    forward_40(&t, 1, lg, nullptr, timing, am);
+                    pos += 1;
+                    ple_hist[0] = ple_hist[1];
+                    ple_hist[1] = int64_t(t);
+                    tok_history.push_back(t);
+                    if (lg) first = am[0];
+                }
+            }
+            i += size_t(C);
+            done += size_t(C);
+            for (int k = 0; k < ntg; ++k) if (tg[k] == i) add_anchor(ids, i, false);
+        }
+        bind_slot(s);
+        if (i < N && !stuck) return false;
+        s.pf_base = -1;
+        s.live = true;
+        s.spec_sync = false;
+        if (fresh) remember_prompt(ids);
+        return true;
+    }
 
     void bind_slot(SeqSlot& s) {  // symmetric: calling it twice restores the engine's own state
         std::swap(ple_conv_state[cur_bank], s.ple_conv);
@@ -4507,10 +4681,22 @@ struct Engine::Impl {
         std::swap(pos, s.pos);
         std::swap(ple_hist, s.ple_hist);
         std::swap(tok_history, s.tok_history);
+        std::swap(mtp_k_cache, s.mtp_kc);
+        std::swap(mtp_v_cache, s.mtp_vc);
+        std::swap(mtp_k_scale, s.mtp_ks);
+        std::swap(mtp_v_scale, s.mtp_vs);
+        std::swap(mtp_pos, s.mtp_pos);
     }
 
+    // Only the recurrent states need zeros: KV rows (and MTP KV rows) are always written before they are read,
+    // so a fresh slot touches KV pages only up to the length it actually uses.
     void reset_slot(SeqSlot& s) {
+        if (s.released) release_pages(s, false);
         s.pos = 0;
+        s.mtp_pos = 0;
+        s.spec_sync = false;
+        s.prefix_hit = 0;
+        s.pf_base = -1;
         s.logit_hash = 1469598103934665603ull;
         s.ple_hist = {int64_t(eos_id), int64_t(eos_id)};
         s.tok_history.clear();
@@ -4518,10 +4704,6 @@ struct Engine::Impl {
         z(s.ple_conv);
         for (auto b : s.gdn_conv) z(b);
         for (auto b : s.gdn_state) z(b);
-        for (auto b : s.kc) z(b);
-        for (auto b : s.vc) z(b);
-        for (auto b : s.ks) z(b);
-        for (auto b : s.vs) z(b);
     }
 
     // Layer part A for B rows that belong to B different slots (one row each). Stateless work (norms, HC,
@@ -4908,6 +5090,16 @@ struct Engine::Impl {
                     for (int i = 0; i < n_hits; ++i) { int r = hit_raw[i]; raw_to_u[r] = u_idx; uniq_exp[u_idx] = raw_exp[r]; uniq_cnt[u_idx] = raw_cnt[r]; u_idx++; }
                     for (int i = 0; i < n_misses; ++i) { int r = miss_raw[i]; raw_to_u[r] = u_idx; uniq_exp[u_idx] = raw_exp[r]; uniq_cnt[u_idx] = raw_cnt[r]; u_idx++; }
                     const int num_unique = u_idx;
+                    if (route_trace) {  // UNDERTOW_ROUTE_TRACE: per layer, the distinct experts of this batched step
+                        uint16_t hdr[2] = {uint16_t(l), uint16_t(num_unique)};
+                        uint16_t ids[kMaxExperts]; uint8_t fm[kMaxExperts];
+                        for (int u = 0; u < num_unique; ++u) {
+                            ids[u] = uint16_t(uniq_exp[u]);
+                            fm[u] = uint8_t(expert_fmt((uint64_t(l) * expert_num + uint64_t(uniq_exp[u])) % experts_total_slots));
+                        }
+                        fwrite(hdr, 2, 2, route_trace); fwrite(ids, 2, size_t(num_unique), route_trace);
+                        fwrite(fm, 1, size_t(num_unique), route_trace);
+                    }
 
                     MoePrefillMeta* meta = static_cast<MoePrefillMeta*>([b_pf_meta contents]);
                     meta->T = uint32_t(T);
@@ -5387,6 +5579,12 @@ bool Engine::load(const std::string& bundle_dir,
             impl_->pipelined = getenv("UNDERTOW_SYNC") == nullptr;
             impl_->lba_sort = getenv("UNDERTOW_NO_LBA_SORT") == nullptr;
             impl_->rows_allhit = getenv("UNDERTOW_ROWS_NO_ALLHIT") == nullptr;
+            if (const char* ps = getenv("UNDERTOW_PREFIX_STORE_MIB")) impl_->anchor_budget = size_t(std::max(0, atoi(ps))) << 20;
+            if (const char* rt = getenv("UNDERTOW_ROUTE_TRACE")) {
+                impl_->route_trace = fopen(rt, "wb");
+                if (impl_->route_trace) fprintf(stderr, "route_trace hot_bytes=%llu cold_bytes=%llu\n",
+                    (unsigned long long)impl_->expert_bytes, (unsigned long long)impl_->cold_expert_bytes);
+            }
             if (const char* tf = getenv("UNDERTOW_TAP_DUMP")) {
                 if (const char* tl = getenv("UNDERTOW_TAP_LAYERS")) {
                     for (const char* q = tl; *q;) { char* e; long v = strtol(q, &e, 10); if (e == q) break; impl_->tap_layers.push_back(int(v)); q = (*e == ',') ? e + 1 : e; }
@@ -6689,8 +6887,8 @@ int32_t Engine::prefill_and_spec(const std::vector<int32_t>& prompt_ids,
     int32_t first_tok = -1;
     double mtp_ms = 0.0;
 
-    size_t i = 0;
-    if (!use_df && impl_->try_restore_prefix_snapshot(prompt_ids)) {  // the drafter needs every prompt row's taps
+    size_t i = impl_->spec_pf_start;
+    if (i == 0 && !use_df && impl_->try_restore_prefix_snapshot(prompt_ids)) {  // the drafter needs every prompt row's taps
         i = impl_->prefix_snap.tokens.size();
         if (impl_->mtp.enabled && !impl_->prefix_snap.last_hidden.empty()) {
             float dummy_c = 0.0f;
@@ -6780,6 +6978,7 @@ int32_t Engine::prefill_and_spec(const std::vector<int32_t>& prompt_ids,
             impl_->match_ngram_drafts(tail, tl, std::min(max_drafts, kMaxSpecDrafts), out_drafts, out_num_drafts, /*min_gram=*/4);
         }
         i += size_t(C);
+        if (impl_->spec_pf_hook) impl_->spec_pf_hook(i);
     }
     if (use_df) {
         for (int k = 0; k < 7; ++k) out_drafts[k] = -1;
@@ -7046,7 +7245,7 @@ int Engine::slots_init(int n, std::string& error_out) {
     size_t bytes = 0;
     auto mk = [&](id<MTLBuffer> like) -> id<MTLBuffer> {
         if (!like) return nil;
-        id<MTLBuffer> b = I.make_shared([like length]);
+        id<MTLBuffer> b = I.make_vm([like length]);
         bytes += [b length];
         return b;
     };
@@ -7058,6 +7257,8 @@ int Engine::slots_init(int n, std::string& error_out) {
         for (auto b : I.v_caches) s.vc.push_back(mk(b));
         for (auto b : I.k_scales) s.ks.push_back(mk(b));
         for (auto b : I.v_scales) s.vs.push_back(mk(b));
+        s.mtp_kc = mk(I.mtp_k_cache); s.mtp_vc = mk(I.mtp_v_cache);
+        s.mtp_ks = mk(I.mtp_k_scale); s.mtp_vs = mk(I.mtp_v_scale);
         I.reset_slot(s);
     }
     I.slot_state_bytes = bytes;
@@ -7093,47 +7294,137 @@ void Engine::slot_reset(int slot) {
     impl_->seq_slots[size_t(slot)].live = false;
 }
 
-int32_t Engine::slot_prefill(int slot, const std::vector<int32_t>& ids, StepTiming* timing) {
+int32_t Engine::slot_prefill(int slot, const std::vector<int32_t>& ids, StepTiming* timing,
+                             int32_t* drafts, int* num_drafts) {
     auto& I = *impl_;
+    if (num_drafts) *num_drafts = 0;
     if (slot < 0 || slot >= int(I.seq_slots.size()) || ids.empty()) return -1;
     if (timing) *timing = StepTiming{};
-    I.ensure_knobs(false);
     Impl::SeqSlot& s = I.seq_slots[size_t(slot)];
-    I.bind_slot(s);
-    const int max_pf_for_tk = std::min(kMaxPrefillT, kMaxPrefillPairs / std::max(1, I.cfg.top_k));
-    const size_t pf_chunk = size_t(std::max(kMaxT, std::min(max_pf_for_tk, I.prefill_chunk_t)));
-    const size_t N = ids.size();
+    const bool fresh = (s.pos == 0);
+    // Speculative prefill primes the MTP head too, so the slot can later decode with drafts while it runs alone.
+    const bool spec = drafts && num_drafts && I.mtp.enabled && I.mtp_k_cache && s.mtp_kc && !I.df.on &&
+                      (fresh || s.spec_sync) && s.pf_base < 0;
+    I.ensure_knobs(spec);
     int32_t first = -1;
-    size_t i = 0;
-    while (i < N) {
-        int C = int(std::min(pf_chunk, N - i));
-        const int avail = I.max_seq - I.pos - 1;
-        if (avail <= 0) break;
-        if (C > avail) C = avail;
-        const bool last = (i + size_t(C) == N);
-        if (C > kMaxT) {  // wide prefill mutates the bound state in place
-            int32_t am = -1;
-            I.forward_40_prefill(ids.data() + i, C, last, timing, &am);
-            if (last) first = am;
-        } else {          // short tail: T=1 steps (also in place, no second bank needed)
-            for (int b = 0; b < C; ++b) {
-                int32_t am[4] = {-1, -1, -1, -1};
-                const int32_t t = ids[i + size_t(b)];
-                const bool lg = last && b + 1 == C;
-                I.forward_40(&t, 1, lg, nullptr, timing, am);
-                I.pos += 1;
-                I.ple_hist[0] = I.ple_hist[1];
-                I.ple_hist[1] = int64_t(t);
-                I.tok_history.push_back(t);
-                if (lg) first = am[0];
-            }
-        }
-        i += size_t(C);
+    if (!spec) {
+        while (!I.prefill_rows(s, ids, SIZE_MAX, first, timing)) {}
+        return first;
     }
+    if (s.released) I.release_pages(s, false);
+    I.bind_slot(s);
+    size_t start = 0;
+    if (fresh && I.anchor_budget > 0) {
+        if (const Impl::Anchor* a = I.find_anchor(ids, true)) {
+            I.restore_bound(a->s);
+            start = size_t(a->s.pos);
+            I.anchor_hits++;
+            I.anchor_saved_tokens += long(start);
+        }
+    }
+    size_t tg[2] = {0, 0};
+    int ntg = 0;
+    if (fresh && I.anchor_budget > 0) I.anchor_targets(ids, start, tg, ntg);
+    int32_t d[7] = {-1, -1, -1, -1, -1, -1, -1};
+    int nd = 0;
+    I.spec_pf_start = start;
+    I.spec_pf_hook = [&](size_t end) { for (int k = 0; k < ntg; ++k) if (tg[k] == end) I.add_anchor(ids, end, true); };
+    first = prefill_and_spec(ids, d, nd, 0, timing);
+    I.spec_pf_start = 0;
+    I.spec_pf_hook = nullptr;
+    for (int k = 0; k < nd; ++k) drafts[k] = d[k];
+    *num_drafts = nd;
     I.bind_slot(s);
     s.live = true;
+    s.spec_sync = true;
+    s.prefix_hit = int(start);
+    if (fresh) I.remember_prompt(ids);
     return first;
 }
+int Engine::slot_prefill_some(int slot, const std::vector<int32_t>& ids, int max_tokens, int32_t* first, StepTiming* timing) {
+    auto& I = *impl_;
+    if (slot < 0 || slot >= int(I.seq_slots.size()) || ids.empty()) return -1;
+    I.ensure_knobs(false);
+    int32_t f = -1;
+    const bool done = I.prefill_rows(I.seq_slots[size_t(slot)], ids, size_t(std::max(1, max_tokens)), f, timing);
+    if (done && first) *first = f;
+    return done ? 1 : 0;
+}
+void Engine::prefix_hint(const std::vector<int32_t>& ids) { impl_->remember_prompt(ids); }
+
+int Engine::slot_spec_step(int slot, int32_t cur_tok, const int32_t* drafts, int num_drafts, int32_t out_toks[8],
+                           int32_t out_next_drafts[7], int& out_next_num_drafts, int& out_accepted, StepTiming* timing) {
+    auto& I = *impl_;
+    out_next_num_drafts = 0;
+    out_accepted = 0;
+    if (slot < 0 || slot >= int(I.seq_slots.size())) return -1;
+    Impl::SeqSlot& s = I.seq_slots[size_t(slot)];
+    if (!s.live || !s.spec_sync || s.pos + 9 >= I.max_seq) return -1;
+    I.bind_slot(s);
+    const int n = step_spec_n(cur_tok, drafts, num_drafts, out_toks, out_next_drafts, out_next_num_drafts,
+                              out_accepted, 0, timing);
+    I.bind_slot(s);
+    return n;
+}
+bool Engine::slot_spec_ready(int slot) const {
+    if (slot < 0 || slot >= int(impl_->seq_slots.size())) return false;
+    return impl_->seq_slots[size_t(slot)].spec_sync;
+}
+void Engine::slot_fork(int src, const int* dst, int n) {
+    auto& I = *impl_;
+    if (src < 0 || src >= int(I.seq_slots.size())) return;
+    Impl::SeqSlot& a = I.seq_slots[size_t(src)];
+    Impl::PrefixSnapshot snap;
+    I.bind_slot(a);
+    snap.tokens = I.tok_history;
+    I.capture_bound(snap, a.spec_sync);
+    I.bind_slot(a);
+    for (int k = 0; k < n; ++k) {
+        if (dst[k] < 0 || dst[k] >= int(I.seq_slots.size()) || dst[k] == src) continue;
+        Impl::SeqSlot& b = I.seq_slots[size_t(dst[k])];
+        if (b.released) I.release_pages(b, false);
+        I.bind_slot(b);
+        I.restore_bound(snap);
+        I.bind_slot(b);
+        b.live = a.live;
+        b.spec_sync = a.spec_sync;
+        b.prefix_hit = a.prefix_hit;
+        b.logit_hash = a.logit_hash;
+    }
+}
+void Engine::slot_release(int slot) {
+    if (slot < 0 || slot >= int(impl_->seq_slots.size())) return;
+    Impl::SeqSlot& s = impl_->seq_slots[size_t(slot)];
+    s.live = false;
+    s.pos = 0;
+    s.mtp_pos = 0;
+    s.spec_sync = false;
+    s.pf_base = -1;
+    s.tok_history.clear();
+    impl_->release_pages(s, true);
+}
+int Engine::slot_prefix_hit(int slot) const {
+    if (slot < 0 || slot >= int(impl_->seq_slots.size())) return 0;
+    return impl_->seq_slots[size_t(slot)].prefix_hit;
+}
+const float* Engine::logits_row(int row) const {
+    return static_cast<const float*>([impl_->b_logits contents]) + size_t(row) * size_t(impl_->cfg.vocab_size);
+}
+int Engine::vocab_size() const { return impl_->cfg.vocab_size; }
+void Engine::set_prefix_store_mib(int mib) {
+    impl_->anchor_budget = size_t(std::max(0, mib)) << 20;
+    if (impl_->anchor_budget == 0) clear_prefix_store();
+}
+void Engine::clear_prefix_store() {
+    impl_->anchors.clear();
+    impl_->anchor_bytes = 0;
+    impl_->recent_prompts.clear();
+    malloc_zone_pressure_relief(nullptr, 0);   // hand the freed snapshot pages back to the OS now
+}
+int Engine::prefix_store_hits() const { return impl_->anchor_hits; }
+long Engine::prefix_store_saved_tokens() const { return impl_->anchor_saved_tokens; }
+int Engine::prefix_store_entries() const { return int(impl_->anchors.size()); }
+double Engine::prefix_store_mib() const { return impl_->anchor_bytes / 1048576.0; }
 
 void Engine::decode_batch(const int* slots, const int32_t* toks, int B, int32_t* out, StepTiming* timing) {
     auto& I = *impl_;
@@ -7149,6 +7440,7 @@ void Engine::decode_batch(const int* slots, const int32_t* toks, int B, int32_t*
                 continue;
             }
             sids[n] = s; tk[n] = toks[b]; idx[n] = b; ++n;
+            I.seq_slots[size_t(s)].spec_sync = false;   // row decode does not advance the MTP head
         }
         if (n == 0) continue;
         I.forward_rows(sids, tk, n, timing, am);

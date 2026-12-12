@@ -1428,3 +1428,116 @@ few hundred entries per layer.
   (MTP stays the single-sequence default; batched decode drafts nothing), the HTTP server: Stages 2-3.
 - 16-row passes (one weight read for B=9..16) and fused per-row stateful kernels: the step is GPU-bound in RAM, so
   the next measured lever is the dense pass and the MoE waves, not the per-row dispatches.
+
+## D31. Multi-slot serving, Stages 2-4: prefix store, forks, elastic slots, speculation governor, HTTP server
+
+Builds on D30 (exact batched decode of B slots). Goal: serve a swarm of agents from one process on one Mac with
+no change to any answer. All numbers: Mac Studio M3 Ultra, `qwen4-turbo.q4mob`, the GPU shared with an unrelated
+training job as in D30, so absolute rates are below an idle machine and comparisons are back to back.
+
+### 1. Cold NVMe: what limits it, and why the eviction policy stays
+
+The batched miss path already overlaps the shared expert and the resident-hit wave with the SSD reads of the same
+layer (D30). To find the real limit, `UNDERTOW_ROUTE_TRACE` dumps the distinct experts of every batched layer and
+an offline simulator replays the trace through each policy (same pinning and admission rules as the engine; its
+35.0% hit rate reproduces the engine's measured 36.0%).
+
+| Policy (cache 1024 = 884 hot + 222 cold slots) | Hit, B=8 | Miss MB/step, B=8 | Hit, B=10 |
+|---|---|---|---|
+| LRU | 0.0% | 3088 | 0.0% |
+| LFU with admission (current) | 35.0% | 1894 | 33.0% |
+| decay-LFU, halve every 16 steps (best of 4/8/16/32) | 35.6% | 1871 | 33.0% |
+| Belady with bypass (clairvoyant bound) | 47.9% | 1449 | 43.5% |
+
+A working set of ~2000 experts per step against 1106 slots: no online policy can gain more than a fraction of
+the 23% that even the clairvoyant bound offers, and decay-LFU gains 0.6 points. The current policy stays. 1.9 GB
+of misses per step at the SSD's ~7 GB/s is ~270 ms, against 290-300 ms of measured io: the step runs at the
+SSD's physical limit. The remaining non-IO share of the step is ~22%, the ceiling for an L+1 prefetch, minus the
+reads its wrong predictions would waste; not built (section 6). The real NVMe lever turned out to be speculation
+for a lone request (section 4).
+
+### 2. Prefix store and forks (exact)
+
+Anchors are copies of a slot's state (PLE, GDN conv + recurrent, KV rows, MTP KV) at canonical prefill chunk
+boundaries b (multiples of the 128-token prefill chunk). The key is tokens [0, b] (the token after b is included,
+because the MTP KV row b-1 was primed with it). A prefill that restores anchor b and continues from b runs the
+same chunks as a cold prefill, so the result is bitwise the same with or without the store, which the tests
+check. Per prefill at most two anchors are written: the last boundary of the prompt (repeats, follow-up turns)
+and the last boundary of the longest prefix shared with a recent or queued prompt (`prefix_hint`). Budget
+`UNDERTOW_PREFIX_STORE_MIB` (default 1024), least recently used evicted. A fork copies one slot's whole state
+into others (`slot_fork`), so K branches cost one prefill.
+
+| Check (3.5K-token shared prefix, B=4) | Result |
+|---|---|
+| time to first token, cold prefill / restored anchor (3328 tokens) | 13.5 s / 0.68-0.75 s |
+| logits with the store vs a cold run (UNDERTOW_ROWS_HASH) | bitwise equal 4/4 |
+| fork of a 3497-token state into 3 slots | 3.5-6.5 ms each, outputs equal a cold run 4/4 |
+| synthetic suite: 300-token prefix restored (hit 256) and fork, against the Python reference | PASS |
+
+Forks and restores copy (a few ms); sharing KV pages in place would only save RAM and needs paged attention
+kernels, so it waits for a memory-bound case (section 6).
+
+### 3. Elastic slots
+
+Slot buffers now sit on anonymous VM (`newBufferWithBytesNoCopy`), so `slot_release` really returns their pages
+with `MADV_FREE_REUSABLE`; reset zeroes only the recurrent states, so a new slot touches KV pages only up to the
+length it uses. Snapshots live in their own mappings (`VmAlloc`), freed with munmap.
+
+| Footprint (4 slots, ctx 3.5K) | Before the change | After |
+|---|---|---|
+| release all slots | 0 MiB returned | 265 MiB returned |
+| clear the prefix store (5 anchors, 336 MiB) | 0 MiB returned | 325 MiB returned |
+
+### 4. Speculation governor (measured crossover)
+
+Slots now own MTP KV too; `slot_spec_step` binds a slot and runs the exact T<=8 speculative step. Its tokens are
+identical to the single-sequence `--mtp` path (40/40), and 4 slots taking turns match their solo runs 4/4. Row
+decode does not advance the MTP head, so a slot that was decoded in a batch stays in batched mode.
+
+| Aggregate tok/s | B=1 | B=2 | B=4 |
+|---|---|---|---|
+| RAM, batched rows | 67.5 | **110.3** | **103.7** |
+| RAM, MTP slots taking turns | **75.5** | 68.6 | 58.0 |
+| cache 1024, batched rows | 17.8 | **21.1** | **19.6** |
+| cache 1024, MTP slots taking turns | **24.6** | 18.4 | 14.4 |
+
+MTP wins only for a lone request (+12% in RAM, +38% on NVMe, where it reuses each expert read for several
+tokens); from two requests up, batching wins. Default `--spec-max-b 1`: a greedy request that arrives alone is
+prefilled with MTP priming and decodes speculatively until a second request arrives.
+
+### 5. `tools/undertow_serve.mm`
+
+Endpoints: `POST /v1/chat/completions` (OpenAI, SSE, `n`, usage with `cached_tokens`), `POST /v1/messages`
+(Anthropic SSE events), `POST /v1/parallel` (one prefill, K forked branches), `GET /health`, `/v1/models`,
+`/v1/metrics`. Per-request temperature / top_p / top_k / seed / stop (exact sampling: the nucleus is searched in
+the top 4096 tokens and falls back to the full sort when they do not reach top_p), TCP_NODELAY, a dropped client
+cancels its slots at the next step. One engine thread: each iteration it prefills one 128-token piece of the
+waiting request with the shortest prompt (`slot_prefill_some`), then decodes all live slots in one batched
+forward. The chat template is built from the tokenizer and checked against the CLI's at startup; the first
+version looked special tokens up by name, got -1 for `<|im_start|>` and `<think>`, and fed them to the model;
+the server now reads them off the reference template and refuses to start if any is unknown.
+
+Stress test (`tools/serve_stress.py`, 10 clients: 6 OpenAI streams, 2 streams with a 3.5K shared system prompt
+(OpenAI and Anthropic), one `/v1/parallel` n=3 at temperature 0.8, one client that drops after 5 chunks; 10 slots):
+
+| | Whole prompt per request (first version) | Pieces interleaved with decode |
+|---|---|---|
+| time to first token, short prompts | 15.7 s | 0.4-2.7 s |
+| time to first token, 3.5K shared prompt (cold / restored) | 15.6 s | 19.2 s / 17.8 s |
+| decode rate of the engine under load (RAM) | | 128.7 tok/s |
+| dropped client: cancelled, every slot released | yes | yes |
+| text alone vs under load, 6 greedy streams (`--spec-max-b 0`) | 6/6 identical | 6/6 identical (64 and 32 tokens) |
+
+Wall time of the RAM stress run is 21.4 s, of which the engine spent 16.2 s in prefill (two cold 3.5K prompts
+under the contended GPU) and 5.1 s in decode. The same run at cache 1024 (before the template fix) completed
+with every slot released in 94.7 s, prefill-bound on cold experts.
+
+### 6. Left out deliberately
+
+- Sharing KV pages in place (refcounted 16-token pages): forks and restores copy in milliseconds; in-place sharing
+  only saves RAM and needs paged attention kernels.
+- L+1 expert prefetch in the batched miss path: ceiling ~22% at cache 1024 minus wasted reads (section 1).
+- Drafts inside the batch (B slots x drafts rows): would combine the two winners of section 4; needs per-slot
+  MTP in the rows path.
+- Prefill rows riding in the same forward as decode rows, HTTP keep-alive, Prometheus text format, more than 16
+  slots (one batched forward holds at most 16 rows).

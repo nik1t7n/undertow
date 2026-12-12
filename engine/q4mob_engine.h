@@ -140,8 +140,36 @@ public:
     int slot_pos(int slot) const;
     uint64_t slot_logit_hash(int slot) const;        // diagnostic: FNV-1a of every logits row (UNDERTOW_ROWS_HASH=1)
     void slot_reset(int slot);
-    int32_t slot_prefill(int slot, const std::vector<int32_t>& ids, StepTiming* timing = nullptr);  // first token
+    // Prefill appends ids to the slot and returns the first generated token (greedy). On an empty slot it first
+    // restores the longest matching prefix-store anchor (D31) and may store new anchors; the result is bitwise the
+    // same as without the store. With drafts/num_drafts it also primes the MTP head (models with MTP) and returns
+    // the first drafts, so the slot can decode with slot_spec_step while it is alone.
+    int32_t slot_prefill(int slot, const std::vector<int32_t>& ids, StepTiming* timing = nullptr,
+                         int32_t* drafts = nullptr, int* num_drafts = nullptr);
+    // D31 chunked prefill for servers: prefills at most max_tokens more prompt tokens (whole prefill chunks) and
+    // returns 1 once the prompt is complete (*first = greedy next token), 0 while more remains, -1 on bad input.
+    // Call again with the same ids; decode steps of other slots may run in between. Same result as slot_prefill.
+    int slot_prefill_some(int slot, const std::vector<int32_t>& ids, int max_tokens, int32_t* first,
+                          StepTiming* timing = nullptr);
+    void prefix_hint(const std::vector<int32_t>& ids);   // a queued prompt: lets an earlier prefill anchor the shared part
     void decode_batch(const int* slots, const int32_t* toks, int B, int32_t* out, StepTiming* timing = nullptr);
+    // D31: speculative step of one slot (exact greedy, like step_spec_n). Returns tokens emitted, or -1 when the
+    // slot's MTP state is not in sync (it was decoded by decode_batch, which does not run the MTP head).
+    int slot_spec_step(int slot, int32_t cur_tok, const int32_t* drafts, int num_drafts, int32_t out_toks[8],
+                       int32_t out_next_drafts[7], int& out_next_num_drafts, int& out_accepted,
+                       StepTiming* timing = nullptr);
+    bool slot_spec_ready(int slot) const;
+    void slot_fork(int src, const int* dst, int n);  // copy src's whole state into each dst (parallel branches)
+    void slot_release(int slot);                     // empty the slot and hand its pages back (MADV_FREE_REUSABLE)
+    int slot_prefix_hit(int slot) const;             // prompt tokens the last prefill restored from the store
+    const float* logits_row(int row) const;          // logits of row `row` of the last forward (prefill: row 0)
+    int vocab_size() const;
+    void set_prefix_store_mib(int mib);              // prefix store budget, 0 = off (default 1024 MiB)
+    void clear_prefix_store();
+    int prefix_store_hits() const;
+    long prefix_store_saved_tokens() const;
+    int prefix_store_entries() const;
+    double prefix_store_mib() const;
 
     void set_prefetch_k(int k);
     int prefetch_k() const;

@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <unistd.h>
 #include <vector>
 
 struct UtowEngineHandle {
@@ -213,7 +214,15 @@ void utow_tok_destroy(UtowTokenizerHandle* t) {
 int utow_tok_load(UtowTokenizerHandle* t, const char* tiktoken_path, char* err_buf, int err_cap) {
     if (!t || !tiktoken_path) return 0;
     std::string err;
-    bool ok = t->tok.load(tiktoken_path, err);
+    // D32: bundles packed from Hugging Face / MLX checkpoints carry tokenizer.json (+ chat_format.json) instead
+    std::string tp(tiktoken_path);
+    bool ok;
+    if (access(tp.c_str(), R_OK) != 0) {
+        size_t slash = tp.find_last_of('/');
+        ok = t->tok.load_hf_json((slash == std::string::npos ? std::string() : tp.substr(0, slash + 1)) + "tokenizer.json", err);
+    } else {
+        ok = t->tok.load(tp, err);
+    }
     if (!ok && err_buf && err_cap > 0) {
         std::snprintf(err_buf, size_t(err_cap), "%s", err.c_str());
     }
@@ -237,6 +246,10 @@ int utow_tok_encode_first_turn(UtowTokenizerHandle* t,
                                int32_t* out_ids,
                                int max_ids) {
     if (!t || !user_utf8) return 0;
+    if (t->tok.has_chat_format()) {  // D32: bundles that carry the model's own chat template (chat_format.json)
+        return copy_ids(t->tok.encode_chat({{"user", std::string(user_utf8)}}, system_utf8 ? std::string(system_utf8) : std::string()),
+                        out_ids, max_ids);
+    }
     std::vector<int32_t> out;
 
     // System turn
@@ -272,6 +285,7 @@ int utow_tok_encode_followup(UtowTokenizerHandle* t,
                              int32_t* out_ids,
                              int max_ids) {
     if (!t || !user_utf8) return 0;
+    if (t->tok.has_chat_format()) return copy_ids(t->tok.encode_chat_followup(std::string(user_utf8), pending_tok), out_ids, max_ids);
     std::vector<int32_t> out;
     if (pending_tok >= 0 && pending_tok != 248046 && pending_tok != 248044) {
         out.push_back(pending_tok);

@@ -122,6 +122,7 @@ struct ModelConfig {
     bool router_norm_topk = true;
     bool router_sigmoid = false;
     bool router_top_k_first = false;
+    bool gdn_gate_silu = false;   // D32: GDN output gate silu(z) (Qwen3-Next / Qwen3.5) vs sigmoid(z) (Qwen4 HC)
 
     // Core dimensions
     int num_layers = 40;
@@ -5833,6 +5834,14 @@ bool Engine::load(const std::string& bundle_dir,
             cfg.gdn_vd = tcfg[@"linear_value_head_dim"] ? [tcfg[@"linear_value_head_dim"] intValue] : 128;
             cfg.gdn_v  = cfg.gdn_hv * cfg.gdn_vd;
             cfg.gdn_c  = 2 * cfg.gdn_hk * cfg.gdn_kd + cfg.gdn_v;
+            // D32: the GDN output gate activation is a family trait the packer records ("silu" / "sigmoid");
+            // bundles without the field keep the activation they were verified with (sigmoid for Qwen4 HC,
+            // silu for the plain pre-norm hybrid, which is the Qwen3-Next / Qwen3.5 reference).
+            if (NSString* ga = [tcfg[@"gdn_norm_gate_act"] isKindOfClass:[NSString class]] ? tcfg[@"gdn_norm_gate_act"] : nil) {
+                cfg.gdn_gate_silu = [ga isEqualToString:@"silu"];
+            } else {
+                cfg.gdn_gate_silu = !cfg.use_hyper_connections;
+            }
 
             // PLE detection
             cfg.has_ple = ([pm isKindOfClass:[NSDictionary class]] &&
@@ -5841,6 +5850,26 @@ bool Engine::load(const std::string& bundle_dir,
 
             // Auto-detect attn_has_gate & attn_has_qk_norm from the first full_attention layer
             NSArray* ltypes = [tcfg[@"layer_types"] isKindOfClass:[NSArray class]] ? tcfg[@"layer_types"] : nil;
+            // D32: HF configs that state the hybrid pattern as full_attention_interval (Qwen3-Next) instead of
+            // layer_types: layer l is full attention iff (l + 1) % interval == 0, as in the reference model.
+            if (!ltypes && tcfg[@"full_attention_interval"] && [tcfg[@"full_attention_interval"] intValue] > 1) {
+                const int fai = [tcfg[@"full_attention_interval"] intValue];
+                NSMutableArray* lt = [NSMutableArray arrayWithCapacity:NSUInteger(cfg.num_layers)];
+                for (int l = 0; l < cfg.num_layers; ++l) [lt addObject:((l + 1) % fai == 0) ? @"full_attention" : @"linear_attention"];
+                ltypes = lt;
+            }
+            if (ltypes) {
+                bool any_lin = false;
+                for (id t in ltypes) any_lin = any_lin || [t isEqual:@"linear_attention"];
+                // The GDN kernels are specialised for 16 key heads / 32 value heads / head dim 128 (Qwen4, Qwen3-Next,
+                // Qwen3.5-35B); refuse other shapes instead of computing garbage.
+                if (any_lin && (cfg.gdn_hk != 16 || cfg.gdn_hv != 32 || cfg.gdn_kd != 128 || cfg.gdn_vd != 128)) {
+                    error_out = "GDN kernels support 16 key / 32 value heads of dim 128 only; got " +
+                                std::to_string(cfg.gdn_hk) + "/" + std::to_string(cfg.gdn_hv) + "/" +
+                                std::to_string(cfg.gdn_kd) + "/" + std::to_string(cfg.gdn_vd);
+                    return false;
+                }
+            }
             int first_attn_l = -1;
             for (int l = 0; l < cfg.num_layers; ++l) {
                 bool is_lin = (ltypes && l < (int)[ltypes count] && [ltypes[l] isEqualToString:@"linear_attention"]);
@@ -5979,6 +6008,7 @@ bool Engine::load(const std::string& bundle_dir,
             if (const char* mmt = getenv("UNDERTOW_MMA_MIN_T")) impl_->mma_min_t = std::max(2, std::min(16, atoi(mmt)));
 
             // Bind layers 0..num_layers-1 dynamically
+            if (cfg.gdn_gate_silu) impl_->p_gdn_norm = make_pipe("gdn_norm_gate_silu");
             impl_->layers.assign(size_t(cfg.num_layers), LayerWeights{});
             impl_->gdn_idx.assign(size_t(cfg.num_layers), -1);
             impl_->attn_idx.assign(size_t(cfg.num_layers), -1);
